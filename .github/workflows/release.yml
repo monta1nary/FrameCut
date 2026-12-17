@@ -1,0 +1,76 @@
+# A tag v<version> builds the portable zip and publishes a GitHub Release with
+# it, its SHA-256 and the CHANGELOG.md section of that version.
+#
+#   git tag v0.5.0
+#   git push --tags
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# Creating the release and uploading its files: the only write this
+# repository's workflows have. The token is the one GitHub gives the run.
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust (stable)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: The tag matches the version in Cargo.toml
+        id: version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -notmatch '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"') { throw 'Cargo.toml has no [workspace.package] version.' }
+          $version = $Matches[1]
+          if ($tag -ne "v$version") { throw "The tag $tag does not match the version $version in Cargo.toml (expected v$version)." }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      # cargo build --release, ffmpeg from BtbN/FFmpeg-Builds checked against
+      # checksums.sha256 of the same release, the licenses, the zip and its SHA-256.
+      - name: Build the release
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -Ffmpeg BtbN
+
+      - name: Release notes from CHANGELOG.md
+        shell: pwsh
+        run: ./scripts/release-notes.ps1 -Version "${{ steps.version.outputs.version }}" -OutFile "${{ runner.temp }}/notes.md"
+
+      - name: Publish the GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $zip = "dist/FrameCut-$version.zip"
+          gh release create "${{ github.ref_name }}" $zip "$zip.sha256" `
+            --repo "${{ github.repository }}" `
+            --title "FrameCut $version" `
+            --notes-file "${{ runner.temp }}/notes.md" `
+            --verify-tag
+          if ($LASTEXITCODE -ne 0) { throw "gh release create exited with $LASTEXITCODE." }

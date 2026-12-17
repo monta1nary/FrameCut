@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/app"]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+
+[workspace.dependencies]
+framecut-core = { path = "crates/core" }
+anyhow = "1.0.105"
+cpal = "0.18.2"
+directories = "6.0.0"
+eframe = { version = "0.38.0", features = ["glow"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+toml = "1.2.3"
+windows-sys = "0.101.0"
+
+# 0.4: lto "thin", 4 codegen units: framecut.exe 20 284 928 bytes, built in 1m 41s.
+# Now: 18 002 944 bytes, 3m 33s. With panic = "abort" it would be about 13.7 MB,
+# but a panic in a background thread (a thumbnail, the waveform, an encoder
+# check) would then close the whole program and lose the cut being made; the
+# code is written to outlive them (poisoned locks are taken over, failed
+# threads are joined and skipped). So panics unwind.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Decoding and pixel handling are far too slow without optimisation.
+[profile.dev.package."*"]
+opt-level = 2

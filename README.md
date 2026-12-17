@@ -1,0 +1,617 @@
+# FrameCut
+
+**English** · [Русский](README.ru.md) · [Українська](README.ua.md)
+
+Fast video trimming on top of FFmpeg: open a file, pick a fragment, press
+"Export". It is not a video editor: there is no joining, no effects and no
+subtitles, and there will not be.
+
+Made for game recordings where the game and the microphone are on separate
+audio tracks.
+
+The program used to be called QuickCut. What changes between versions is in
+[CHANGELOG.md](CHANGELOG.md) (in Russian). The Russian README is the complete
+reference; this one covers everything you need to build, install and use the
+program, with the deepest technical notes (how sizes are estimated, the
+packet index) kept short.
+
+## Requirements
+
+- Windows 10/11. The code is not tied to Windows, but it is only tested there.
+- **FFmpeg**: `ffmpeg.exe` and `ffprobe.exe`. FrameCut looks for them next to
+  `framecut.exe` first, then in `PATH`, and says so plainly when they are
+  missing. The installer and the portable zip include them (FFmpeg 9.1,
+  gyan.dev "essentials" build). Building from source needs them separately.
+- No Visual C++ Redistributable: the C runtime is linked into `framecut.exe`
+  (`.cargo\config.toml`, `-C target-feature=+crt-static`).
+
+## Building
+
+You need Rust (stable, 1.95+) and Visual Studio Build Tools with the C++
+component.
+
+```powershell
+cargo build --release
+```
+
+The result is `target\release\framecut.exe`. To move it to another computer,
+put `ffmpeg.exe` and `ffprobe.exe` next to it, or build a release (below).
+
+The release profile is `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
+`strip = true`: `framecut.exe` is 18.0 MB (20.3 MB with the thin LTO of 0.4).
+`panic = "abort"` is not used: it would make the exe about 13.7 MB, but a panic in
+a background thread (a thumbnail, the waveform, an encoder check) would then
+close the whole program and lose the cut being made.
+
+### Release: portable zip and installer
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+```
+
+The version comes from `Cargo.toml` (`[workspace.package] version`). With
+`-Installer` the script also builds the installer, which needs **Inno Setup
+6.3+ or 7** (`winget install JRSoftware.InnoSetup`; another location:
+`-Iscc 'D:\…\ISCC.exe'`). The script:
+
+1. builds `framecut.exe` (`cargo build --release --locked`);
+2. downloads FFmpeg once into `target\release-cache` and checks its SHA-256
+   (`-Ffmpeg Gyan`, the default: against the one in the script; `-Ffmpeg BtbN`:
+   the newest stable branch of BtbN/FFmpeg-Builds, against `checksums.sha256` of
+   the same release), and that the build has every encoder the program uses;
+3. checks that `framecut.exe`, `ffmpeg.exe` and `ffprobe.exe` import only DLLs
+   from `System32`;
+4. collects `licenses\`: GPL v3 and where to get the FFmpeg sources, the Rust
+   libraries in `framecut.exe` with their license texts, `OFL.txt` for the
+   Onest font built into the program, and `FrameCut-MIT.txt`: FrameCut's own
+   code is under the MIT License (`LICENSE`). There are no third-party icons;
+5. adds `framecut.ico` and a `README.txt` for users;
+6. adds `LICENSE` and `THIRD_PARTY_LICENSES.txt` (ffmpeg, the font and the
+   Rust crates in one file) at the top of the folder, and checks that only
+   these, `.exe`, `.ico` and `.txt` files went in;
+7. puts into `dist\`:
+
+| File | What it is |
+|---|---|
+| `FrameCut-<version>.zip` | folder `FrameCut-<version>\`: `FrameCut.exe`, `ffmpeg.exe`, `ffprobe.exe`, `framecut.ico`, `README.txt`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`, `licenses\` |
+| `FrameCut-<version>.zip.sha256` | the zip's SHA-256 |
+| `FrameCut-<version>-Setup.exe` | the installer (only with `-Installer`; `packaging\framecut.iss`) |
+| `checksums.txt` | SHA-256 in `sha256sum` format |
+
+Nothing is published or signed.
+
+**Which FFmpeg.** gyan.dev "release essentials" 9.1, 64-bit, static: the
+version FrameCut is tested with, with everything it uses (libx264, libx265,
+NVENC, Quick Sync, AMF, AAC, libvpx-vp9, libopus, GIF), half the size of the full build. Its license is
+GPL v3 (x264, x265); FrameCut runs ffmpeg as a separate process. To change the
+version, change the address, version and SHA-256 at the top of the script
+together.
+
+The icon is built into the exe (`crates/app/build.rs` with `winresource`; needs
+`rc.exe` from the Windows SDK). Its sources are in `assets/icon2`; after
+changing them, rebuild `framecut.ico` with `scripts\make-icon.ps1`.
+
+## Running
+
+```powershell
+cargo run --release
+```
+
+A file can be given as an argument (`framecut.exe "D:\Clips\match.mkv"`) or
+dropped onto the window.
+
+One FrameCut runs per Windows session. A second start hands its files to the
+running one through a named pipe (`\\.\pipe\FrameCut-<session>`) and exits.
+
+| Command | What it does |
+|---|---|
+| `framecut.exe [file]`, `--open <files…>` | the full editor; the other files are queued |
+| `--quick <files…>` | the compact window; the other files are queued |
+| `--compress <MB> <files…>` | compress to a size, without the editor |
+| `--register-shell` / `--unregister-shell` | add / remove the Explorer context menu items |
+| `--bench-latency <file>` | measure Play/Pause delays without a window (see Development) |
+
+## Installing
+
+### Portable
+
+1. Download `FrameCut-<version>.zip` (and `checksums.txt` to check it).
+2. Unpack it anywhere; spaces and non-Latin letters in the path are fine.
+3. Run `FrameCut-<version>\FrameCut.exe`. No installation, no administrator
+   rights.
+
+FrameCut writes nothing into its own folder: settings go to
+`%APPDATA%\FrameCut`, the cache and logs to `%LOCALAPPDATA%\FrameCut`.
+
+**Context menu items.** Settings (⚙) → General → "Explorer integration":
+add, update (for example after moving the folder) or remove. If the menu
+points to a FrameCut that is no longer there, the program offers to update or
+remove it at start.
+
+**Updating.** Close FrameCut and unpack the new zip over the old folder.
+Settings and cache stay. If the new version is in another folder, press
+"Update" in its settings so the menu opens it.
+
+**Checking for updates.** Settings → About → Updates → "Check for updates" asks GitHub
+for the latest release number (`GET
+https://api.github.com/repos/<owner>/<repo>/releases/latest`) and opens the
+releases page in the browser. Nothing is downloaded or installed by the
+program. The request carries only `User-Agent: FrameCut/<version>`: no tokens,
+cookies or details of the computer. With "Check for updates" switched on
+(Settings → About, on by default, `check_updates`) the same request is sent in
+the background at start-up once in 3 days; a newer release shows as a
+"Version X.Y.Z is available" link at the right of the bottom row, nothing pops
+up, and network errors only go to the journal. The repository is the
+`REPOSITORY` constant in `crates/core/src/update.rs` (one place),
+`monta1nary/FrameCut`; a fork that sets its owner to `OWNER` has no check at all. `FRAMECUT_UPDATE_REPO` overrides it
+for testing.
+
+**Removing.** Remove the menu items first (Settings → "Remove from menu"),
+close FrameCut, delete its folder, and, if you want, `%APPDATA%\FrameCut` and
+`%LOCALAPPDATA%\FrameCut`. If the folder is already gone, run
+`framecut.exe --unregister-shell` from any copy, or in PowerShell:
+
+```powershell
+Remove-Item 'HKCU:\Software\Classes\FrameCut.Menu' -Recurse
+'mp4','mkv','mov','webm','avi' | ForEach-Object { Remove-Item "HKCU:\Software\Classes\SystemFileAssociations\.$_\shell\FrameCut" -Recurse }
+```
+
+### Installer
+
+`FrameCut-<version>-Setup.exe` installs for the current user only, without
+administrator rights, into `%LOCALAPPDATA%\Programs\FrameCut` by default.
+
+- Installer language: Russian or English.
+- A Start menu shortcut always; a desktop shortcut if ticked.
+- "Add FrameCut to the context menu of video files" (on by default).
+- Uninstall from Settings → Apps → Installed apps. Afterwards the uninstaller
+  asks whether to delete settings, cache and logs (default: no; a silent
+  uninstall always keeps them).
+- Installing over an older version replaces the program and keeps the
+  settings; a running FrameCut is offered to be closed.
+
+Silent install: `FrameCut-<version>-Setup.exe /VERYSILENT /TASKS="shellmenu,desktopicon"`
+(`/LANG=ru` or `/LANG=en`, `/DIR="…"`).
+
+### "Unknown publisher" and SmartScreen
+
+The program and the installer are not signed. SmartScreen may say "Windows
+protected your PC": click "More info", then "Run anyway". To avoid the
+question, unblock the zip before unpacking (file properties → "Unblock", or
+`Unblock-File .\FrameCut-<version>.zip`). There is no UAC prompt: no
+administrator rights are needed. Check the file against `checksums.txt`:
+
+```powershell
+Get-FileHash .\FrameCut-0.5.0.zip -Algorithm SHA256
+```
+
+### Installing with a script (for development)
+
+```powershell
+cargo build --release
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+It copies `framecut.exe` (with `ffmpeg.exe` and `ffprobe.exe` when they are
+next to it) into `%LOCALAPPDATA%\Programs\FrameCut`, adds the menu items, a
+Start menu shortcut and an "Installed apps" entry, and replaces a QuickCut
+installation. `scripts\uninstall.ps1` removes it (`-RemoveSettings` also the
+settings and cache).
+
+## Explorer context menu
+
+On mp4, mkv, mov, webm and avi files a **FrameCut** submenu appears:
+
+- **Quick trim** opens the file in the compact window;
+- **Compress to 10 MB**, **Compress to 25 MB** compress it in the "Fit to
+  size" mode without the editor (up to four sizes, set in the settings);
+- **Open in the full window** opens the editor.
+
+Several files can be selected: compression goes through them one by one, Quick
+trim opens the first and queues the rest ("Next ▸").
+
+**Windows 11** shows the items in the classic menu ("Show more options",
+Shift+F10 or Shift+right click). The new menu only shows extensions written
+with `IExplorerCommand` in a COM DLL inside a signed MSIX package; that is a
+project of its own and is not done.
+
+The entries are in `HKCU\Software\Classes` (current user only):
+`SystemFileAssociations\.<ext>\shell\FrameCut` and `FrameCut.Menu\shell\…`,
+each with `Icon` = `"…\framecut.exe",0`. They do not change which program
+opens videos. If the icon does not update, refresh the folder (F5), run
+`ie4uinit.exe -show`, or restart Explorer.
+
+## Compact window
+
+Opened by "Quick trim", centred, remembering its size. It has the preview,
+one timeline row with both handles, the audio tracks, the mode switch (and the
+limit for "Fit to size"), "Save" and "Full window". Enter saves, Esc closes (or
+stops saving); both keys can be changed. "Save to: D:\Clips ▾" opens the same
+list of export folders as the full window. After saving, the next queued file
+opens; with none left the window closes, or shows "Done: Open / Copy" and
+closes after a few seconds (set in the settings).
+
+## Compressing without the editor
+
+"Compress to N MB" opens a small window with the files, the progress of each
+pass, "Cancel" and the resulting sizes.
+
+- The finished files are put on the clipboard together (when copying is on).
+- Results go next to the originals (`<name>_10MB.mp4`) or into the first
+  ticked export folder (a setting).
+- Nothing is ever overwritten: a taken name becomes `_10MB_2`.
+- A file that does not fit after the retries: you decide to keep or delete it.
+- With everything done and no errors, the window closes by itself.
+- Closing it while working cancels and deletes the unfinished files.
+
+The taskbar button shows the progress of the whole list.
+
+## How to use it
+
+1. Open a video (mp4, mkv, mov, webm, avi, m4v): click it or drag it onto the
+   preview from the file panel on the left, drop a file from Windows, or press
+   "Open…". The panel lists folders first, then videos, newest first, each with
+   a thumbnail, length, size and age; it follows the folder by itself, so new
+   recordings and cuts appear without a restart. Tab hides the side panels.
+2. Click the timeline to place the playhead, drag to scrub.
+3. The yellow handles set the start and the end: drag them, or press I and O
+   at the playhead.
+4. Press "Export" (Ctrl+E). The first time, FrameCut asks for a folder.
+
+The file is named `<source>_cut.mp4`, then `_cut_2`, `_cut_3` and so on.
+Existing files and the source are never overwritten. Codecs that MP4 cannot
+hold (PCM audio, for example) give an MKV.
+
+With no file open, the window shows a drop zone with "Open file…" and up to
+three recent files ("Recent"); a missing one is dimmed and can be removed from
+the list.
+
+### Panel sizes
+
+Panel borders are dragged with the mouse; a double click returns the default.
+The left panel (files and fragments), the "Export" panel and the timeline
+keep the sizes you set; the least sizes come from the width of their content
+in the program's font. In a narrow window the side panels shrink, then hide
+(left first), and come back when the window is wider. Without side panels a
+bottom row holds the mode, size, folder and "Export".
+
+### Export folders
+
+The "Export" panel has a list of export folders, each with a tick, its path and
+"Remove"; "+ Add folder" adds one.
+
+- At least one folder must be ticked; without one "Export" is disabled.
+- A folder that is gone (an unplugged drive, a renamed folder) turns grey,
+  "Folder not found", and loses its tick. The list is checked again every two
+  seconds in the background; the window is redrawn only when something changed.
+- The video is encoded **once**, into the first ticked folder, then copied
+  into the others; a failure in one folder does not stop the rest, and a card
+  "Saved to 2 of 3 folders" lists the reasons.
+- The clipboard gets the file in the first ticked folder.
+
+### Export modes
+
+The mode switch (three buttons) is in the "Export" panel, in the bottom row
+and in the compact window. ← and → change the mode once it has the keyboard.
+
+- **Fast** (default): the video is copied without re-encoding, in seconds and
+  without losing quality. A copy can only start at a keyframe, so the start
+  handle snaps to keyframes and the timeline says where the fragment really
+  starts. Audio is re-encoded only when tracks are mixed or their volume is
+  changed. Files with B-frames may end a few frames later (about 0.05–0.1 s),
+  and copied audio may begin a few frames before the picture (still in sync).
+- **Precise**: frame-exact re-encoding to H.264 or H.265 with resolution (as
+  the source, or 2160p down to 360p by the short side), frame rate (as the
+  source, 24, 30, 60 or your own), video bitrate (Mbit/s, peaks up to 1.5×)
+  and AAC audio per track. Nothing is upscaled. **Presets** keep the codec and
+  these values under a name (`[[precise_presets]]` in `config.toml`).
+- **Fit to size**: re-encoding so the file fits a limit (Discord, e-mail):
+  20 MB (Discord, default), 50 MB, 100 MB or your own. Before export the panel
+  shows the fragment length, video bitrate, resolution and frame rate, audio
+  bitrate and expected size, and warns when quality will be very low; a
+  fragment that cannot fit even at the lowest quality disables "Export" and
+  says how many times shorter it must be.
+
+**How "Fit to size" plans** (thresholds in `crates/core/src/sizefit.rs`;
+1 MB = 1,048,576 bytes): the target is 97 % of the limit; the total bitrate is
+target × 8 / length of the fragment; audio gets 128, 96 or 64 kbit/s per output
+track depending on the budget; video gets the rest. Each resolution step has a
+minimum bitrate (for > 30 fps and ≤ 30 fps); the source resolution and rate are
+tried first, then 30 fps, then 1440 → 1080 → 720 → 480 → 360. Below the
+360p minimum but above 150 kbit/s the file is made with a warning; below
+150 kbit/s the export does not start.
+
+On the processor it is two passes (libx264 or libx265, preset medium; the first
+pass writes its statistics into a unique `%TEMP%\framecut-2pass-…` folder that
+is always removed). On a **video card** it is a single VBR pass aimed 3 % under
+the plan: hardware encoders have no x264-style two-pass statistics. Either way
+the result is an MP4 with `+faststart`, and a file over the limit is written
+again with a lower bitrate (at most twice); if it still does not fit, you
+decide whether to keep it.
+
+### Output format: MP4, WebM, GIF
+
+The "Format" card in the "Export" panel: **MP4** (default), **WebM (VP9)** or
+**GIF**; the last choice is remembered (`output_format`). The file gets `.mp4`,
+`.webm` or `.gif` and the usual name template; the clipboard, "Show in folder"
+and the trash work the same. WebM and GIF are always encoded by the processor
+("Encoded by the processor" under the switch).
+
+- **WebM**: libvpx-vp9 (`-row-mt 1 -deadline good -cpu-used 2`), Opus sound for
+  the tracks that are on. "As the source" is constant quality CRF 32;
+  "Precise" uses its resolution, frame rate and bitrates; "Fit to size" is two
+  VP9 passes at the planned bitrate.
+- **GIF**: two passes, a palette (`palettegen=stats_mode=diff`) and the frames
+  (`paletteuse=dither=bayer:bayer_scale=5`); 10 / 15 / 20 / 30 fps (15 by
+  default, `gif_fps`), width 320 / 480 / 640 / original (480 by default,
+  `gif_width`, never above the source), loops for ever, no sound (the audio
+  settings are hidden). The size is an estimate; over 15 s a warning says the
+  GIF will be very heavy. "Fit to size" lowers the width and frame rate step
+  by step until the estimate fits, at most 5 tries. The progress bar gives the
+  palette 20 % and the frames 80 %; Cancel works in both.
+
+### Encoding on the video card
+
+"Precise" and "Fit to size" have an encoder choice in the "Export" panel:
+**Auto**, **Processor (CPU)**, **NVIDIA** (NVENC), **Intel** (Quick Sync), **AMD** (AMF).
+A choice there applies to this export only; "Reset" and "Change the default…"
+appear next to it. The default is in Settings → Export → "Encoding", with the
+video card quality ("Faster", "Balanced", "Better"), "Fall back to the
+processor" and, under "Video cards", "Detect again".
+
+- Which encoders work is found by a short test encode in the background, once
+  per ffmpeg build, and remembered
+  (`%LOCALAPPDATA%\FrameCut\cache\encoders-v1.toml`). Missing ones are greyed
+  out with the reason on hover (for example, an NVIDIA driver too old for this
+  ffmpeg: NVENC in ffmpeg 9.1 needs driver 610 or newer).
+- **Auto** takes the first working video card (NVIDIA, Intel, AMD), else the
+  processor.
+- NVENC: preset p4/p5/p7 (Precise) or p5/p6/p7 (Fit to size), `-tune hq`,
+  `-rc vbr`, `-rc-lookahead 20`, `-spatial-aq 1`.
+- If the video card fails during an export, it is done again on the processor
+  with a warning, and that encoder is remembered as failing (Auto skips it
+  until "Detect again"). With the fallback off, the export fails instead.
+- Compressing from the context menu uses the default from the settings.
+
+### Expected size and "Fit to limit"
+
+Above "Export" (next to "Save" in the compact window) is the expected size,
+for example "≈ 18.4 MB", updated as the handles move and the mode and tracks
+change. Next to it is the limit (the same as "Fit to size") with an indicator:
+green "fits" under 95 %, yellow "tight" from 95 to 100 % (from 90 % in
+Precise), red "too big" with how many times. "📦 Fit to limit" switches to
+"Fit to size" with that limit. "✕" hides the limit.
+
+The **Fast** estimate sums the real packets from the keyframe the copy starts
+at, plus the container's own data (within 1.3 % on the test files). It needs
+the packet index, read once per file in the background by the same `ffprobe`
+pass as the keyframes and kept in the cache; until then the file's average
+bitrate is used ("refining…"). **Fit to size** uses its plan (within 1 %), and
+**Precise** the bitrates times the length (about 1 % on noisy footage; simple
+pictures come out smaller).
+
+### When the export is done
+
+- Before an export the free space is checked on every disk the file goes to:
+  the expected size plus 10 %. Without it the export does not start: "Not
+  enough room on E:: about 1.2 GB needed, 0.8 GB free".
+- The file is written as `.framecut-<pid>-<n>.tmp` next to its final name and
+  renamed only when it is complete; on an error or cancel it is deleted.
+  Unfinished files of a program that crashed are deleted from the export
+  folders at the next start (only when no process with that id runs).
+- The finished file is read back with ffprobe and its length compared with
+  the fragment (within 0.3 s, or a frame when frames are longer). A difference
+  is a warning only; the file stays.
+- While exporting or compressing, the taskbar button shows the progress. If
+  the window is in the background when the file is ready, the button blinks
+  and a Windows notification says "Export done: <name>, <size>" (or that it
+  failed). Turn it off in Settings → Export → "Notify when done"; "Sound when
+  done" is there too (off by default).
+
+### Clipboard
+
+After an export the finished file (under its final name) is put on the
+clipboard as a file: press Ctrl+V in Explorer, Discord, Telegram or an e-mail.
+Settings → General → "Copy the file to the clipboard after export" turns it off (on by
+default; also a tick in the "Export" panel). "📋 Copy file" copies the last
+result again; any file in the file panel can be copied from its context menu.
+
+On Windows this is `CF_HDROP` plus "Preferred DropEffect = copy", written on
+`windows-sys`; macOS uses `osascript`; Linux uses `wl-copy` or `xclip`. A busy
+clipboard is retried 10 times, 40 ms apart.
+
+### Audio tracks
+
+Each track on the timeline has its name (a click turns it on or off) and a
+volume slider (0–200 %, double click for 100 %). The preview plays the enabled
+tracks at their volume.
+
+- **Mix into one** (default): the enabled tracks are mixed into one, peaks
+  held by a limiter, no clipping. Discord, browsers and players that only play
+  the first track hear everything.
+- **Keep separate**: each enabled track is kept as its own.
+
+A mono track (usually the microphone) goes to both channels at full volume.
+
+### Timeline and playback
+
+- **Waveforms** are normalized by default: each track is drawn so its loudest
+  point is at 90 % of the height (at most 32 times taller; silence stays
+  silent). By the track's name is the factor ("×3.2"); a click switches
+  "Normalized / Normal" for all tracks (also in Settings → Appearance). The
+  sound is not changed. Thin red marks at the top and bottom of a track show
+  where its sound, at its volume, reaches full scale and will clip.
+- The "[" and "]" handles are grabbed only on themselves (±8 points across).
+  Everywhere else over the tracks and the ruler scrubs.
+- Play and Space play the selection: from "[" if the playhead is outside it or
+  on "]", else from the playhead. Playback stops at "]"; with "Loop" it goes on
+  from "[" without a pause. Settings → Playback → "Where playback starts" can make it
+  always "[" or always the playhead.
+- Stepping frame by frame forward reads from one ffmpeg that waits for the
+  next step: 52 ms a step on 4K HEVC instead of 427 ms, 9 ms on 720p H.264
+  instead of 78 ms. Hardware decoding is not used: for single frames it was
+  slower (671 ms against 382 ms on 4K HEVC).
+- "Keyframes" marks the keyframes once zoomed in enough.
+
+### Settings window
+
+The ⚙ button or Ctrl+, (can be changed). Sections on the left: General, Export,
+Playback, Hotkeys, Appearance, About; a search at the top (Ctrl+F) over names,
+descriptions and key combinations. ↑/↓ switch sections; Esc closes the window
+(or first cancels a key being recorded, a replace question or a
+confirmation). A changed row has "Reset". General → Data has the cache and
+"Reset all settings" (with a confirmation): it resets the rows of the settings
+window and the hotkeys, and keeps the language, export folders, mode, presets,
+recent files and panel sizes. Changes are written to `config.toml` 0.4 s after
+the last one and on exit. Old settings files are read without errors: what is
+missing gets its default, and so do values the program does not know.
+
+**Language**: Russian or English (General → "Language / Язык"). At first start
+it follows Windows: Russian on a Russian system, English otherwise. Every text
+is in `assets/lang/ru.json` and `en.json`.
+
+### First-start hint
+
+While no file is open, a "How it works" card with three steps shows over the
+drop zone. "Got it", the cross and Esc put it away until the next start,
+"Don't show again" for good (`onboarding_dismissed` in `config.toml`), and once
+a file is opened it does not come back in that run. Keys and dropping files
+work under it. To see it again: Settings → About → "Show the hint again".
+
+## Hotkeys
+
+Defaults:
+
+| Key | Action |
+|---|---|
+| Space | Play / pause |
+| ← / → | Frame back / forward (the step can be changed) |
+| Shift+← / Shift+→ | Jump back / forward (5 s, can be changed) |
+| I / O | Selection start / end at the playhead |
+| Home / End | To the selection start / end |
+| L | Loop |
+| Ctrl+E | Export |
+| Ctrl+O | Open a file |
+| Ctrl+, | Settings |
+| Tab | Show / hide the side panels |
+| M / Shift+M | Game (track 1) / microphone (track 2) on or off |
+| Enter / Esc | Compact window: save / close |
+| Mouse wheel over the timeline | Zoom around the mouse |
+| Shift+wheel | Scroll the timeline |
+
+Change them in Settings → Hotkeys (the wheel cannot be changed). Click a
+combination: "Press a key…" appears and the next press (with Ctrl, Shift, Alt)
+becomes the new one. Esc cancels, Backspace or Delete clear it. A combination
+already in use offers "Replace" or "Cancel". They are stored in `[keybinds]` of
+`config.toml`, one per action (`play_pause = "Space"`; an empty string means
+none); actions missing from the file get their default.
+
+## Where things are kept
+
+On first start FrameCut copies QuickCut's settings
+(`%APPDATA%\QuickCut\config\config.toml`) if it has none of its own, leaves
+`migrated-from-quickcut.txt` and never does it again. The old folders are not
+touched.
+
+- Settings: `%APPDATA%\FrameCut\config\config.toml`.
+- Cache: `%LOCALAPPDATA%\FrameCut\cache`. `media-v2\<key>` holds the
+  thumbnails, waveform, frame index and packet sizes of one video (the key is a
+  hash of its path, size and modification time), `list-v1` the thumbnails of
+  the file list and "Recent", `encoders-v1.toml` which encoders work. The
+  number in a name is the format's version: a new format gets a new folder.
+  One limit covers it all, set in Settings → General → Data (250 MB – 2 GB,
+  500 MB by default): past it, what was used longest ago goes first, never the
+  open video. The size and "Clear" are there too. The 0.4 cache
+  (`cache\<key>`, `FrameCut\thumbs`) is removed in the background at the
+  first start of 0.5.
+- Export logs: `%LOCALAPPDATA%\FrameCut\data\logs` ("Open ffmpeg log" after an
+  error).
+- Journal: `%APPDATA%\FrameCut\logs\framecut.log`, up to 5 files of 1 MB
+  (`framecut.1.log` is the previous one). Info, warnings and errors: files
+  opened, every ffmpeg and ffprobe run with its full command and exit code,
+  the last 40 lines of its stderr on an error, disk errors; written by its own
+  thread. A crash adds its message, place and backtrace and shows a window with
+  "Copy report", "Open the journal folder" and "Close"; running ffmpeg
+  processes are stopped and unfinished files removed. "Copy report" (also in
+  the export error window and Settings → About) puts on the clipboard the
+  versions of FrameCut, Windows and ffmpeg, the encoder, the last ffmpeg
+  command with the end of its stderr and the last journal lines, with the
+  Windows user name in paths replaced by `%USERPROFILE%`.
+
+## Development
+
+```powershell
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+`crates/core` holds all the FFmpeg work and knows nothing of the interface;
+`crates/app` is the window (egui/eframe). `crates/core/tests/ffmpeg.rs` makes
+test videos (two tracks with 440 and 1000 Hz tones, H.264, HEVC in MKV with
+B-frames, a rotated phone video, PCM in MKV, no audio; every frame encodes its
+own number, so the tests check exactly which frame a cut starts on), exports
+them and checks the results with ffprobe and the audio spectrum. Without FFmpeg
+in `PATH` these tests are skipped. The clipboard test replaces the clipboard,
+so it runs only by hand: `cargo test -p framecut-core clipboard -- --ignored`.
+A long file is measured by hand:
+
+```powershell
+$env:FRAMECUT_LONG_FILE = 'D:\Videos\long recording.mp4'; cargo test --release -p framecut-core --test ffmpeg long_file -- --ignored --nocapture
+```
+
+Environment variables:
+
+- `FRAMECUT_TRACE=1`: a trace of what happens (packet index reading, frame
+  times while the mouse button is held, each step of Play).
+- `FRAMECUT_PERF=1` (or Settings → Performance log): writes to
+  `%APPDATA%\FrameCut\perf.log`, up to 1 MB before it starts over and the
+  previous file is kept as `perf.old.log`. It records the time of each Play,
+  preview frame, timeline and list thumbnail, waveform, frame index, export,
+  encoder check, opening the sound device, creating the window and the first
+  frame. A Play line gives milliseconds from the click (`ffmpeg_spawned`,
+  `first_packet`, `first_frame_decoded`, `first_frame_shown`,
+  `audio_started`), plus `seek_ms`, `hwaccel_init_ms` and `decoder_reused`. A
+  negative value is a step done ahead, before the click.
+- `FRAMECUT_RENDERER=wgpu`: draw with wgpu instead of OpenGL (glow), which
+  shows the window about 0.3 s sooner and is the default; FrameCut falls back
+  to wgpu by itself when OpenGL does not start.
+- `FRAMECUT_UPDATE_REPO=owner/repo`: the repository for the update check.
+
+### Continuous integration and releases
+
+`.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy -- -D
+warnings` and `cargo test` on `windows-latest` for every push and pull request
+(read-only token). `.github/workflows/release.yml` runs on a `v*` tag: it checks
+that the tag matches the version in `Cargo.toml`, runs
+`scripts\build-release.ps1 -Ffmpeg BtbN` (the newest stable ffmpeg branch from
+BtbN/FFmpeg-Builds, checked against `checksums.sha256` of the same release),
+and publishes a GitHub Release with `FrameCut-<version>.zip`, its `.sha256` and
+the `CHANGELOG.md` section of that version (`scripts\release-notes.ps1`). Only
+this workflow may write (`contents: write`), with the token GitHub gives the
+run; no secrets are stored. To release:
+
+```powershell
+git tag v0.5.0
+git push --tags
+```
+
+`scripts\make-test-videos.ps1` makes a similar set of files in `testdata\`
+for trying the program by hand. `scripts\check-menu\check-menu.ps1` checks the
+context menu the way Explorer builds it; run it in a normal PowerShell window.
+
+### Playback latency
+
+The player gets ready ahead: 60 ms after the playhead stops, ffmpeg starts for
+the picture and the sound and fills small buffers (0.5 s of sound, 4 frames).
+Pause stops nothing: the sound fades out in 5 ms, the processes wait, and Play
+goes on from the same place. The sound device is opened once, after the window
+shows; in shared mode Windows gives it a 10 ms buffer and about 32 ms of
+output latency.
+
+```powershell
+.\target\release\framecut.exe --bench-latency "video.mp4" | Out-Host
+```
+
+runs 20 Play/Pause cycles in place, Play right after and a second after a
+seek, checks the drift after 50 cycles, the playback speed, and that no ffmpeg
+is left.

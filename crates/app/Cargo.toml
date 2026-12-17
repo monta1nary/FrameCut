@@ -1,0 +1,25 @@
+[package]
+name = "framecut"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+framecut-core.workspace = true
+anyhow.workspace = true
+cpal.workspace = true
+eframe.workspace = true
+image.workspace = true
+rfd.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The taskbar button's progress (ITaskbarList3, a COM interface). Already in
+# the build through the sound and graphics libraries.
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[build-dependencies]
+winresource = "0.1"

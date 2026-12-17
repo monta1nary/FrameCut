@@ -1,0 +1,204 @@
+//! A crash: what the program does when its own code fails.
+//!
+//! The panic hook writes the message, the place and the backtrace to the
+//! journal. A failure on the window's thread ends the program: before it goes,
+//! every ffmpeg it started is ended, their unfinished files are deleted, a
+//! report is written next to the journal and a small window is started (the
+//! same program, `--crash-report <file>`) that says what happened and offers
+//! «Скопировать отчёт», «Открыть папку журналов» and «Закрыть». A failure in
+//! a background task (a thumbnail, the cache) loses only that task: it is
+//! written down and mentioned once, and the program goes on.
+
+use std::backtrace::Backtrace;
+use std::panic::PanicHookInfo;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use eframe::egui::{self, Align, Layout, Margin, vec2};
+use framecut_core::i18n::t;
+use framecut_core::{applog, process, report};
+
+use crate::theme::{self, BG, MUTED, TEXT};
+use crate::widgets;
+
+/// The last background task that failed, for the window to mention once.
+static BACKGROUND: Mutex<Option<String>> = Mutex::new(None);
+
+/// A background failure since the last call, if any.
+pub fn take_background() -> Option<String> {
+    BACKGROUND.try_lock().ok()?.take()
+}
+
+pub fn install() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        handle(info);
+        // The usual message on the console, for a debug build.
+        default(info);
+    }));
+}
+
+fn message(info: &PanicHookInfo<'_>) -> String {
+    let payload = info.payload();
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".into())
+}
+
+fn handle(info: &PanicHookInfo<'_>) {
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("unnamed").to_string();
+    let place = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_default();
+    let what = message(info);
+    let backtrace = Backtrace::force_capture();
+    applog::error(format_args!(
+        "panic in thread '{name}' at {place}: {what}\n{backtrace}"
+    ));
+    if name != "main" {
+        if let Ok(mut slot) = BACKGROUND.try_lock() {
+            *slot = Some(format!("{what} ({place})"));
+        }
+        applog::flush(Duration::from_secs(1));
+        return;
+    }
+    process::clean_up_after_crash();
+    let text = report::text(&report::facts(Some(format!(
+        "panic in thread '{name}' at {place}: {what}"
+    ))));
+    if let Some(file) = write_report(&text) {
+        applog::info(format_args!("crash report: {}", file.display()));
+        show_window(&file);
+    }
+    applog::flush(Duration::from_secs(2));
+}
+
+/// `crash-<time>.txt` in the journal's folder (the temporary folder failing that).
+fn write_report(text: &str) -> Option<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let name = format!("crash-{stamp}.txt");
+    let dirs = applog::dir().into_iter().chain([std::env::temp_dir()]);
+    dirs.map(|dir| dir.join(&name)).find(|path| {
+        path.parent()
+            .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+            && std::fs::write(path, text).is_ok()
+    })
+}
+
+/// Starts the program again to show the report: this one is going.
+fn show_window(report: &Path) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if let Err(e) = std::process::Command::new(exe)
+        .arg(CRASH_FLAG)
+        .arg(report)
+        .spawn()
+    {
+        applog::warn(format_args!("the crash window did not start: {e}"));
+    }
+}
+
+/// The command line of the window that shows a report.
+pub const CRASH_FLAG: &str = "--crash-report";
+
+/// «Произошла ошибка»: the window of `--crash-report <file>`.
+pub fn show(report: PathBuf) -> eframe::Result {
+    let text = std::fs::read_to_string(&report).unwrap_or_default();
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(crate::APP_NAME)
+        .with_inner_size([500.0, 250.0])
+        .with_resizable(false)
+        .with_minimize_button(false)
+        .with_maximize_button(false);
+    #[cfg(windows)]
+    let viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData::default()));
+    let options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "FrameCut crash",
+        options,
+        Box::new(move |cc| {
+            crate::winicon::apply(cc);
+            crate::winframe::apply(cc);
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(CrashWindow {
+                text,
+                copied: false,
+            }))
+        }),
+    )
+}
+
+struct CrashWindow {
+    text: String,
+    copied: bool,
+}
+
+impl eframe::App for CrashWindow {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let frame = egui::Frame::new().fill(BG).inner_margin(Margin::same(24));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            widgets::text(
+                ui,
+                t("crash.title"),
+                theme::semibold(theme::SIZE_TITLE),
+                TEXT,
+            );
+            widgets::text(ui, t("crash.body"), theme::font(theme::SIZE_BODY), MUTED);
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let copy = widgets::primary_button(
+                        ui,
+                        t("report.copy"),
+                        vec2(180.0, 34.0),
+                        !self.text.is_empty(),
+                    )
+                    .on_hover_text(t("report.copy_hint"));
+                    if copy.clicked() {
+                        ui.ctx().copy_text(self.text.clone());
+                        self.copied = true;
+                    }
+                    if widgets::secondary_button(ui, t("report.open_logs"))
+                        .on_hover_text(t("report.open_logs_hint"))
+                        .clicked()
+                    {
+                        open_logs();
+                    }
+                    if widgets::secondary_button(ui, t("crash.close")).clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                if self.copied {
+                    widgets::text(ui, t("report.copied"), theme::font(theme::SIZE_BODY), MUTED);
+                }
+            });
+        });
+    }
+}
+
+/// «Скопировать отчёт» of an export's failure or of «О программе».
+pub fn report_text(problem: Option<String>) -> String {
+    report::text(&report::facts(problem))
+}
+
+/// Opens `%APPDATA%\FrameCut\logs` in Explorer.
+pub fn open_logs() {
+    let Some(dir) = applog::dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = process::open_with_default_app(&dir) {
+        applog::warn(format_args!("could not open {}: {e}", dir.display()));
+    }
+}

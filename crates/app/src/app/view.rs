@@ -1,0 +1,2059 @@
+//! The editor: the row under the title, the picture, transport, timeline, the
+//! hint row and the bar with the export mode, size and «Экспорт».
+
+use eframe::egui::{
+    Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, PopupCloseBehavior, Rect,
+    Response, Sense, UiBuilder, epaint::RectShape, pos2, vec2,
+};
+
+use super::*;
+use crate::theme::{BG, SIDE};
+use crate::widgets::Icon;
+use framecut_core::config::{OutputFormat, WaveMode};
+
+pub(super) const ROW_H: f32 = 44.0;
+/// Radius of Play in the transport row.
+pub(super) const PLAY_R: f32 = widgets::PLAY_R;
+/// Room above and below Play inside the transport row.
+const TRANSPORT_PAD: f32 = 8.0;
+/// The transport row: Play whole, with room above and below.
+pub(super) const TRANSPORT_H: f32 = 2.0 * PLAY_R + 2.0 * TRANSPORT_PAD;
+pub(super) const HINT_H: f32 = 26.0;
+/// Between the preview card and the transport row (the editor's top margin).
+const PREVIEW_GAP: f32 = 8.0;
+/// Between the transport, the timeline and the hint row.
+const EDITOR_GAP: f32 = 6.0;
+/// The frame-step buttons beside Play.
+const STEP_W: f32 = crate::icons::STEP_HIT;
+/// Between the buttons' click areas.
+const BUTTON_GAP: f32 = crate::icons::TRANSPORT_GAP;
+/// Previous frame, Play, next frame, with their gaps.
+pub(super) const BUTTONS_W: f32 = STEP_W + BUTTON_GAP + 2.0 * PLAY_R + BUTTON_GAP + STEP_W;
+/// «Экспорт» in the bottom bar.
+pub(super) const EXPORT_W: f32 = 160.0;
+/// Room the editor panel takes above and below the timeline: its top
+/// margin, the transport, the hint row and the gaps between them. All of it
+/// is laid out with these numbers alone, so a panel given an exact height
+/// never spills over the picture.
+pub(super) const EDITOR_FIXED_H: f32 = PREVIEW_GAP + TRANSPORT_H + EDITOR_GAP + EDITOR_GAP + HINT_H;
+
+pub(super) const MODES: [(ExportMode, &str, &str); 3] = [
+    (ExportMode::Fast, "mode.fast", "mode.fast_hint"),
+    (ExportMode::Precise, "mode.precise", "mode.precise_hint"),
+    (ExportMode::FitSize, "mode.fit", "mode.fit_hint"),
+];
+
+/// WebM is always encoded: «Как исходник» is VP9 at the source's size, not a copy.
+pub(super) const WEBM_MODES: [(ExportMode, &str, &str); 3] = [
+    (
+        ExportMode::Fast,
+        "mode.webm_source",
+        "mode.webm_source_hint",
+    ),
+    (
+        ExportMode::Precise,
+        "mode.precise",
+        "mode.webm_precise_hint",
+    ),
+    (ExportMode::FitSize, "mode.fit", "mode.fit_hint"),
+];
+
+/// A GIF is made at its own width and rate, or made to fit a size.
+pub(super) const GIF_MODES: [(ExportMode, &str, &str); 2] = [
+    (ExportMode::Fast, "mode.gif_plain", "mode.gif_plain_hint"),
+    (ExportMode::FitSize, "mode.fit", "mode.gif_fit_hint"),
+];
+
+/// The mode switch of an output format.
+pub(super) fn modes_for(
+    format: OutputFormat,
+) -> &'static [(ExportMode, &'static str, &'static str)] {
+    match format {
+        OutputFormat::Mp4 => &MODES,
+        OutputFormat::WebM => &WEBM_MODES,
+        OutputFormat::Gif => &GIF_MODES,
+    }
+}
+
+/// The output format as a segmented switch.
+pub(super) const FORMATS: [(OutputFormat, &str, &str); 3] = [
+    (OutputFormat::Mp4, "format.mp4", "format.mp4_hint"),
+    (OutputFormat::WebM, "format.webm", "format.webm_hint"),
+    (OutputFormat::Gif, "format.gif", "format.gif_hint"),
+];
+
+pub(super) fn format_tab_list() -> Vec<widgets::Tab<'static>> {
+    FORMATS
+        .iter()
+        .map(|&(_, label, hint)| widgets::Tab::new(t(label), t(hint)))
+        .collect()
+}
+
+pub(super) fn format_tabs(ui: &mut Ui, format: &mut OutputFormat, width: Option<f32>) {
+    let tabs = format_tab_list();
+    let mut k = FORMATS.iter().position(|f| f.0 == *format).unwrap_or(0);
+    if widgets::segmented_tabs(ui, &mut k, &tabs, width).changed() {
+        *format = FORMATS[k].0;
+    }
+}
+
+/// Cells of the mode switch: `modes` names them by keys of the language tables.
+pub(super) fn mode_tab_list(
+    modes: &[(ExportMode, &'static str, &'static str)],
+) -> Vec<widgets::Tab<'static>> {
+    modes
+        .iter()
+        .map(|&(_, label, hint)| widgets::Tab::new(t(label), t(hint)))
+        .collect()
+}
+
+/// The export mode as a segmented switch; `width`: `None` for its own.
+pub(super) fn mode_tabs(
+    ui: &mut Ui,
+    mode: &mut ExportMode,
+    modes: &[(ExportMode, &'static str, &'static str)],
+    width: Option<f32>,
+) {
+    let tabs = mode_tab_list(modes);
+    let mut k = modes.iter().position(|m| m.0 == *mode).unwrap_or(0);
+    if widgets::segmented_tabs(ui, &mut k, &tabs, width).changed() {
+        *mode = modes[k].0;
+    }
+}
+
+/// Heights the transport and timeline may take: from what they need (and at
+/// least [`config::TIMELINE_H_MIN`]) to a share of the window.
+pub(super) fn editor_range(needed: f32, window_h: f32) -> (f32, f32) {
+    let low = needed.max(config::TIMELINE_H_MIN).ceil();
+    (
+        low,
+        (window_h * config::TIMELINE_H_MAX_SHARE).floor().max(low),
+    )
+}
+
+/// A panel's frame: a fill and side margins.
+pub(super) fn frame(fill: Color32, x: f32, top: f32, bottom: f32) -> Frame {
+    Frame::new().fill(fill).inner_margin(Margin {
+        left: x as i8,
+        right: x as i8,
+        top: top as i8,
+        bottom: bottom as i8,
+    })
+}
+
+/// The limit link when the size is not compared with one.
+fn no_limit() -> &'static str {
+    t("size.no_limit")
+}
+/// «Подогнать под лимит».
+fn fit_link() -> &'static str {
+    t("size.fit_link")
+}
+/// The folder in the bottom bar is at most this wide.
+const FOLDER_MAX_W: f32 = 260.0;
+/// The speed switch in the transport row: its height, a cell's width, the
+/// width folded to one button, its distance from «Выбрано …» and the least
+/// distance from the frame step on its left.
+pub(super) const SPEED_H: f32 = 30.0;
+const SPEED_CELL_W: f32 = 46.0;
+pub(super) const SPEED_FOLDED_W: f32 = 64.0;
+pub(super) const SPEED_TO_CHOSEN: f32 = 20.0;
+pub(super) const SPEED_MIN_GAP: f32 = 24.0;
+/// Between the checkboxes and the speed switch.
+const CHECKS_GAP: f32 = 24.0;
+
+/// Width of the speed switch with `cells` cells.
+fn speed_switch_w(cells: usize) -> f32 {
+    widgets::tabs_width_for(&vec![SPEED_CELL_W - 32.0; cells])
+}
+
+/// What the transport row holds, measured.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TransportWidths {
+    pub time: f32,
+    pub total: f32,
+    pub chosen: f32,
+    pub speed: f32,
+    pub checks: f32,
+}
+
+/// Where the transport row's parts go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TransportPlan {
+    pub show_total: bool,
+    pub buttons_x: f32,
+    pub speed_x: f32,
+    pub speed_w: f32,
+    pub speed_folded: bool,
+    /// The checkboxes' left edge, when they fit.
+    pub checks_x: Option<f32>,
+}
+
+/// The transport row from `left` to `right`: the time on the left; the frame
+/// steps and Play in the middle (moved aside only when there is no room);
+/// «Выбрано …» on the right with the speed switch 20 before it, folded to one
+/// button when the full one would come closer than 24 to the frame step; the
+/// checkboxes left of the switch when they fit.
+pub(super) fn plan_transport(left: f32, right: f32, w: TransportWidths) -> TransportPlan {
+    let row_w = right - left;
+    let show_total = row_w
+        > w.time
+            + 10.0
+            + w.total
+            + 24.0
+            + BUTTONS_W
+            + SPEED_MIN_GAP
+            + w.speed
+            + SPEED_TO_CHOSEN
+            + w.chosen;
+    let left_end =
+        left + if show_total {
+            w.time + 10.0 + w.total
+        } else {
+            w.time
+        } + 24.0;
+    let right_start = right - w.chosen - SPEED_TO_CHOSEN;
+    let centred = (left + right) / 2.0 - BUTTONS_W / 2.0;
+    let place = |speed_w: f32, checks: bool| {
+        let speed_x = right_start - speed_w;
+        let mut limit = speed_x - SPEED_MIN_GAP;
+        let checks_x = speed_x - CHECKS_GAP - w.checks;
+        if checks {
+            limit = checks_x - SPEED_MIN_GAP;
+        }
+        let buttons_x = centred.min(limit - BUTTONS_W).max(left_end);
+        let fits = buttons_x + BUTTONS_W <= limit + 0.01;
+        (
+            fits,
+            TransportPlan {
+                show_total,
+                buttons_x,
+                speed_x,
+                speed_w,
+                speed_folded: speed_w < w.speed,
+                checks_x: checks.then_some(checks_x),
+            },
+        )
+    };
+    for (speed_w, checks) in [(w.speed, true), (SPEED_FOLDED_W, true), (w.speed, false)] {
+        let (fits, plan) = place(speed_w, checks);
+        if fits {
+            return plan;
+        }
+    }
+    place(SPEED_FOLDED_W, false).1
+}
+
+/// The picture's place in `area`: as big as fits with its proportions
+/// (`size`, as shown), centred. No bars around it: the card is the frame.
+pub(super) fn fit_frame(area: Rect, size: (u32, u32)) -> Rect {
+    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    let scale = (area.width() / w).min(area.height() / h).max(0.0);
+    Rect::from_center_size(area.center(), vec2(w * scale, h * scale))
+}
+
+/// The speed switch folded to one button: the current speed and a chevron
+/// in the switch's well; a click opens 0.5× / 1× / 2× under it.
+fn speed_menu(ui: &mut Ui, k: &mut usize, labels: &[String], width: f32) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, SPEED_H), Sense::click());
+    let current = labels.get(*k).cloned().unwrap_or_default();
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, &current)
+    });
+    if ui.is_rect_visible(rect) {
+        let r = theme::snap(ui.ctx(), rect);
+        let h = crate::anim::hover(ui.ctx(), resp.id, resp.hovered() && enabled);
+        let p = ui.painter();
+        p.rect_filled(r, CornerRadius::same(theme::R_CARD), theme::TRACK);
+        p.rect_stroke(
+            r,
+            CornerRadius::same(theme::R_CARD),
+            egui::Stroke::new(1.0, crate::anim::mix(theme::LINE, theme::EDGE_HOVER, h)),
+            egui::StrokeKind::Inside,
+        );
+        let color = crate::anim::mix(theme::TEXT_SOFT, TEXT, h);
+        p.text(
+            pos2(r.left() + 12.0, r.center().y),
+            Align2::LEFT_CENTER,
+            &current,
+            theme::semibold(theme::SIZE_BODY),
+            color,
+        );
+        crate::icons::paint(
+            p,
+            Icon::ChevronDown,
+            pos2(r.right() - 14.0, r.center().y + 1.0),
+            crate::icons::SIZE,
+            color,
+        );
+    }
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let resp = resp.on_hover_text(tr!("view.speed_menu_hint", speed = current));
+    egui::Popup::from_toggle_button_response(&resp)
+        .close_behavior(PopupCloseBehavior::CloseOnClick)
+        .gap(6.0)
+        .show(|ui| {
+            ui.set_min_width(width);
+            for (i, speed) in SPEEDS.iter().enumerate() {
+                if ui.selectable_label(i == *k, speed_text(*speed)).clicked() {
+                    *k = i;
+                }
+            }
+        });
+}
+
+/// "0,5×", "2×".
+pub(super) fn speed_text(speed: f64) -> String {
+    tr!(
+        "speed.value",
+        value = framecut_core::i18n::decimal_trimmed(speed, 1)
+    )
+}
+
+/// Widths of the size line's parts, as [`App::size_line`] draws them: the
+/// size with its dot, the limit caption ("· влезает в 25 МБ"), and
+/// «Подогнать под лимит» with its gap (0 when there is none).
+fn size_parts(ui: &Ui, s: &SizeStatus, size_font: f32) -> [f32; 3] {
+    let p = ui.painter();
+    let plain = |t: &str| {
+        p.layout_no_wrap(t.to_string(), theme::font(theme::SIZE_BODY), MUTED)
+            .size()
+            .x
+    };
+    let dot = if s.fits { 16.0 } else { 0.0 };
+    let size = p
+        .layout_job(theme::tabular(
+            ui.ctx(),
+            &s.size,
+            theme::semibold(size_font),
+            TEXT,
+        ))
+        .size()
+        .x;
+    let caption =
+        plain(&s.before) + plain(s.limit.as_deref().unwrap_or(no_limit())) + plain(&s.after);
+    let fit = if s.fit_link.is_some() {
+        16.0 + plain(fit_link())
+    } else {
+        0.0
+    };
+    [(dot + size).ceil(), caption.ceil(), fit.ceil()]
+}
+
+/// "D:\…": a path at its shortest, its drive (or server) alone.
+fn drive_only(path: &Path) -> String {
+    let full = path.display().to_string();
+    let head = full
+        .split(['\\', '/'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    if full.starts_with("\\\\") {
+        format!("\\\\{head}\\…")
+    } else {
+        format!("{head}\\…")
+    }
+}
+
+/// "0,48 с".
+fn seconds_2(seconds: f64) -> String {
+    tr!("unit.s", value = i18n::decimal(seconds.max(0.0), 2))
+}
+
+/// Bitrate, size and frame rate chosen by "fit to size", for a hover text.
+fn plan_text(plan: &sizefit::Plan, info: &MediaInfo, length: f64, limit_mb: f64) -> String {
+    let fps = if (plan.fps - plan.fps.round()).abs() < 0.01 {
+        format!("{:.0}", plan.fps)
+    } else {
+        i18n::decimal(plan.fps, 2)
+    };
+    let audio = match plan.audio_tracks {
+        0 => t("plan.no_audio").to_string(),
+        1 => tr!("plan.audio_one", kbps = plan.audio_kbps_per_track),
+        n => tr!("plan.audio_many", n = n, kbps = plan.audio_kbps_per_track),
+    };
+    let mut text = tr!(
+        "plan.text",
+        length = timecode(length),
+        kbps = plan.video_kbps,
+        width = plan.width,
+        height = plan.height,
+        fps = fps,
+        audio = audio,
+        size = mb_text(plan.expected_bytes),
+        limit = export::format_mb(limit_mb),
+    );
+    let (w, h) = info.video.display_size();
+    if plan.scaled {
+        text += "\n";
+        text += &tr!("plan.scaled", width = w, height = h);
+    }
+    if plan.fps_reduced {
+        text += "\n";
+        text += t("plan.fps_reduced");
+    }
+    if plan.capped {
+        text += "\n";
+        text += t("plan.capped");
+    }
+    text
+}
+
+impl App {
+    /// Which side panels are shown, (left, right): switched on and with room
+    /// next to the middle; in a narrowing window the left one goes first.
+    pub(super) fn panels_shown(&self, ctx: &egui::Context) -> (bool, bool) {
+        if !self.config.show_panels {
+            return (false, false);
+        }
+        self.minimums().panels_fit(ctx.content_rect().width())
+    }
+
+    /// The full window.
+    pub(super) fn full(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let window = ctx.content_rect();
+        let mins = self.minimums();
+        let (show_left, show_right) = self.panels_shown(&ctx);
+        let status = self.size_status();
+        let hold_thumbs = self.thumbs_held(&ctx);
+        egui::Panel::top("row")
+            .exact_size(ROW_H)
+            .frame(frame(BG, theme::PAD, 0.0, 0.0))
+            .show_separator_line(false)
+            .show(ui, |ui| self.top_row(ui, show_left || show_right));
+        let mut look = timeline::Look {
+            compact: false,
+            keyframes: self.config.show_keyframes,
+            fragments: show_left,
+            height: None,
+            hold_thumbs,
+            wave: self.config.wave_mode,
+        };
+        let fixed = EDITOR_FIXED_H;
+        let editor_low = self.doc.as_ref().map_or(0.0, |doc| {
+            editor_range(
+                fixed + timeline::heights(look, doc.media.info.audio.len()).0,
+                window.height(),
+            )
+            .0
+        });
+        // Under the row, the picture keeps its least height; the bar and the
+        // editor share the rest.
+        let below_picture = window.height() - ROW_H - theme::PREVIEW_MIN_H;
+        let mut bar = None;
+        let mut bar_h = 0.0;
+        if let Some(status) = &status
+            && !show_right
+        {
+            let bar_max =
+                (below_picture - editor_low).clamp(config::BOTTOM_H.min, config::BOTTOM_H.max);
+            bar_h = config::BOTTOM_H.clamp(self.sizes.bottom_h).min(bar_max);
+            let shown = egui::Panel::bottom("bar")
+                .exact_size(bar_h)
+                .frame(frame(SIDE, theme::PAD, 0.0, 0.0))
+                .show_separator_line(false)
+                .show(ui, |ui| self.bottom_bar(ui, status));
+            bar = Some((shown.response.rect, bar_max));
+        }
+        let (mut left, mut right) = (None, None);
+        let (left_w, right_w) = if show_left {
+            self.sizes.side_widths(window.width(), &mins)
+        } else {
+            (0.0, self.sizes.right_alone(window.width(), &mins))
+        };
+        if show_left {
+            left = Some(self.left_panel(ui, status.as_ref(), left_w));
+        } else {
+            self.browser_rect = None;
+        }
+        if show_right {
+            right = Some(self.right_panel(ui, status.as_ref(), right_w));
+        }
+        let mut editor = None;
+        if let Some(doc) = &self.doc {
+            let (low_tracks, natural_tracks) = timeline::heights(look, doc.media.info.audio.len());
+            let (low, high) = editor_range(fixed + low_tracks, window.height());
+            let range = (low, high.min(below_picture - bar_h).max(low));
+            // Not dragged: as high as the tracks need, lower only when the
+            // picture would get less than its least height.
+            let height = match self.sizes.timeline_h {
+                Some(h) => Some(h.clamp(range.0, range.1)),
+                None if fixed + natural_tracks > range.1 => Some(range.1),
+                None => None,
+            };
+            look.height = height.map(|h| h - fixed);
+            let mut panel = egui::Panel::bottom("editor")
+                .frame(frame(BG, theme::PAD, PREVIEW_GAP, 0.0))
+                .show_separator_line(false)
+                .resizable(false);
+            if let Some(h) = height {
+                panel = panel.exact_size(h);
+            }
+            let shown = panel.show(ui, |ui| {
+                // Only the gaps below: egui's own spacing is not in EDITOR_FIXED_H.
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.transport(ui);
+                ui.add_space(EDITOR_GAP);
+                self.timeline_ui(ui, look);
+                ui.add_space(EDITOR_GAP);
+                let room = ui.available_height() - HINT_H;
+                if height.is_some() && room > 0.0 {
+                    ui.add_space(room);
+                }
+                self.hint_row(ui, status.as_ref(), false);
+            });
+            editor = Some((shown.response.rect, range));
+        }
+        self.update_playback(&ctx);
+        self.update_reverse(&ctx);
+        self.update_still(&ctx);
+        self.prepare_playback(&ctx);
+        // A file opened over the empty state: its view fades in, nothing moves.
+        let shown = crate::anim::toggle(
+            ui.ctx(),
+            egui::Id::unique("file-view"),
+            self.doc.is_some(),
+            theme::ANIM_VIEW_MS,
+        );
+        if self.doc.is_none() && self.tools.is_ok() {
+            // No file: the drop zone and «Недавние», no player or timeline.
+            egui::CentralPanel::default()
+                .frame(frame(BG, theme::PAD, theme::PAD, theme::PAD))
+                .show(ui, |ui| self.empty_state(ui));
+        } else {
+            egui::CentralPanel::default()
+                .frame(frame(BG, theme::PAD, 0.0, 0.0))
+                .show(ui, |ui| {
+                    if shown < 1.0 {
+                        ui.multiply_opacity(shown.max(0.0));
+                    }
+                    self.preview(ui)
+                });
+        }
+        self.splitters(ui, window, &mins, [left, right], bar, editor);
+    }
+
+    /// The lines between the panels: dragged to resize, double-clicked to go
+    /// back to the default. Sizes reach the settings when the mouse is let go.
+    fn splitters(
+        &mut self,
+        ui: &mut Ui,
+        window: Rect,
+        mins: &minimums::Minimums,
+        [left, right]: [Option<Rect>; 2],
+        bar: Option<(Rect, f32)>,
+        editor: Option<(Rect, (f32, f32))>,
+    ) {
+        use widgets::Split;
+        let mut moved = false;
+        let before = self.sizes;
+        let (left_w, right_w) = match (left, right) {
+            (Some(l), Some(r)) => (l.width(), r.width()),
+            (Some(l), None) => (l.width(), 0.0),
+            (None, Some(r)) => (0.0, r.width()),
+            (None, None) => (0.0, 0.0),
+        };
+        let (left_span, right_span) = (mins.left_span(), mins.right_span());
+        // A panel stops at what its content needs, and cannot push into the
+        // middle's least width either.
+        let side_max = |other: f32, span: config::Span| {
+            (window.width() - mins.center_w - other).clamp(span.min, span.max)
+        };
+        if let Some(r) = left {
+            let s = widgets::splitter(
+                ui,
+                egui::Id::unique("split-left"),
+                Split::Vertical {
+                    x: r.right() - 0.5,
+                    y: r.y_range(),
+                },
+            );
+            if let Some(x) = s.dragging {
+                self.sizes.left_w =
+                    (x - window.left()).clamp(left_span.min, side_max(right_w, left_span));
+                // Squeezed by a narrow window, the other panel now keeps what it shows.
+                self.sizes.right_w = right_w;
+                moved = true;
+            }
+            if s.reset {
+                self.sizes.left_w = left_span.default;
+            }
+            if s.released || s.reset {
+                self.config.panel_left_w = self.sizes.left_w;
+                self.config.panel_right_w = self.sizes.right_w;
+            }
+        }
+        if let Some(r) = right {
+            let s = widgets::splitter(
+                ui,
+                egui::Id::unique("split-right"),
+                Split::Vertical {
+                    x: r.left() + 0.5,
+                    y: r.y_range(),
+                },
+            );
+            if let Some(x) = s.dragging {
+                self.sizes.right_w =
+                    (window.right() - x).clamp(right_span.min, side_max(left_w, right_span));
+                if left.is_some() {
+                    self.sizes.left_w = left_w;
+                }
+                moved = true;
+            }
+            if s.reset {
+                self.sizes.right_w = right_span.default;
+            }
+            if s.released || s.reset {
+                self.config.panel_left_w = self.sizes.left_w;
+                self.config.panel_right_w = self.sizes.right_w;
+            }
+        }
+        if let Some((r, bar_max)) = bar {
+            let s = widgets::splitter(
+                ui,
+                egui::Id::unique("split-bar"),
+                Split::Horizontal {
+                    y: r.top() + 0.5,
+                    x: r.x_range(),
+                },
+            );
+            if let Some(y) = s.dragging {
+                self.sizes.bottom_h = config::BOTTOM_H.clamp(window.bottom() - y).min(bar_max);
+                moved = true;
+            }
+            if s.reset {
+                self.sizes.bottom_h = config::BOTTOM_H.default;
+            }
+            if s.released || s.reset {
+                self.config.bottom_h = self.sizes.bottom_h;
+            }
+        }
+        if let Some((r, (low, high))) = editor {
+            let s = widgets::splitter(
+                ui,
+                egui::Id::unique("split-editor"),
+                Split::Horizontal {
+                    y: r.top() + 0.5,
+                    x: r.x_range(),
+                },
+            );
+            if let Some(y) = s.dragging {
+                self.sizes.timeline_h = Some((r.bottom() - y).clamp(low, high).round());
+                moved = true;
+            }
+            if s.reset {
+                self.sizes.timeline_h = None;
+            }
+            if s.released || s.reset {
+                self.config.timeline_h = self.sizes.timeline_h;
+            }
+        }
+        self.splitting = moved;
+        if moved {
+            self.resized_at = Some(Instant::now());
+        }
+        if self.sizes != before {
+            ui.ctx().request_repaint();
+        }
+    }
+    /// «Открыть…» on the left; the file's format, the panels and the settings on the right.
+    fn top_row(&mut self, ui: &mut Ui, panels: bool) {
+        let ctx = ui.ctx().clone();
+        let can_open = self.tools.is_ok() && matches!(self.export, ExportState::Idle);
+        let mut open = false;
+        let mut next = false;
+        let mut toggle_panels = false;
+        let mut settings = false;
+        let mut info = false;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            open = ui
+                .add_enabled_ui(can_open, |ui| widgets::link(ui, t("view.open"), false))
+                .inner
+                .on_hover_text(format!(
+                    "{}\n{}",
+                    self.hint(t("action.open_file"), Action::OpenFile),
+                    t("view.open_or_drop")
+                ))
+                .clicked();
+            if !self.queue.is_empty() {
+                next = ui
+                    .add_enabled_ui(can_open, |ui| {
+                        widgets::link(
+                            ui,
+                            &tr!("view.next_in_queue", count = self.queue.len()),
+                            false,
+                        )
+                    })
+                    .inner
+                    .on_hover_text(
+                        self.queue
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                    .clicked();
+            }
+            if let Some((path, _)) = &self.opening {
+                widgets::spinner(ui);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                widgets::text_truncated(
+                    ui,
+                    tr!("view.opening", name = name),
+                    theme::font(theme::SIZE_BODY),
+                    MUTED,
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mins = self.minimums();
+                let hint =
+                    if self.config.show_panels && ctx.content_rect().width() < mins.both_from() {
+                        format!(
+                            "{}.\n{}",
+                            self.hint(t("view.panels"), Action::TogglePanels),
+                            tr!(
+                                "view.panels_need",
+                                both = mins.both_from(),
+                                right = mins.right_from()
+                            )
+                        )
+                    } else if panels {
+                        self.hint(t("view.hide_panels"), Action::TogglePanels)
+                    } else {
+                        self.hint(t("view.show_panels"), Action::TogglePanels)
+                    };
+                toggle_panels = widgets::icon_button(ui, Icon::Panels, 28.0, &hint).clicked();
+                settings = widgets::icon_button(
+                    ui,
+                    Icon::Gear,
+                    28.0,
+                    &self.hint(t("settings.title"), Action::OpenSettings),
+                )
+                .clicked();
+                // «i»: the same window as Ctrl+I; dim without a file.
+                let info_hint = self.hint(t("info.button_hint"), Action::FileInfo);
+                info = ui
+                    .add_enabled_ui(self.doc.is_some(), |ui| {
+                        widgets::toolbar_button(ui, Icon::Info, &info_hint)
+                    })
+                    .inner
+                    .clicked();
+                if let Some(doc) = &self.doc {
+                    let info = &doc.media.info;
+                    let v = &info.video;
+                    let (w, h) = v.display_size();
+                    let mut fps = format!("{:.3}", v.fps())
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_string();
+                    if v.is_variable_fps() {
+                        fps += t("view.variable_fps");
+                    }
+                    let audio = match info.audio.len() {
+                        0 => t("plan.no_audio").to_string(),
+                        n => tr!(
+                            "view.audio_codecs",
+                            n = n,
+                            codecs = info
+                                .audio
+                                .iter()
+                                .map(|a| a.codec.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    };
+                    widgets::text(
+                        ui,
+                        tr!(
+                            "view.format",
+                            width = w,
+                            height = h,
+                            fps = fps,
+                            length = short_time(info.duration)
+                        ),
+                        theme::font(theme::SIZE_BODY),
+                        MUTED,
+                    )
+                    .on_hover_text(tr!(
+                        "view.format_hint",
+                        path = info.path.display(),
+                        codec = v.codec,
+                        audio = audio,
+                        length = timecode(info.duration)
+                    ));
+                    let status = lock(&doc.media.status).clone();
+                    if !status.is_empty() {
+                        widgets::text_truncated(
+                            ui,
+                            status,
+                            theme::font(theme::SIZE_CAPTION),
+                            MUTED,
+                        );
+                        widgets::spinner(ui);
+                    }
+                }
+            });
+        });
+        if open {
+            self.open_dialog(&ctx);
+        }
+        if next {
+            self.open_next_in_queue(&ctx);
+        }
+        if toggle_panels {
+            self.config.show_panels = !self.config.show_panels;
+        }
+        if info {
+            self.info_open = true;
+        }
+        if settings {
+            self.settings_open = !self.settings_open;
+            self.cache_used = None;
+        }
+    }
+
+    /// The time code, frame steps around Play, and the selection's length.
+    fn transport(&mut self, ui: &mut Ui) {
+        let playing = self.player.is_playing();
+        let Some(doc) = &self.doc else { return };
+        let (cursor, duration) = (doc.cursor, doc.media.info.duration);
+        let selected = doc.sel.1 - doc.sel.0;
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), TRANSPORT_H), Sense::hover());
+        let painter = ui.painter().clone();
+        let cy = rect.center().y;
+
+        // Left: "00:12.300 / 00:40.120".
+        let time = painter.layout_job(theme::tabular(
+            ui.ctx(),
+            &timecode(cursor),
+            theme::light(theme::SIZE_TIMECODE),
+            TEXT,
+        ));
+        let total = painter.layout_job(theme::tabular(
+            ui.ctx(),
+            &format!("/ {}", timecode(duration)),
+            theme::font(theme::SIZE_BODY),
+            MUTED,
+        ));
+        let time_w = time.size().x;
+        let total_w = total.size().x;
+        // The small text sits on the big one's baseline.
+        let base = cy + time.size().y * 0.28;
+        painter.galley(pos2(rect.left(), cy - time.size().y / 2.0), time, TEXT);
+
+        // Right: "Выбрано 18,7 с", the two checkboxes left of it.
+        let chosen = painter.layout_job(theme::tabular(
+            ui.ctx(),
+            &tr!("view.selected", time = seconds_text(selected)),
+            theme::font(theme::SIZE_BODY),
+            TEXT,
+        ));
+        let chosen_w = chosen.size().x;
+        let checks_w = 14.0
+            + 8.0
+            + painter
+                .layout_no_wrap(
+                    t("action.loop").into(),
+                    theme::font(theme::SIZE_BODY),
+                    MUTED,
+                )
+                .size()
+                .x
+            + 20.0
+            + 14.0
+            + 8.0
+            + painter
+                .layout_no_wrap(
+                    t("view.keyframes").into(),
+                    theme::font(theme::SIZE_BODY),
+                    MUTED,
+                )
+                .size()
+                .x;
+
+        // The speeds the switch offers: 0.5×, 1×, 2×, and for a while J's or
+        // L's speed when it is none of them.
+        let reverse = self.reverse_speed();
+        let current = reverse.unwrap_or_else(|| self.play_speed());
+        let mut labels: Vec<String> = SPEEDS.iter().map(|s| speed_text(*s)).collect();
+        let mut k = SPEEDS
+            .iter()
+            .position(|s| reverse.is_none() && (*s - current).abs() < 1e-9);
+        if k.is_none() {
+            labels.push(match reverse {
+                Some(s) => tr!("speed.reverse_short", speed = speed_text(s)),
+                None => speed_text(current),
+            });
+            k = Some(labels.len() - 1);
+        }
+        let mut k = k.unwrap_or(1);
+        let plan = plan_transport(
+            rect.left(),
+            rect.right(),
+            TransportWidths {
+                time: time_w,
+                total: total_w,
+                chosen: chosen_w,
+                speed: speed_switch_w(labels.len()),
+                checks: checks_w,
+            },
+        );
+        self.checks_hidden = plan.checks_x.is_none();
+        if plan.show_total {
+            painter.galley(
+                pos2(rect.left() + time_w + 10.0, base - total.size().y * 0.78),
+                total,
+                MUTED,
+            );
+        }
+        painter.galley(
+            pos2(rect.right() - chosen_w, cy - chosen.size().y / 2.0),
+            chosen,
+            TEXT,
+        );
+
+        let mut middle = ui.new_child(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_size(
+                    pos2(plan.buttons_x, cy - PLAY_R),
+                    vec2(BUTTONS_W, 2.0 * PLAY_R),
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        middle.spacing_mut().item_spacing.x = BUTTON_GAP;
+        let hints = (
+            self.hint(t("view.prev_frame"), Action::PrevFrame),
+            self.hint(t("view.play_pause"), Action::PlayPause),
+            self.hint(t("view.next_frame"), Action::NextFrame),
+            self.hint(t("view.loop_hint"), Action::Loop),
+        );
+        // Whatever happens around it, nothing of the row is drawn outside it.
+        middle.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let prev = widgets::transport_button(&mut middle, Icon::PrevFrame, STEP_W, false, &hints.0)
+            .clicked();
+        let toggle = widgets::play_button(&mut middle, playing, PLAY_R)
+            .on_hover_text(&hints.1)
+            .clicked();
+        let next = widgets::transport_button(&mut middle, Icon::NextFrame, STEP_W, false, &hints.2)
+            .clicked();
+
+        let mut switch = ui.new_child(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_size(
+                    pos2(plan.speed_x, cy - SPEED_H / 2.0),
+                    vec2(plan.speed_w, SPEED_H),
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        switch.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let before = k;
+        if plan.speed_folded {
+            speed_menu(&mut switch, &mut k, &labels, plan.speed_w);
+        } else {
+            let tabs: Vec<widgets::Tab> = labels
+                .iter()
+                .map(|l| widgets::Tab::new(l, t("view.speed_hint")))
+                .collect();
+            widgets::segmented(&mut switch, &mut k, &tabs, Some(plan.speed_w), SPEED_H);
+        }
+        // A click on J's or L's own cell changes nothing.
+        let new_speed = (k != before).then(|| SPEEDS.get(k).copied()).flatten();
+
+        if let Some(checks_x) = plan.checks_x {
+            let mut right = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(Rect::from_min_max(
+                        pos2(checks_x, cy - 14.0),
+                        pos2(checks_x + checks_w, cy + 14.0),
+                    ))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            right.spacing_mut().item_spacing.x = 20.0;
+            widgets::checkbox(
+                &mut right,
+                &mut self.config.loop_playback,
+                t("action.loop"),
+                MUTED,
+            )
+            .on_hover_text(&hints.3);
+            widgets::checkbox(
+                &mut right,
+                &mut self.config.show_keyframes,
+                t("view.keyframes"),
+                MUTED,
+            )
+            .on_hover_text(t("view.keyframes_hint"));
+        }
+        if prev {
+            self.step(-self.frame_step());
+        }
+        if toggle {
+            self.toggle_play();
+        }
+        if next {
+            self.step(self.frame_step());
+        }
+        if let Some(speed) = new_speed {
+            self.set_speed(speed);
+        }
+    }
+
+    /// The timeline, and what its mouse work changes.
+    pub(super) fn timeline_ui(&mut self, ui: &mut Ui, look: timeline::Look) {
+        let fast = self.fast();
+        let Some(doc) = &mut self.doc else { return };
+        let out = doc.timeline.show(
+            ui,
+            &mut doc.media,
+            &mut doc.tracks,
+            doc.cursor,
+            &mut doc.sel,
+            fast,
+            look,
+        );
+        if out.tracks_changed {
+            self.player.set_gains(&doc.gains());
+        }
+        if out.wave_toggled {
+            self.config.wave_mode = match self.config.wave_mode {
+                WaveMode::Normalized => WaveMode::Normal,
+                WaveMode::Normal => WaveMode::Normalized,
+            };
+        }
+        doc.scrubbing = out.scrubbing;
+        if let Some(t) = out.handle_moved {
+            doc.override_time = Some(t);
+        }
+        if let Some(t) = out.seek {
+            self.seek(t);
+        }
+    }
+
+    /// Under the timeline: where the cut really begins, warnings; on the right
+    /// the last saved file.
+    pub(super) fn hint_row(&mut self, ui: &mut Ui, status: Option<&SizeStatus>, compact: bool) {
+        let fast = self.fast();
+        let mut notes: Vec<String> = Vec::new();
+        if let Some(doc) = &self.doc
+            && fast
+            && doc.sel.1 > doc.sel.0
+        {
+            let start = doc.sel.0;
+            let keyframe = lock(&doc.media.index).keyframe_at_or_before(start);
+            match keyframe {
+                Some(k) if start - k >= 0.001 => {
+                    notes.push(tr!("view.start_moves", time = seconds_2(start - k)));
+                }
+                Some(_) => {}
+                None => doc.media.need_index(start - 10.0, start + 1.0),
+            }
+        }
+        if let Some(warning) = status.and_then(|s| s.warning.clone()) {
+            notes.push(warning);
+        }
+        if let Some(err) = &self.player.audio_error {
+            notes.push(err.clone());
+        }
+
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HINT_H), Sense::hover());
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        row.spacing_mut().item_spacing.x = 12.0;
+        let mut reveal = None;
+        let mut open = None;
+        let mut copy = None;
+        let mut fit = false;
+        // A newer release found by the background check: a link at the right
+        // end, to its page. Nothing pops up, nothing is downloaded.
+        if let Some(note) = self.config.update_available.clone()
+            && update::still_newer(Some(&note), env!("CARGO_PKG_VERSION"))
+            && widgets::link_sized(
+                &mut row,
+                &tr!("update.available", version = note.version),
+                true,
+                theme::SIZE_CAPTION,
+            )
+            .on_hover_text(&note.page)
+            .clicked()
+            && let Err(e) = process::open_url(&note.page)
+        {
+            self.notice = Some((tr!("error.browser", error = e), false, Instant::now()));
+        }
+        if compact {
+            if let Some(Ok(())) = status.and_then(|s| s.fit_link.clone())
+                && status.is_some_and(|s| !s.fits)
+            {
+                fit = widgets::link_sized(&mut row, fit_link(), true, theme::SIZE_CAPTION)
+                    .on_hover_text(t("size.fit_link_hint"))
+                    .clicked();
+            }
+            let room = (row.available_width() * 0.55).max(120.0);
+            self.folder_button(&mut row, room, t("view.save_to"));
+        } else if let Some(done) = &self.last_done {
+            if widgets::link_sized(
+                &mut row,
+                t("common.show_in_explorer"),
+                false,
+                theme::SIZE_CAPTION,
+            )
+            .clicked()
+            {
+                reveal = Some(done.path.clone());
+            }
+            if widgets::link_sized(&mut row, t("common.copy"), false, theme::SIZE_CAPTION)
+                .on_hover_text(t("view.copy_hint"))
+                .clicked()
+            {
+                copy = Some(done.path.clone());
+            }
+            if widgets::link_sized(&mut row, t("common.open"), false, theme::SIZE_CAPTION).clicked()
+            {
+                open = Some(done.path.clone());
+            }
+            let name = done
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let copies: Vec<&PathBuf> = done
+                .copies
+                .iter()
+                .filter_map(|c| c.result.as_ref().ok())
+                .collect();
+            let mut about = done.path.display().to_string();
+            for copy in &copies {
+                about += &format!("\n{}", copy.display());
+            }
+            let saved = if copies.is_empty() {
+                tr!("view.saved", name = name)
+            } else {
+                tr!(
+                    "view.saved_into",
+                    folders = into_folders(copies.len() + 1),
+                    name = name
+                )
+            };
+            if done.fell_back {
+                about += "\n";
+                about += &match done.failed_encoder {
+                    Some(e) => tr!("done.fell_back_named", name = e.label()),
+                    None => t("done.fell_back").to_string(),
+                };
+            }
+            if let Some(fit) = &done.fit {
+                about += "\n";
+                about += &tr!(
+                    "view.fit_of",
+                    size = mb_text(fit.size),
+                    limit = export::format_mb(fit.plan.limit_bytes as f64 / sizefit::MB)
+                );
+                if fit.reencodes > 0 {
+                    about += "\n";
+                    about += &tr!("view.fit_reencoded", times = fit.reencodes);
+                }
+            }
+            let room = (row.available_width() * 0.5).max(80.0);
+            row.scope(|ui| {
+                ui.set_max_width(room);
+                widgets::text_truncated(ui, saved, theme::font(theme::SIZE_CAPTION), MUTED)
+                    .on_hover_text(about);
+            });
+        }
+        if !notes.is_empty() {
+            let mut left = row.new_child(
+                UiBuilder::new()
+                    .max_rect(Rect::from_min_max(
+                        rect.min,
+                        pos2(row.cursor().max.x - 12.0, rect.max.y),
+                    ))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            let text = notes.join(" · ");
+            widgets::text_truncated(&mut left, &text, theme::font(theme::SIZE_CAPTION), MUTED)
+                .on_hover_text(text);
+        }
+        if let Some(path) = reveal {
+            let _ = process::reveal_in_file_manager(&path);
+        }
+        if let Some(path) = open {
+            let _ = process::open_with_default_app(&path);
+        }
+        if let Some(path) = copy {
+            self.copy_to_clipboard(ui.ctx(), path);
+        }
+        if fit {
+            self.set_export_mode(ExportMode::FitSize);
+        }
+    }
+
+    /// The expected size and how it compares with the limit.
+    pub(super) fn size_status(&self) -> Option<SizeStatus> {
+        let doc = self.doc.as_ref()?;
+        let info = &doc.media.info;
+        let (start, end) = doc.sel;
+        let mode = self.config.mode;
+        let fit = self.fit_plan();
+        let (est, refining) = self.current_estimate();
+        let limit_mb = self.config.size_limit_mb;
+        let limit_bytes = limit_mb * sizefit::MB;
+        let limit_text = tr!("unit.mb", value = export::format_mb(limit_mb));
+        let (size, remark, hover) = estimate_text(est.as_ref(), refining);
+        let mut s = SizeStatus {
+            fits: false,
+            size,
+            before: String::new(),
+            limit: None,
+            after: if remark.is_empty() {
+                String::new()
+            } else {
+                format!(" · {remark}")
+            },
+            hover,
+            used: None,
+            spare: None,
+            fit_link: None,
+            plan: None,
+            warning: None,
+            can_export: false,
+        };
+        // Empty, or past the end: «Экспорт» waits, and says why.
+        if let Some((problem, why)) = self.range_check() {
+            s.size = if problem == export::RangeProblem::PastEnd {
+                t("size.past_end")
+            } else {
+                t("size.empty")
+            }
+            .into();
+            s.after.clear();
+            s.hover = why.clone();
+            s.warning = Some(why);
+            return Some(s);
+        }
+        s.can_export = !matches!(fit, Some(Err(_))) && self.folders_ready();
+        let format = self.config.output_format;
+        if format == OutputFormat::Gif && end - start > export::GIF_LONG_SECS {
+            s.warning = Some(t("gif.long").into());
+        }
+        // «Под размер» for a GIF: the width and rate it steps down to.
+        if format == OutputFormat::Gif && mode == ExportMode::FitSize {
+            let gif = export::GifOptions {
+                fps: self.config.gif_fps,
+                width: self.config.gif_width,
+            };
+            s.limit = Some(limit_text);
+            s.after.clear();
+            match export::gif_fit(
+                info,
+                export::gif_plan(info, gif),
+                end - start,
+                limit_bytes as u64,
+                export::GIF_BYTES_PER_PIXEL,
+            ) {
+                Some(fit) => {
+                    let fps = super::panels::fps_text(fit.plan.fps);
+                    let text = tr!(
+                        "gif.plan",
+                        width = fit.plan.width,
+                        height = fit.plan.height,
+                        fps = fps
+                    );
+                    s.size = format!("≈ {}", size_text(fit.expected));
+                    s.fits = true;
+                    s.before = t("size.fits_in").into();
+                    s.used = Some(fit.expected as f64 / limit_bytes);
+                    s.spare = Some(limit_bytes - fit.expected as f64);
+                    s.hover = format!("{}\n{text}", t("gif.fit_hint"));
+                    s.plan = Some(text);
+                }
+                None => {
+                    let why = export::gif_refusal(info, gif, start, end, limit_mb).map_or_else(
+                        || t("estimate.unknown").to_string(),
+                        |r| export::explain_refusal(r, limit_mb),
+                    );
+                    s.size = t("size.wont_fit").into();
+                    s.before = t("size.into_limit").into();
+                    s.hover = why.clone();
+                    s.warning = Some(why);
+                    s.can_export = false;
+                }
+            }
+            return Some(s);
+        }
+        match &fit {
+            Some(Ok(plan)) => {
+                let text = plan_text(plan, info, end - start, limit_mb);
+                s.size = format!("≈ {}", size_text(plan.expected_bytes));
+                s.fits = true;
+                s.before = t("size.fits_in").into();
+                s.limit = Some(limit_text);
+                s.after.clear();
+                s.used = Some(plan.expected_bytes as f64 / limit_bytes);
+                s.spare = Some(limit_bytes - plan.expected_bytes as f64);
+                s.hover = format!("{}\n{text}", t("size.fit_mode_hint"));
+                s.plan = Some(text);
+                if plan.low_quality {
+                    s.warning = Some(t("size.low_quality").into());
+                }
+            }
+            Some(Err(refusal)) => {
+                s.size = t("size.wont_fit").into();
+                s.before = t("size.into_limit").into();
+                s.limit = Some(limit_text);
+                s.after.clear();
+                s.hover = export::explain_refusal(*refusal, limit_mb);
+                s.warning = Some(s.hover.clone());
+            }
+            None if self.config.show_size_limit => {
+                if let Some(e) = &est {
+                    let settings = Settings {
+                        mode,
+                        ..self.export_settings(doc)
+                    };
+                    let refusal = (mode != ExportMode::FitSize)
+                        .then(|| estimate::fit_refusal(info, &settings, start, end, limit_mb))
+                        .flatten();
+                    let tight_share = if e.accuracy == Accuracy::Bitrate {
+                        estimate::BITRATE_TIGHT_SHARE
+                    } else {
+                        estimate::TIGHT_SHARE
+                    };
+                    s.used = Some(e.bytes as f64 / limit_bytes);
+                    s.spare = Some(limit_bytes - e.bytes as f64);
+                    s.limit = Some(limit_text);
+                    match estimate::verdict(e, limit_mb) {
+                        Verdict::Fits => {
+                            s.fits = true;
+                            s.before = t("size.fits_in").into();
+                        }
+                        Verdict::Tight => {
+                            s.fits = true;
+                            s.before = t("size.tight").into();
+                            s.hover += "\n";
+                            s.hover += &tr!(
+                                "size.tight_hint",
+                                percent = ((1.0 - tight_share) * 100.0).round()
+                            );
+                        }
+                        Verdict::Over(_) => {
+                            let over = (e.bytes as f64 - limit_bytes).max(0.0) as u64;
+                            s.before = t("size.over").into();
+                            s.after = format!(
+                                "{}{}",
+                                tr!("size.over_by", size = size_text(over)),
+                                s.after
+                            );
+                            if let Some(r) = refusal {
+                                s.warning = Some(tr!(
+                                    "size.not_even_fit",
+                                    why = export::explain_refusal(r, limit_mb)
+                                ));
+                            }
+                        }
+                    }
+                    s.fit_link = Some(match refusal {
+                        Some(r) => Err(export::explain_refusal(r, limit_mb)),
+                        None => Ok(()),
+                    });
+                }
+            }
+            None => {}
+        }
+        Some(s)
+    }
+
+    /// "● ≈ 18,4 МБ · влезает в 25 МБ": a click on the limit changes it.
+    /// Returns whether «Подогнать под лимит» was clicked.
+    /// `room` wide at most: short of room, «Подогнать под лимит» goes
+    /// first, then the limit caption; the size itself always stays.
+    pub(super) fn size_line(
+        &mut self,
+        ui: &mut Ui,
+        s: &SizeStatus,
+        size_font: f32,
+        with_fit: bool,
+        room: f32,
+    ) -> bool {
+        let [bare, caption, fit_w] = size_parts(ui, s, size_font);
+        let show_caption = bare + caption <= room;
+        let show_fit = with_fit && show_caption && bare + caption + fit_w <= room;
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if s.fits {
+            let (dot, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
+            widgets::dot(
+                ui.painter(),
+                pos2(dot.left() + 4.0, dot.center().y),
+                theme::OK,
+            );
+        }
+        widgets::tabular_text(ui, &s.size, theme::semibold(size_font), TEXT)
+            .on_hover_text(&s.hover);
+        if show_caption {
+            widgets::text(ui, &s.before, theme::font(theme::SIZE_BODY), MUTED);
+            let limit = match &s.limit {
+                Some(limit) => {
+                    widgets::link(ui, limit, false).on_hover_text(t("size.change_limit"))
+                }
+                None => widgets::link(ui, no_limit(), false).on_hover_text(t("size.compare")),
+            };
+            self.limit_popup(&limit);
+            widgets::text(ui, &s.after, theme::font(theme::SIZE_BODY), MUTED);
+        }
+        let mut fit = false;
+        if show_fit && let Some(link) = &s.fit_link {
+            ui.add_space(16.0);
+            let r = ui
+                .add_enabled_ui(link.is_ok(), |ui| widgets::link(ui, fit_link(), true))
+                .inner;
+            fit = match link {
+                Ok(()) => r.on_hover_text(tr!(
+                    "size.fit_link_long",
+                    limit = export::format_mb(self.config.size_limit_mb)
+                )),
+                Err(why) => r.on_disabled_hover_text(why),
+            }
+            .clicked();
+        }
+        ui.spacing_mut().item_spacing.x = 8.0;
+        fit
+    }
+
+    /// The limit switch, under the limit that was clicked.
+    fn limit_popup(&mut self, anchor: &Response) {
+        egui::Popup::from_toggle_button_response(anchor)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .gap(6.0)
+            .show(|ui| {
+                ui.set_width(260.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                widgets::caption(ui, t("size.limit_caption"));
+                limit_switch(
+                    ui,
+                    &mut self.config,
+                    &mut self.custom_limit,
+                    260.0,
+                    widgets::TABS_H,
+                );
+                widgets::checkbox(
+                    ui,
+                    &mut self.config.show_size_limit,
+                    t("size.compare"),
+                    TEXT,
+                );
+            });
+    }
+
+    /// The bottom bar: mode tabs, the size, the folder and «Экспорт».
+    fn bottom_bar(&mut self, ui: &mut Ui, status: &SizeStatus) {
+        let mut mode = self.config.mode;
+        let row = ui.max_rect();
+        // The switch on the left and «Экспорт» on the right always stay whole.
+        let export_rect = Rect::from_min_size(
+            pos2(row.right() - EXPORT_W, row.center().y - 20.0),
+            vec2(EXPORT_W, 40.0),
+        );
+        let mut right = ui.new_child(
+            UiBuilder::new()
+                .max_rect(export_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        let export = widgets::primary_button(
+            &mut right,
+            t("export.button"),
+            vec2(EXPORT_W, 40.0),
+            status.can_export,
+        )
+        .on_hover_text(self.export_hint())
+        .clicked();
+        // Between them the size line and the folder. Short of room, the size
+        // line drops «Подогнать под лимит», then the limit caption; only then
+        // does the folder's path get shorter, down to «D:\…».
+        let modes = modes_for(self.config.output_format);
+        let size_x = row.left() + widgets::tabs_width(ui, &mode_tab_list(modes)) + 28.0;
+        let between = export_rect.left() - 12.0 - 16.0 - size_x;
+        let [bare, _, _] = size_parts(ui, status, 14.0);
+        let folder_room = self
+            .folder_width(ui, FOLDER_MAX_W)
+            .min(between - bare)
+            .max(self.folder_width(ui, 0.0));
+        let folder_rect = Rect::from_min_max(
+            pos2(export_rect.left() - 12.0 - folder_room, row.top()),
+            pos2(export_rect.left() - 12.0, row.bottom()),
+        );
+        let mut folder_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(folder_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        self.folder_button(&mut folder_ui, folder_room, "");
+        let left_rect =
+            Rect::from_min_max(row.min, pos2(folder_ui.min_rect().left() - 16.0, row.max.y));
+        let mut left = ui.new_child(
+            UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        left.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+        mode_tabs(&mut left, &mut mode, modes, None);
+        left.add_space(28.0);
+        let room = left_rect.right() - left.cursor().left();
+        let fit = self.size_line(&mut left, status, 14.0, true, room);
+        ui.allocate_rect(row, Sense::hover());
+        if fit {
+            mode = ExportMode::FitSize;
+        }
+        self.set_export_mode(mode);
+        if export {
+            let ctx = ui.ctx().clone();
+            self.start_export(&ctx);
+        }
+    }
+
+    /// The hover text of «Экспорт» / «Сохранить»: its shortcut, or why it is off.
+    /// Why the selection cannot be exported, in words: empty, past the
+    /// file's end. `None`: it can.
+    pub(super) fn range_problem(&self) -> Option<String> {
+        self.range_check().map(|(_, why)| why)
+    }
+
+    fn range_check(&self) -> Option<(export::RangeProblem, String)> {
+        let doc = self.doc.as_ref()?;
+        let info = &doc.media.info;
+        export::check_range(
+            doc.sel.0,
+            doc.sel.1,
+            info.duration,
+            info.video.frame_duration(),
+        )
+        .err()
+        .map(|p| (p, export::explain_range(p, info.duration)))
+    }
+
+    pub(super) fn export_hint(&self) -> String {
+        if let Some(why) = self.range_problem() {
+            return why;
+        }
+        if !self.folders_ready() {
+            return t("folders.pick_export").into();
+        }
+        self.hint(t("export.button"), Action::Export)
+    }
+
+    /// «D:\Clips ▾» with one folder ticked, «2 папки ▾» with more; a click
+    /// opens the folder list with its checkboxes.
+    /// What [`Self::folder_button`] writes in `max_width`: the ticked
+    /// folder, its path shortened in the middle and at last to «D:\…»;
+    /// «2 папки» for more.
+    fn folder_text(&self, ui: &Ui, max_width: f32, prefix: &str) -> String {
+        let ticked = self.ticked_dirs();
+        let width = |t: &str| {
+            ui.painter()
+                .layout_no_wrap(t.to_string(), theme::font(theme::SIZE_BODY), MUTED)
+                .size()
+                .x
+        };
+        let room = (max_width - 20.0 - width(prefix)).max(0.0);
+        let shown = match ticked.as_slice() {
+            [] if self.config.export_dirs.is_empty() => t("folders.folder").to_string(),
+            [] => t("folders.none_ticked").to_string(),
+            [one] => {
+                let short = short_path(one, |t| width(t) <= room);
+                if width(&short) <= room {
+                    short
+                } else {
+                    drive_only(one)
+                }
+            }
+            many => folders(many.len()),
+        };
+        format!("{prefix}{shown}")
+    }
+
+    /// Width [`Self::folder_button`] takes in `max_width`; with 0, the least it takes.
+    fn folder_width(&self, ui: &Ui, max_width: f32) -> f32 {
+        let text = self.folder_text(ui, max_width, "");
+        (ui.painter()
+            .layout_no_wrap(text, theme::font(theme::SIZE_BODY), MUTED)
+            .size()
+            .x
+            + 20.0)
+            .ceil()
+    }
+
+    pub(super) fn folder_button(&mut self, ui: &mut Ui, max_width: f32, prefix: &str) {
+        let ticked = self.ticked_dirs();
+        let font = theme::font(theme::SIZE_BODY);
+        let width = |t: &str| {
+            ui.painter()
+                .layout_no_wrap(t.to_string(), font.clone(), MUTED)
+                .size()
+                .x
+        };
+        let shown = self.folder_text(ui, max_width, prefix);
+        let text_w = width(&shown);
+        let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 20.0, 30.0), Sense::click());
+        let color = if resp.hovered() || resp.is_pointer_button_down_on() {
+            TEXT
+        } else {
+            MUTED
+        };
+        ui.painter().text(
+            pos2(rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            &shown,
+            font.clone(),
+            color,
+        );
+        crate::icons::paint(
+            ui.painter(),
+            Icon::ChevronDown,
+            pos2(rect.right() - 8.0, rect.center().y + 1.0),
+            crate::icons::SIZE,
+            color,
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let hover = if ticked.is_empty() {
+            if self.config.export_dirs.is_empty() {
+                t("folders.asked_on_export").to_string()
+            } else {
+                t("folders.pick_one").to_string()
+            }
+        } else {
+            let list: Vec<String> = ticked.iter().map(|d| d.display().to_string()).collect();
+            format!("{}\n{}", t("folders.where"), list.join("\n"))
+        };
+        let resp = resp.on_hover_text(hover);
+        egui::Popup::from_toggle_button_response(&resp)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .gap(6.0)
+            .show(|ui| {
+                ui.set_width(320.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                self.folders_ui(ui, 320.0);
+                widgets::divider(ui, 6.0);
+                widgets::checkbox(
+                    ui,
+                    &mut self.config.auto_copy_to_clipboard,
+                    t("set.auto_copy"),
+                    TEXT,
+                )
+                .on_hover_text(t("set.auto_copy_desc"));
+            });
+    }
+
+    /// «Папки экспорта»: a row per folder with its checkbox, the path cut in
+    /// the middle and «Убрать»; «+ Добавить папку» under them.
+    pub(super) fn folders_ui(&mut self, ui: &mut Ui, width: f32) {
+        widgets::field_label(ui, t("folders.title"));
+        let font = theme::font(theme::SIZE_BODY);
+        let measure = |ui: &Ui, t: &str| {
+            ui.painter()
+                .layout_no_wrap(t.to_string(), font.clone(), MUTED)
+                .size()
+                .x
+        };
+        let ticked = self.ticked_dirs().len();
+        let mut remove = None;
+        let mut open = None;
+        let mut blocked = false;
+        for k in 0..self.config.export_dirs.len() {
+            let missing = self.missing_dirs.get(k).copied().unwrap_or(false);
+            let dir = &mut self.config.export_dirs[k];
+            let (row, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+            let mut line = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(row)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            line.spacing_mut().item_spacing.x = 8.0;
+            let mut on = dir.selected && !missing;
+            let check = line
+                .add_enabled_ui(!missing, |ui| widgets::checkbox(ui, &mut on, "", TEXT))
+                .inner;
+            if check.changed() {
+                if !on && ticked <= 1 {
+                    blocked = true;
+                } else {
+                    dir.selected = on;
+                }
+            }
+            // «Убрать» keeps a zone of its own; the path takes the rest.
+            const REMOVE_W: f32 = 56.0;
+            let room = width - 14.0 - 8.0 - REMOVE_W - 8.0;
+            let shown = short_path(&dir.path, |t| measure(&line, t) <= room);
+            let color = if missing { theme::DIM } else { TEXT };
+            let mut path_ui = line.new_child(
+                UiBuilder::new()
+                    .max_rect(Rect::from_min_size(line.cursor().min, vec2(room, 26.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            let text =
+                widgets::text(&mut path_ui, &shown, font.clone(), color).interact(Sense::click());
+            let text = if missing {
+                text.on_hover_text(format!("{}\n{}", t("folders.missing"), dir.path.display()))
+            } else {
+                text.on_hover_text(format!(
+                    "{}\n{}",
+                    dir.path.display(),
+                    t("folders.click_to_open")
+                ))
+            };
+            if text.hovered() && !missing {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if text.clicked() && !missing {
+                open = Some(dir.path.clone());
+            }
+            let zone = Rect::from_min_max(pos2(row.right() - REMOVE_W, row.top()), row.max);
+            let mut right = line.new_child(
+                UiBuilder::new()
+                    .max_rect(zone)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            if widgets::link_sized(&mut right, t("folders.remove"), false, theme::SIZE_CAPTION)
+                .on_hover_text(t("folders.remove_hint"))
+                .clicked()
+            {
+                remove = Some(k);
+            }
+        }
+        if self.config.export_dirs.is_empty() {
+            widgets::text(
+                ui,
+                t("folders.asked_first"),
+                theme::font(theme::SIZE_CAPTION),
+                MUTED,
+            );
+        }
+        if widgets::link(ui, t("folders.add"), false).clicked() {
+            self.add_export_dir();
+        }
+        if blocked {
+            self.folder_warning = Some(Instant::now());
+        }
+        let warned = self
+            .folder_warning
+            .is_some_and(|at| at.elapsed().as_secs_f32() < 4.0);
+        if warned || !self.folders_ready() {
+            widgets::text(
+                ui,
+                t("folders.pick_one"),
+                theme::font(theme::SIZE_CAPTION),
+                TEXT,
+            );
+            if let Some(at) = self.folder_warning.filter(|_| warned) {
+                ui.ctx().request_repaint_after(
+                    std::time::Duration::from_secs(4).saturating_sub(at.elapsed()),
+                );
+            }
+        }
+        if let Some(k) = remove {
+            self.config.remove_export_dir(k);
+            self.dirs_stale = true;
+        }
+        if let Some(dir) = open {
+            let _ = process::open_with_default_app(&dir);
+        }
+    }
+    /// The picture on its card, or what to do when there is none.
+    pub(super) fn preview(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let card = theme::snap(&ctx, ui.available_rect_before_wrap());
+        if card.width() < 4.0 || card.height() < 4.0 {
+            return;
+        }
+        let painter = ui.painter_at(card);
+        // A dark card only as a stand-in: with a file the picture is the card.
+        if self.doc.is_none() {
+            painter.rect_filled(card, CornerRadius::same(theme::R_CARD), theme::PREVIEW_BG);
+        }
+        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty())
+            || (egui::DragAndDrop::has_payload_of_type::<DraggedVideo>(&ctx)
+                && ctx.pointer_latest_pos().is_some_and(|p| card.contains(p)));
+        let centered = |ui: &mut Ui, height: f32| {
+            let top = card.center().y - height / 2.0;
+            ui.new_child(
+                UiBuilder::new()
+                    .max_rect(Rect::from_min_max(
+                        pos2(card.left() + 24.0, top),
+                        pos2(card.right() - 24.0, card.bottom()),
+                    ))
+                    .layout(Layout::top_down(Align::Center)),
+            )
+        };
+        let mut open = false;
+        let mut download = false;
+        match (&self.tools, &mut self.doc) {
+            (Err(missing), _) => {
+                let mut ui = centered(ui, 90.0);
+                widgets::text(
+                    &mut ui,
+                    tr!("tools.missing", names = missing.join(", ")),
+                    theme::semibold(theme::SIZE_BODY),
+                    TEXT,
+                );
+                widgets::text(
+                    &mut ui,
+                    t("tools.how"),
+                    theme::font(theme::SIZE_BODY),
+                    MUTED,
+                );
+                download = widgets::link(&mut ui, "ffmpeg.org/download.html", true).clicked();
+            }
+            (Ok(_), None) => {
+                let mut ui = centered(ui, 70.0);
+                widgets::text(
+                    &mut ui,
+                    t("preview.drop"),
+                    theme::semibold(theme::SIZE_BODY),
+                    TEXT,
+                );
+                ui.horizontal(|ui| {
+                    // Centred as a pair.
+                    let pair = format!("{} {}", t("preview.or_pick"), t("view.open"));
+                    let w = ui
+                        .painter()
+                        .layout_no_wrap(pair, theme::font(theme::SIZE_BODY), MUTED)
+                        .size()
+                        .x;
+                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    widgets::text(
+                        ui,
+                        t("preview.or_pick"),
+                        theme::font(theme::SIZE_BODY),
+                        MUTED,
+                    );
+                    open = widgets::link(ui, t("view.open"), true).clicked();
+                });
+                if let Some(err) = &self.error {
+                    ui.add_space(8.0);
+                    widgets::text(&mut ui, err, theme::font(theme::SIZE_BODY), TEXT);
+                }
+            }
+            (Ok(_), Some(doc)) => {
+                let area = card;
+                // Decoded as large as it is shown, in the screen's pixels.
+                let ppp = ctx.pixels_per_point();
+                let px = |v: f32, max: u32| ((v * ppp).ceil() as u32).clamp(16, max);
+                let wanted = decode::fit_size(
+                    &doc.media.info,
+                    px(area.width(), STILL_BOX.0),
+                    px(area.height(), STILL_BOX.1),
+                );
+                doc.resize_preview(&ctx, wanted, self.player.is_playing());
+                let image = theme::snap(&ctx, fit_frame(area, doc.media.info.video.display_size()));
+                match &doc.texture {
+                    Some(texture) => {
+                        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                        painter.add(
+                            RectShape::filled(
+                                image,
+                                CornerRadius::same(theme::R_CARD),
+                                Color32::WHITE,
+                            )
+                            .with_texture(texture.id(), uv),
+                        );
+                    }
+                    None => {
+                        // No picture yet: a dark stand-in of the frame's shape.
+                        painter.rect_filled(
+                            image,
+                            CornerRadius::same(theme::R_CARD),
+                            theme::PREVIEW_BG,
+                        );
+                        painter.text(
+                            image.center(),
+                            Align2::CENTER_CENTER,
+                            t("preview.loading"),
+                            theme::font(theme::SIZE_BODY),
+                            MUTED,
+                        );
+                    }
+                }
+                let chip = |at: egui::Pos2, align: Align2, text: String| {
+                    let g = painter.layout_no_wrap(text, theme::font(theme::SIZE_CAPTION), TEXT);
+                    let size = g.size() + vec2(16.0, 8.0);
+                    let r = align.anchor_size(at, size);
+                    painter.rect_filled(r, CornerRadius::same(theme::R_INNER), theme::OVER_PICTURE);
+                    painter.galley(r.min + vec2(8.0, 4.0), g, TEXT);
+                };
+                if let Some(t) = doc.override_time {
+                    chip(
+                        image.left_top() + vec2(10.0, 10.0),
+                        Align2::LEFT_TOP,
+                        tr!("preview.bracket_frame", time = timecode(t)),
+                    );
+                }
+                if let Some(err) = &self.error {
+                    chip(
+                        image.left_bottom() + vec2(10.0, -10.0),
+                        Align2::LEFT_BOTTOM,
+                        err.clone(),
+                    );
+                }
+            }
+        }
+        if hovering_files {
+            painter.rect_filled(card, CornerRadius::same(theme::R_CARD), theme::OVER_PICTURE);
+            painter.rect_stroke(
+                card.shrink(0.5),
+                CornerRadius::same(theme::R_CARD),
+                egui::Stroke::new(1.0, theme::OUTLINE),
+                egui::StrokeKind::Inside,
+            );
+            let text = if dragged_over(&ctx) == Some(false) {
+                t("drop.unsupported")
+            } else {
+                t("drop.release")
+            };
+            painter.text(
+                card.center(),
+                Align2::CENTER_CENTER,
+                text,
+                theme::font(theme::SIZE_BODY),
+                TEXT,
+            );
+        }
+        if open {
+            self.open_dialog(&ctx);
+        }
+        if download && let Err(e) = process::open_url("https://ffmpeg.org/download.html") {
+            self.notice = Some((tr!("error.browser", error = e), false, Instant::now()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area() -> Rect {
+        Rect::from_min_size(pos2(100.0, 50.0), vec2(1000.0, 600.0))
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn the_preview_card_is_the_frame_16_9_21_9_and_upright() {
+        for (size, want) in [
+            ((1920, 1080), (1000.0, 562.5)),
+            ((2560, 1080), (1000.0, 421.875)),
+            ((1080, 1920), (337.5, 600.0)),
+            ((100, 1000), (60.0, 600.0)),
+        ] {
+            let card = fit_frame(area(), size);
+            assert!(
+                close(card.width(), want.0) && close(card.height(), want.1),
+                "{size:?}: {card:?}"
+            );
+            // Its proportions are the frame's, in the middle, inside the area.
+            assert!(
+                close(card.width() / card.height(), size.0 as f32 / size.1 as f32),
+                "{size:?}"
+            );
+            assert!(
+                close(card.center().x, area().center().x)
+                    && close(card.center().y, area().center().y)
+            );
+            assert!(
+                area().expand(0.01).contains_rect(card),
+                "{size:?}: {card:?}"
+            );
+        }
+        // A window narrower than the frame: the width decides.
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0));
+        let card = fit_frame(narrow, (1920, 1080));
+        assert!(close(card.width(), 320.0) && close(card.height(), 180.0));
+        // A broken size or an empty area draws nothing wrong.
+        assert!(fit_frame(area(), (0, 0)).width().is_finite());
+        assert!(close(
+            fit_frame(
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 0.0)),
+                (1920, 1080)
+            )
+            .width(),
+            0.0
+        ));
+    }
+
+    fn widths() -> TransportWidths {
+        TransportWidths {
+            time: 120.0,
+            total: 90.0,
+            chosen: 100.0,
+            speed: speed_switch_w(3),
+            checks: 220.0,
+        }
+    }
+
+    /// Nothing of the row runs into anything else.
+    fn apart(plan: &TransportPlan, left: f32, right: f32, w: TransportWidths) {
+        let buttons_end = plan.buttons_x + BUTTONS_W;
+        assert!(plan.buttons_x >= left + w.time + 24.0 - 0.01, "{plan:?}");
+        assert!(
+            plan.speed_x - buttons_end >= SPEED_MIN_GAP - 0.01,
+            "{plan:?}"
+        );
+        assert!(
+            (right - w.chosen - SPEED_TO_CHOSEN - (plan.speed_x + plan.speed_w)).abs() < 0.01,
+            "{plan:?}"
+        );
+        if let Some(x) = plan.checks_x {
+            assert!(
+                x - buttons_end >= SPEED_MIN_GAP - 0.01 && x + w.checks <= plan.speed_x - 0.01,
+                "{plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_speed_switch_sits_before_the_selection_and_folds_when_short() {
+        let w = widths();
+        // Wide: the buttons right in the middle, the full switch, the checkboxes.
+        let wide = plan_transport(0.0, 1400.0, w);
+        assert!(
+            (wide.buttons_x + BUTTONS_W / 2.0 - 700.0).abs() < 0.01,
+            "{wide:?}"
+        );
+        assert!(!wide.speed_folded && wide.checks_x.is_some() && wide.show_total);
+        apart(&wide, 0.0, 1400.0, w);
+        // Narrower: the checkboxes stay, the switch folds to one button.
+        let mid = plan_transport(0.0, 900.0, w);
+        assert!(mid.speed_folded && mid.checks_x.is_some(), "{mid:?}");
+        assert!((mid.speed_w - SPEED_FOLDED_W).abs() < 0.01);
+        apart(&mid, 0.0, 900.0, w);
+        // The least width: the folded switch still fits, the checkboxes go.
+        let least =
+            w.time + 24.0 + BUTTONS_W + SPEED_MIN_GAP + SPEED_FOLDED_W + SPEED_TO_CHOSEN + w.chosen;
+        let small = plan_transport(0.0, least, w);
+        assert!(
+            small.speed_folded && small.checks_x.is_none() && !small.show_total,
+            "{small:?}"
+        );
+        apart(&small, 0.0, least, w);
+        // A fourth cell (L at 4×) makes the switch wider, never overlapping.
+        let four = TransportWidths {
+            speed: speed_switch_w(4),
+            ..w
+        };
+        for right in [700.0, 900.0, 1100.0, 1400.0] {
+            apart(&plan_transport(0.0, right, four), 0.0, right, four);
+        }
+        assert!(speed_switch_w(4) > speed_switch_w(3));
+    }
+}

@@ -1,0 +1,24 @@
+name: Предложение / Feature request
+description: Идея, как сделать FrameCut удобнее / An idea to make FrameCut better
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        FrameCut — быстрая обрезка, а не видеоредактор: склейки, эффектов и субтитров не будет.
+        FrameCut is a fast cutter, not a video editor: joining, effects and subtitles are out of scope.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Что мешает сейчас / What is in the way now
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Как могло бы быть / How it could work
+  - type: textarea
+    id: other
+    attributes:
+      label: Что ещё пробовали / What else you tried

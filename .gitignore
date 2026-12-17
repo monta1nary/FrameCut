@@ -1,0 +1,22 @@
+# Build output and releases.
+/target/
+/dist/
+
+# Assistant and working notes: not part of the program.
+CLAUDE.md
+.claude/
+.claudeignore
+*.prompt.md
+/prompts/
+/notes/
+PUBLISH_STEPS.txt
+
+# Logs, the performance log (perf.log) among them.
+*.log
+
+# Local secrets.
+.env
+
+# Test videos: scripts/make-test-videos.ps1 makes them again (one is 180 MB,
+# over GitHub's 100 MB limit for a file).
+/testdata/

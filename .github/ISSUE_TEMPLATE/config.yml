@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Выпуски и загрузка / Releases and downloads
+    url: https://github.com/monta1nary/FrameCut/releases
+    about: Последняя версия FrameCut / The latest FrameCut

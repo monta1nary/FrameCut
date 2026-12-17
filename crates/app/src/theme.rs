@@ -1,0 +1,867 @@
+//! The look of the program: colors, corner radii, spacing and fonts, and the
+//! egui style made from them. Everything that draws takes its values from here.
+
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, Shadow, Stroke,
+    Style, TextStyle, Theme, Visuals,
+    epaint::text::{
+        ByteIndex, FontData, FontDefinitions, FontsView, LayoutJob, LayoutSection, TextFormat,
+    },
+    pos2,
+    style::WidgetVisuals,
+};
+
+// --- Colors. The greys are one ramp of tokens, darkest first; every other
+// grey of the program is one of them under the name of what it is for.
+
+/// Behind the picture while there is none.
+pub const PREVIEW_BG: Color32 = Color32::from_rgb(0x0c, 0x0c, 0x0c);
+/// The window.
+pub const BG: Color32 = Color32::from_rgb(0x15, 0x15, 0x15);
+/// Side panels, the bottom bar, cards.
+pub const SIDE: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1a);
+/// Under the tracks; fields and wells.
+pub const TRACK: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
+/// 1 px separators.
+pub const LINE: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2a);
+/// Under the mouse: buttons, rows and tabs, one step lighter than [`TRACK`].
+pub const HOVER: Color32 = LINE;
+/// Chosen: a row, a segment, a pressed button.
+pub const SELECTED: Color32 = Color32::from_rgb(0x32, 0x32, 0x32);
+/// Edges of controls and lighter marks.
+pub const EDGE: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x3a);
+/// Keyboard focus and what is being dragged.
+pub const FOCUS: Color32 = Color32::from_rgb(0x6a, 0x6a, 0x6a);
+/// Only for secondary metadata, never for an action (about 4:1 on [`SIDE`]).
+pub const DIM: Color32 = Color32::from_rgb(0x7a, 0x7a, 0x7a);
+/// Secondary text: captions, notes, field names (5:1 on [`SIDE`]).
+pub const MUTED: Color32 = Color32::from_rgb(0x8b, 0x8b, 0x8b);
+pub const TEXT: Color32 = Color32::from_rgb(0xe9, 0xe9, 0xe9);
+
+/// The system frame around the window, in the theme's colours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleBar {
+    /// Dark mode for the frame (the buttons and what the colours below miss).
+    pub dark: bool,
+    /// The title bar: the window's background, so it runs on into the window.
+    pub caption: Color32,
+    /// The title.
+    pub text: Color32,
+    /// The thin line around the window.
+    pub border: Color32,
+}
+
+/// The frame of the current theme. There is one theme, dark; a light one
+/// would answer here with its own colours.
+pub const fn title_bar() -> TitleBar {
+    TitleBar {
+        dark: true,
+        caption: BG,
+        text: TEXT,
+        border: LINE,
+    }
+}
+
+/// Names in a list that are not chosen.
+pub const TEXT_SOFT: Color32 = TEXT;
+/// The selected row of a list.
+pub const ROW_SEL: Color32 = SELECTED;
+// Text that cannot be used now is [`MUTED`] at 0.45: a disabled `Ui` paints
+// at egui's `disabled_alpha` (0.45, set below), so inside one draw [`MUTED`].
+
+/// The one accent: the cut's edges and the selected fragment, nothing else.
+pub const ACC: Color32 = Color32::from_rgb(0xe9, 0xb4, 0x4c);
+/// Only for "fits in the limit".
+pub const OK: Color32 = Color32::from_rgb(0x62, 0xc2, 0x7d);
+
+pub const WAVE_GAME: Color32 = Color32::from_rgb(0xdc, 0xdc, 0xdc);
+pub const WAVE_MIC: Color32 = Color32::from_rgb(0x8f, 0x8f, 0x8f);
+/// Thin marks on a track where its sound reaches full scale (it will clip).
+pub const CLIP: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
+
+/// The main action's button: the text colour, white under the mouse.
+pub const PRIMARY: Color32 = TEXT;
+pub const PRIMARY_HOVER: Color32 = Color32::WHITE;
+pub const PRIMARY_TEXT: Color32 = BG;
+
+// Black and white over pictures and tracks.
+/// Outside the selection on the tracks: black at 0.58.
+pub const SHADE: Color32 = Color32::from_black_alpha(148);
+/// Behind dialogs: black at 0.5.
+pub const BACKDROP: Color32 = Color32::from_black_alpha(128);
+/// Under the duration on a thumbnail: black at 0.7.
+pub const BADGE: Color32 = Color32::from_black_alpha(179);
+/// Notes over the picture (a bracket's frame, an error, a file dragged over).
+pub const OVER_PICTURE: Color32 = Color32::from_black_alpha(170);
+/// The seam between thumbnails on the picture row.
+pub const SEAM: Color32 = Color32::from_black_alpha(120);
+/// A keyframe's line over the thumbnails.
+pub const KEY_MARK: Color32 = Color32::from_rgba_premultiplied(46, 46, 46, 46);
+/// The soft shadow over the export panel's summary.
+pub const LIFT: Color32 = Color32::from_black_alpha(46);
+
+// What each part of the window uses, from the ramp above.
+/// Outlines of inputs and secondary buttons.
+pub const OUTLINE: Color32 = EDGE;
+/// Filled controls: the chosen segment, a pressed button.
+pub const CONTROL: Color32 = SELECTED;
+/// Filled part of sliders.
+pub const FILL: Color32 = MUTED;
+/// Fragments that are not the selected one.
+pub const FRAGMENT: Color32 = EDGE;
+/// A hovered splitter; the edge of the chosen segment.
+pub const EDGE_HOVER: Color32 = EDGE;
+/// A hovered segment that is not chosen.
+pub const TAB_HOVER: Color32 = HOVER;
+/// Setting cards of the export panel and dialogs.
+pub const CARD: Color32 = SIDE;
+/// The edge of a card.
+pub const CARD_EDGE: Color32 = LINE;
+/// Inputs, drop-down lists and quiet buttons.
+pub const FIELD: Color32 = TRACK;
+pub const FIELD_HOVER: Color32 = HOVER;
+pub const FIELD_EDGE: Color32 = SELECTED;
+/// The edge of a field with the keyboard, or of an open list.
+pub const FIELD_FOCUS: Color32 = FOCUS;
+/// Height of fields and buttons in the export panel.
+pub const FIELD_H: f32 = 34.0;
+/// The key that reaches a field («Ctrl+F»), on its right while it is empty.
+pub const KEY_HINT: Color32 = DIM;
+/// Under a progress bar.
+pub const BAR_BG: Color32 = LINE;
+/// Scroll bar handle: idle, hovered, dragged.
+pub const SCROLL: Color32 = EDGE;
+pub const SCROLL_HOVER: Color32 = FOCUS;
+pub const SCROLL_DRAG: Color32 = DIM;
+/// The scroll bar is this wide, in a column this wide that content never enters.
+pub const SCROLL_W: f32 = 6.0;
+pub const SCROLL_COLUMN: f32 = 10.0;
+/// The main button while it cannot be pressed: its fill and its text.
+pub const BUTTON_OFF: Color32 = LINE;
+pub const BUTTON_OFF_TEXT: Color32 = FOCUS;
+/// The drop zone with no file open: its surface and dashed edge, and both
+/// while a file is dragged over the window.
+pub const DROP_BG: Color32 = BG;
+pub const DROP_EDGE: Color32 = EDGE;
+pub const DROP_BG_ACTIVE: Color32 = SIDE;
+pub const DROP_EDGE_ACTIVE: Color32 = FOCUS;
+/// The edge of the icon tile in the drop zone.
+pub const TILE_EDGE: Color32 = SELECTED;
+/// The edge of a keycap in the shortcut list.
+pub const KEYCAP_EDGE: Color32 = SELECTED;
+/// The track of a switch that is off.
+pub const TOGGLE_OFF: Color32 = SELECTED;
+/// The settings window's edge.
+pub const MODAL_EDGE: Color32 = SELECTED;
+/// A setting's description.
+pub const DESC: Color32 = DIM;
+
+/// Under the mouse: a grey surface becomes [`HOVER`] (one step up the ramp,
+/// the same for every button, row and tab); a lighter grey or a colour gets
+/// a little lighter.
+pub fn hover(c: Color32) -> Color32 {
+    if c.r() == c.g() && c.g() == c.b() && c.r() < HOVER.r() && c.a() == 255 {
+        return HOVER;
+    }
+    let lift = |v: u8| v.saturating_add(((255 - v) as f32 * 0.05).round() as u8 + 2);
+    Color32::from_rgb(lift(c.r()), lift(c.g()), lift(c.b()))
+}
+// --- Corner radii: one system.
+
+/// Buttons, tracks, the thumbnail strip, selected rows, the limit switch.
+pub const R: u8 = 6;
+/// The preview card.
+pub const R_CARD: u8 = 8;
+/// The picture inside the card.
+pub const R_FRAME: u8 = 5;
+/// Checkboxes.
+pub const R_CHECK: u8 = 3;
+/// Inner cell of the limit switch; audio rows of the compact window.
+pub const R_INNER: u8 = 4;
+/// Cut brackets.
+pub const R_BRACKET: f32 = 1.5;
+
+// --- Grid.
+
+/// From the window's edges.
+pub const PAD: f32 = 24.0;
+/// Inside side panels.
+pub const PAD_SIDE: f32 = 20.0;
+/// In the compact window.
+pub const PAD_MINI: f32 = 16.0;
+/// Between tracks.
+pub const TRACK_GAP: f32 = 8.0;
+pub const BOTTOM_H_MINI: f32 = 68.0;
+/// The middle column (picture, transport, timeline) keeps at least this
+/// width with its margins, more if the transport's text needs it.
+pub const CENTER_MIN_W: f32 = 560.0;
+/// The picture keeps at least this height in the full window...
+pub const PREVIEW_MIN_H: f32 = 200.0;
+/// ...and this in the compact one.
+pub const PREVIEW_MIN_H_MINI: f32 = 140.0;
+
+// --- Fonts: Onest in five sizes and two weights, Light for the time code.
+
+/// The time code (Light) and the big file size.
+pub const SIZE_TIMECODE: f32 = 24.0;
+/// Titles of windows and dialogs (SemiBold).
+pub const SIZE_TITLE: f32 = 20.0;
+/// The main button (SemiBold).
+pub const SIZE_BUTTON: f32 = 15.0;
+/// Body text.
+pub const SIZE_BODY: f32 = 13.0;
+/// Captions, notes and hints.
+pub const SIZE_CAPTION: f32 = 12.0;
+/// The least size of any text.
+pub const MIN_TEXT: f32 = SIZE_CAPTION;
+/// Every size there is, largest first.
+pub const SIZES: [f32; 5] = [
+    SIZE_TIMECODE,
+    SIZE_TITLE,
+    SIZE_BUTTON,
+    SIZE_BODY,
+    SIZE_CAPTION,
+];
+
+/// The size of the scale nearest to `size` (the smaller one when halfway):
+/// no text is drawn at a size outside it.
+pub fn on_scale(size: f32) -> f32 {
+    let mut best = SIZE_CAPTION;
+    for s in SIZES.iter().rev() {
+        if (s - size).abs() < (best - size).abs() {
+            best = *s;
+        }
+    }
+    best
+}
+
+const SEMIBOLD: &str = "semibold";
+const LIGHT: &str = "light";
+
+/// Onest (SIL Open Font License 1.1, licenses/OFL.txt), built into the program.
+const ONEST_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Onest-Regular.ttf");
+const ONEST_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Onest-SemiBold.ttf");
+const ONEST_LIGHT: &[u8] = include_bytes!("../../../assets/fonts/Onest-Light.ttf");
+
+/// Body text: Onest Regular.
+pub fn font(size: f32) -> FontId {
+    FontId::proportional(on_scale(size))
+}
+
+/// Emphasis, the active tab, buttons: Onest SemiBold.
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(on_scale(size), FontFamily::Name(SEMIBOLD.into()))
+}
+
+/// Big figures (time code, file size): Onest Light.
+pub fn light(size: f32) -> FontId {
+    FontId::new(on_scale(size), FontFamily::Name(LIGHT.into()))
+}
+
+/// Onest in three weights, each family falling back to egui's built-in fonts
+/// for characters Onest does not have.
+fn fonts() -> FontDefinitions {
+    let mut defs = FontDefinitions::default();
+    let builtin = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for (key, bytes) in [
+        ("onest-regular", ONEST_REGULAR),
+        ("onest-semibold", ONEST_SEMIBOLD),
+        ("onest-light", ONEST_LIGHT),
+    ] {
+        defs.font_data.insert(
+            key.into(),
+            std::sync::Arc::new(FontData::from_static(bytes)),
+        );
+    }
+    let family = |first: &str| {
+        std::iter::once(first.to_string())
+            .chain(builtin.iter().cloned())
+            .collect::<Vec<_>>()
+    };
+    defs.families
+        .insert(FontFamily::Proportional, family("onest-regular"));
+    defs.families
+        .insert(FontFamily::Name(SEMIBOLD.into()), family("onest-semibold"));
+    defs.families
+        .insert(FontFamily::Name(LIGHT.into()), family("onest-light"));
+    defs
+}
+/// `text` with every digit in a cell as wide as the widest digit, centred in it:
+/// Onest's figures are proportional and egui cannot switch on `tnum`, so a
+/// changing time code would jitter without this.
+pub fn tabular_in(
+    fonts: &mut FontsView<'_>,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> LayoutJob {
+    let widths: [f32; 10] =
+        std::array::from_fn(|d| fonts.glyph_width(&font, char::from(b'0' + d as u8)));
+    let cell = widths.iter().copied().fold(0.0, f32::max);
+    let plain = TextFormat::simple(font.clone(), color);
+    let mut job = LayoutJob::default();
+    let push = |job: &mut LayoutJob, s: &str, pad: f32, format: TextFormat| {
+        let start = job.text.len();
+        job.text.push_str(s);
+        job.sections.push(LayoutSection {
+            leading_space: pad,
+            ..LayoutSection::new(ByteIndex(start)..ByteIndex(job.text.len()), format)
+        });
+    };
+    // Each digit gets half its padding before it; the other half goes before
+    // whatever follows (letter spacing is not added after a section's last glyph).
+    let mut run = String::new();
+    let mut carry = 0.0;
+    for c in text.chars() {
+        match c.to_digit(10) {
+            Some(d) => {
+                if !run.is_empty() {
+                    push(&mut job, &run, carry, plain.clone());
+                    run.clear();
+                    carry = 0.0;
+                }
+                let pad = (cell - widths[d as usize]) / 2.0;
+                push(
+                    &mut job,
+                    c.encode_utf8(&mut [0; 4]),
+                    carry + pad,
+                    plain.clone(),
+                );
+                carry = pad;
+            }
+            None => run.push(c),
+        }
+    }
+    if !run.is_empty() {
+        push(&mut job, &run, carry, plain);
+    } else if carry > 0.0
+        && let Some(last) = job.sections.last_mut()
+    {
+        // Ends with a digit: it sits at the right of its cell.
+        last.leading_space += carry;
+    }
+    job
+}
+
+/// [`tabular_in`] with the context's fonts.
+pub fn tabular(ctx: &egui::Context, text: &str, font: FontId, color: Color32) -> LayoutJob {
+    ctx.fonts_mut(|fonts| tabular_in(fonts, text, font, color))
+}
+fn widget(bg: Color32, fg: Color32) -> WidgetVisuals {
+    WidgetVisuals {
+        bg_fill: bg,
+        weak_bg_fill: bg,
+        bg_stroke: Stroke::NONE,
+        corner_radius: CornerRadius::same(R),
+        fg_stroke: Stroke::new(1.0, fg),
+        expansion: 0.0,
+    }
+}
+
+fn visuals() -> Visuals {
+    let mut v = Visuals::dark();
+    v.dark_mode = true;
+    v.override_text_color = None;
+    v.weak_text_color = Some(MUTED);
+    v.widgets.noninteractive = WidgetVisuals {
+        bg_stroke: Stroke::new(1.0, LINE),
+        ..widget(SIDE, TEXT)
+    };
+    // Fields, lists and quiet buttons: one look, a thin edge that lights
+    // with the keyboard or while a list is open.
+    let edged = |bg: Color32, edge: Color32| WidgetVisuals {
+        bg_stroke: Stroke::new(1.0, edge),
+        ..widget(bg, TEXT)
+    };
+    v.widgets.inactive = edged(FIELD, FIELD_EDGE);
+    v.widgets.hovered = edged(FIELD_HOVER, FIELD_EDGE);
+    v.widgets.active = edged(FIELD_HOVER, FIELD_FOCUS);
+    v.widgets.open = edged(FIELD_HOVER, FIELD_FOCUS);
+    v.selection.bg_fill = EDGE;
+    v.selection.stroke = Stroke::new(1.0, TEXT);
+    v.hyperlink_color = MUTED;
+    v.faint_bg_color = TRACK;
+    v.extreme_bg_color = PREVIEW_BG;
+    v.text_edit_bg_color = Some(TRACK);
+    v.warn_fg_color = TEXT;
+    v.error_fg_color = TEXT;
+    v.window_corner_radius = CornerRadius::same(R_CARD);
+    v.window_shadow = Shadow::NONE;
+    v.popup_shadow = Shadow::NONE;
+    v.window_fill = SIDE;
+    v.window_stroke = Stroke::new(1.0, LINE);
+    v.window_highlight_topmost = false;
+    v.menu_corner_radius = CornerRadius::same(R);
+    v.panel_fill = BG;
+    v.text_cursor.stroke = Stroke::new(1.5, TEXT);
+    v.button_frame = true;
+    v.collapsing_header_frame = false;
+    v.indent_has_left_vline = false;
+    v.slider_trailing_fill = true;
+    v.handle_shape = egui::style::HandleShape::Circle;
+    v.disabled_alpha = 0.45;
+    v
+}
+
+/// The whole style: replaces egui's look, not only a few colors.
+pub fn apply(ctx: &egui::Context) {
+    ctx.set_fonts(fonts());
+    ctx.set_theme(Theme::Dark);
+    ctx.style_mut_of(Theme::Dark, |style: &mut Style| {
+        style.visuals = visuals();
+        style.override_text_valign = Some(Align::Center);
+        style.text_styles = [
+            (TextStyle::Small, font(MIN_TEXT)),
+            (TextStyle::Body, font(SIZE_BODY)),
+            (TextStyle::Button, font(SIZE_BODY)),
+            (TextStyle::Heading, semibold(SIZE_BODY)),
+            (TextStyle::Monospace, font(SIZE_CAPTION)),
+        ]
+        .into();
+        let s = &mut style.spacing;
+        s.item_spacing = egui::vec2(8.0, 6.0);
+        s.button_padding = egui::vec2(12.0, 5.0);
+        s.interact_size = egui::vec2(28.0, 28.0);
+        s.window_margin = Margin::same(16);
+        s.menu_margin = Margin::same(6);
+        s.slider_rail_height = 3.0;
+        s.icon_width = 14.0;
+        s.icon_width_inner = 8.0;
+        s.icon_spacing = 8.0;
+        s.combo_height = 300.0;
+        // egui's own scroll areas (long drop-down lists): a thin bar in a
+        // column of its own, on a clear track. Ours draw their bar themselves
+        // (`widgets::scroll_area`).
+        s.scroll = egui::style::ScrollStyle {
+            floating: true,
+            bar_width: SCROLL_W,
+            floating_width: SCROLL_W,
+            floating_allocated_width: SCROLL_COLUMN,
+            bar_inner_margin: 2.0,
+            bar_outer_margin: 2.0,
+            handle_min_length: 24.0,
+            foreground_color: false,
+            dormant_background_opacity: 0.0,
+            active_background_opacity: 0.0,
+            interact_background_opacity: 0.0,
+            dormant_handle_opacity: 0.0,
+            active_handle_opacity: 1.0,
+            interact_handle_opacity: 1.0,
+            ..egui::style::ScrollStyle::solid()
+        };
+        style.animation_time = ANIM_EGUI_S;
+    });
+}
+
+// --- Motion: short, slowing down at the end, never repeating.
+
+/// A switch's knob running across.
+pub const ANIM_TOGGLE_MS: f32 = 120.0;
+/// The plate of a segmented switch slides to the chosen cell.
+pub const ANIM_TAB_MS: f32 = 150.0;
+/// Windows, dialogs and notices come in (and the backdrop darkens)...
+pub const ANIM_DIALOG_MS: f32 = 150.0;
+/// ...and go out.
+pub const ANIM_CLOSE_MS: f32 = 120.0;
+/// How far a window or a notice rises while it comes in.
+pub const ANIM_RISE: f32 = 8.0;
+/// A block that opens («Подробности», the compressing list) grows to its height.
+pub const ANIM_REVEAL_MS: f32 = 160.0;
+/// A progress bar follows the work this far behind, at most.
+pub const ANIM_PROGRESS_MS: f32 = 180.0;
+/// A thumbnail shows over its placeholder.
+pub const ANIM_THUMB_MS: f32 = 150.0;
+/// The middle of the window when a file opens over the empty state.
+pub const ANIM_VIEW_MS: f32 = 120.0;
+/// egui's own fades (tooltips, menus, drop-down lists).
+pub const ANIM_EGUI_S: f32 = 0.08;
+/// The curve of every transition: fast at first, slowing to a stop.
+pub fn ease(t: f32) -> f32 {
+    egui::emath::easing::cubic_out(t.clamp(0.0, 1.0))
+}
+
+// --- Pixel-exact drawing.
+
+/// The middle of the physical pixel nearest to `v`, so 1 px lines stay sharp.
+pub fn crisp(ctx: &egui::Context, v: f32) -> f32 {
+    let ppp = ctx.pixels_per_point();
+    ((v * ppp).floor() + 0.5) / ppp
+}
+
+/// A rectangle with its edges on physical pixels.
+pub fn snap(ctx: &egui::Context, r: Rect) -> Rect {
+    let ppp = ctx.pixels_per_point();
+    let s = |v: f32| (v * ppp).round() / ppp;
+    Rect::from_min_max(pos2(s(r.min.x), s(r.min.y)), pos2(s(r.max.x), s(r.max.y)))
+}
+
+/// A 1 px horizontal line, sharp at any scaling.
+pub fn hline(painter: &egui::Painter, x: impl Into<egui::Rangef>, y: f32, color: Color32) {
+    let ppp = painter.ctx().pixels_per_point();
+    painter.hline(x, crisp(painter.ctx(), y), Stroke::new(1.0 / ppp, color));
+}
+
+/// A 1 px vertical line, sharp at any scaling.
+pub fn vline(painter: &egui::Painter, x: f32, y: impl Into<egui::Rangef>, color: Color32) {
+    let ppp = painter.ctx().pixels_per_point();
+    painter.vline(crisp(painter.ctx(), x), y, Stroke::new(1.0 / ppp, color));
+}
+
+/// Paints `bg` over the corners of `rect` outside a rounding of `r`: makes
+/// anything drawn square (thumbnails, waveforms) look rounded on that background.
+pub fn mask_corners(painter: &egui::Painter, rect: Rect, r: f32, bg: Color32) {
+    let corners = [
+        (
+            rect.left_top(),
+            Pos2::new(rect.left() + r, rect.top() + r),
+            180.0_f32,
+        ),
+        (
+            rect.right_top(),
+            Pos2::new(rect.right() - r, rect.top() + r),
+            270.0,
+        ),
+        (
+            rect.right_bottom(),
+            Pos2::new(rect.right() - r, rect.bottom() - r),
+            0.0,
+        ),
+        (
+            rect.left_bottom(),
+            Pos2::new(rect.left() + r, rect.bottom() - r),
+            90.0,
+        ),
+    ];
+    let mut mesh = egui::Mesh::default();
+    const STEPS: u32 = 6;
+    for (corner, center, from) in corners {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(corner, bg);
+        for k in 0..=STEPS {
+            let a = (from + 90.0 * k as f32 / STEPS as f32).to_radians();
+            mesh.colored_vertex(center + egui::vec2(a.cos(), a.sin()) * r, bg);
+        }
+        for k in 0..STEPS {
+            mesh.add_triangle(base, base + 1 + k, base + 2 + k);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// The program's fonts outside a window, for measuring in tests.
+#[cfg(test)]
+pub fn test_fonts() -> egui::epaint::text::Fonts {
+    egui::epaint::text::Fonts::new(Default::default(), fonts())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_is_one_step_up_the_ramp() {
+        // Every grey surface gets the same hover.
+        for c in [BG, SIDE, TRACK, FIELD] {
+            assert_eq!(hover(c), HOVER);
+        }
+        assert_eq!(HOVER, Color32::from_rgb(0x2a, 0x2a, 0x2a));
+        assert_eq!(SELECTED, Color32::from_rgb(0x32, 0x32, 0x32));
+        // Lighter greys and colours only get a little lighter.
+        let h = hover(EDGE);
+        assert!(h.r() > EDGE.r() && h.r() < EDGE.r() + 20);
+        assert_eq!(hover(Color32::WHITE), Color32::WHITE);
+    }
+
+    #[test]
+    fn the_greys_are_one_ramp() {
+        let ramp = [
+            PREVIEW_BG, BG, SIDE, TRACK, LINE, SELECTED, EDGE, FOCUS, DIM, MUTED, TEXT,
+        ];
+        assert!(
+            ramp.windows(2).all(|w| w[0].r() < w[1].r()),
+            "darkest first"
+        );
+        assert!(ramp.iter().all(|c| c.r() == c.g() && c.g() == c.b()));
+        // Every role is one of them.
+        for role in [
+            OUTLINE,
+            CONTROL,
+            FRAGMENT,
+            EDGE_HOVER,
+            TAB_HOVER,
+            CARD,
+            CARD_EDGE,
+            FIELD,
+            FIELD_HOVER,
+            FIELD_EDGE,
+            FIELD_FOCUS,
+            KEY_HINT,
+            BAR_BG,
+            SCROLL,
+            SCROLL_HOVER,
+            SCROLL_DRAG,
+            BUTTON_OFF,
+            BUTTON_OFF_TEXT,
+            DROP_BG,
+            DROP_EDGE,
+            DROP_BG_ACTIVE,
+            DROP_EDGE_ACTIVE,
+            TILE_EDGE,
+            KEYCAP_EDGE,
+            TOGGLE_OFF,
+            MODAL_EDGE,
+            DESC,
+            TEXT_SOFT,
+            ROW_SEL,
+            PRIMARY_TEXT,
+            FILL,
+        ] {
+            assert!(ramp.contains(&role), "{role:?} is off the ramp");
+        }
+    }
+
+    #[test]
+    fn five_sizes_and_nothing_between() {
+        assert_eq!(SIZES, [24.0, 20.0, 15.0, 13.0, 12.0]);
+        for (asked, got) in [
+            (8.5, 12.0),
+            (12.5, 12.0),
+            (14.0, 13.0),
+            (16.0, 15.0),
+            (18.0, 20.0),
+            (22.0, 20.0),
+            (26.0, 24.0),
+        ] {
+            assert_eq!(on_scale(asked), got, "{asked}");
+        }
+        for s in SIZES {
+            assert_eq!(on_scale(s), s);
+            assert_eq!(font(s).size, s);
+            assert_eq!(semibold(s).size, s);
+        }
+    }
+
+    /// No size is written as a number where text is drawn: only the scale.
+    #[test]
+    fn sizes_come_from_the_scale() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![dir.clone()];
+        let mut bad = Vec::new();
+        while let Some(path) = files.pop() {
+            if path.is_dir() {
+                files.extend(
+                    std::fs::read_dir(&path)
+                        .unwrap()
+                        .flatten()
+                        .map(|e| e.path()),
+                );
+                continue;
+            }
+            if path.extension().is_none_or(|x| x != "rs") || path.ends_with("theme.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                for call in [
+                    "theme::font(",
+                    "theme::semibold(",
+                    "theme::light(",
+                    "link_sized(",
+                    "quiet_link(",
+                ] {
+                    for (at, _) in line.match_indices(call) {
+                        let args = &line[at + call.len()..];
+                        let args = &args[..args.find(')').unwrap_or(args.len())];
+                        let last = args.rsplit(',').next().unwrap_or("").trim();
+                        if last.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                            bad.push(format!("{}:{}: {line}", path.display(), n + 1));
+                        }
+                        // Light is for the time code only.
+                        if call == "theme::light(" && last != "theme::SIZE_TIMECODE" {
+                            bad.push(format!("{}:{}: light {line}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "sizes outside the scale:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// At 100 %, 125 %, 150 % and 200 % a 1 px line covers one row of the
+    /// screen's pixels exactly, and snapped edges land on pixel edges.
+    #[test]
+    fn thin_lines_sit_on_the_pixel_grid() {
+        for ppp in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            // The scale holds from the next frame.
+            ctx.run_ui(egui::RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+            assert_eq!(ctx.pixels_per_point(), ppp);
+            for k in 0..200 {
+                let v = k as f32 * 0.37 + 3.1;
+                let centre = crisp(&ctx, v) * ppp;
+                assert!(
+                    (centre - centre.floor() - 0.5).abs() < 1e-3,
+                    "{ppp}: {v} -> {centre}"
+                );
+                let r = snap(
+                    &ctx,
+                    Rect::from_min_size(pos2(v, v * 0.5), egui::vec2(v, 7.3)),
+                );
+                for e in [r.min.x, r.min.y, r.max.x, r.max.y] {
+                    assert!(
+                        (e * ppp - (e * ppp).round()).abs() < 1e-3,
+                        "{ppp}: edge {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Each Onest weight alone, without the fallback fonts.
+    fn onest_only() -> egui::epaint::text::Fonts {
+        let mut defs = fonts();
+        for (family, key) in [
+            (FontFamily::Proportional, "onest-regular"),
+            (FontFamily::Name(SEMIBOLD.into()), "onest-semibold"),
+            (FontFamily::Name(LIGHT.into()), "onest-light"),
+        ] {
+            defs.families.insert(family, vec![key.to_string()]);
+        }
+        egui::epaint::text::Fonts::new(Default::default(), defs)
+    }
+
+    #[test]
+    fn onest_has_cyrillic_latin_and_our_signs() {
+        let mut fonts = onest_only();
+        let mut view = fonts.with_pixels_per_point(1.0);
+        let text = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя\
+                    ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\
+                    ≈–—−…×·«»№%:.,()[]{}/\\_-+=!?'\"";
+        for font in [font(SIZE_BODY), semibold(SIZE_BODY), light(SIZE_TIMECODE)] {
+            for c in text.chars() {
+                assert!(
+                    view.has_glyph(&font, c),
+                    "{c:?} missing in {:?}",
+                    font.family
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fonts_are_onest_with_egui_as_fallback() {
+        let defs = fonts();
+        for family in [
+            FontFamily::Proportional,
+            FontFamily::Name(SEMIBOLD.into()),
+            FontFamily::Name(LIGHT.into()),
+        ] {
+            let list = &defs.families[&family];
+            assert!(list[0].starts_with("onest-"), "{family:?}: {list:?}");
+            assert!(list.len() > 1, "{family:?} has no fallback");
+        }
+        assert!(
+            defs.font_data
+                .keys()
+                .all(|k| !k.to_lowercase().contains("segoe"))
+        );
+    }
+
+    /// WCAG contrast of `fg` over `bg` (`fg` blended over `bg` first).
+    fn contrast(fg: Color32, bg: Color32) -> f32 {
+        let lin = |v: f32| {
+            let v = v / 255.0;
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum = |c: [f32; 3]| 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+        // Premultiplied: what shows is fg + bg * (1 - a).
+        let a = fg.a() as f32 / 255.0;
+        let shown = [fg.r(), fg.g(), fg.b()].map(f32::from);
+        let under = [bg.r(), bg.g(), bg.b()].map(f32::from);
+        let mixed = [0, 1, 2].map(|k| shown[k] + under[k] * (1.0 - a));
+        let (l1, l2) = (lum(mixed), lum(under));
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[test]
+    fn text_contrast() {
+        for bg in [BG, SIDE, CARD, ROW_SEL] {
+            assert!(
+                contrast(TEXT, bg) >= 7.0,
+                "TEXT on {bg:?}: {}",
+                contrast(TEXT, bg)
+            );
+            assert!(
+                contrast(TEXT_SOFT, bg) >= 7.0,
+                "TEXT_SOFT on {bg:?}: {}",
+                contrast(TEXT_SOFT, bg)
+            );
+        }
+        assert!(
+            contrast(MUTED, SIDE) >= 4.5,
+            "MUTED: {}",
+            contrast(MUTED, SIDE)
+        );
+        let dim = contrast(DIM, SIDE);
+        assert!((3.8..4.5).contains(&dim), "DIM: {dim}");
+        assert_eq!(DIM, Color32::from_rgb(0x7a, 0x7a, 0x7a));
+        // Disabled text (MUTED in a disabled Ui) still reads, a step under DIM.
+        assert_eq!(visuals().disabled_alpha, 0.45);
+        let off = contrast(MUTED.gamma_multiply(0.45), SIDE);
+        assert!((1.8..contrast(DIM, SIDE)).contains(&off), "disabled: {off}");
+        println!(
+            "TEXT/SIDE {:.1}, TEXT/BG {:.1}, TEXT_SOFT/SIDE {:.1}, MUTED/SIDE {:.1}, DIM/SIDE {:.1}, DISABLED/SIDE {:.1}, BUTTON_OFF_TEXT/BUTTON_OFF {:.1}",
+            contrast(TEXT, SIDE),
+            contrast(TEXT, BG),
+            contrast(TEXT_SOFT, SIDE),
+            contrast(MUTED, SIDE),
+            dim,
+            off,
+            contrast(BUTTON_OFF_TEXT, BUTTON_OFF)
+        );
+    }
+
+    #[test]
+    fn shade_is_black_at_058() {
+        assert_eq!(SHADE.a(), (0.58_f32 * 255.0).round() as u8);
+        assert_eq!((SHADE.r(), SHADE.g(), SHADE.b()), (0, 0, 0));
+    }
+
+    #[test]
+    fn tabular_digits_keep_the_width() {
+        let mut fonts = onest_only();
+        let mut view = fonts.with_pixels_per_point(1.0);
+        for font in [font(SIZE_BODY), semibold(SIZE_BODY), light(SIZE_TIMECODE)] {
+            let widths: Vec<f32> = ["00:00.000", "11:11.111", "07:41.859", "1:02:03.456"]
+                .iter()
+                .map(|t| {
+                    let job = tabular_in(&mut view, t, font.clone(), TEXT);
+                    view.layout_job(job).size().x
+                })
+                .collect();
+            assert!((widths[0] - widths[1]).abs() < 0.01, "{widths:?}");
+            assert!((widths[0] - widths[2]).abs() < 0.01, "{widths:?}");
+            // Plain layout would differ: "1" is much narrower than "0".
+            let plain_1 = view
+                .layout_no_wrap("11:11.111".into(), font.clone(), TEXT)
+                .size()
+                .x;
+            assert!(plain_1 < widths[1] - 5.0, "{plain_1} vs {widths:?}");
+        }
+    }
+}

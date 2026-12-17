@@ -1,0 +1,553 @@
+//! Every icon of the program, in one style: rounded corners and rounded line
+//! ends (as SVG's `stroke-linejoin: round` and `stroke-linecap: round`), one
+//! line width, the theme's colours. Drawn as shapes, so they are smooth at
+//! any scale.
+//!
+//! epaint has no round joins or caps, so a line gets a dot as wide as itself
+//! at each end and bend, and a filled shape gets its corners replaced by arcs.
+
+use std::f32::consts::{PI, TAU};
+
+use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
+
+/// Width of every line icon.
+pub const STROKE: f32 = 1.7;
+/// Icons in rows and on buttons.
+pub const SIZE: f32 = 16.0;
+/// A button holding an icon is at least this big.
+pub const HIT: f32 = 28.0;
+/// The click area of a frame step (and any transport button but Play).
+pub const STEP_HIT: f32 = 32.0;
+/// Play's circle, its click area.
+pub const PLAY_HIT: f32 = 40.0;
+/// Between the click areas of the transport buttons.
+pub const TRANSPORT_GAP: f32 = 28.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Icon {
+    /// A triangle pointing right.
+    Play,
+    /// Two bars.
+    Pause,
+    /// A bar and a triangle pointing left.
+    PrevFrame,
+    /// A triangle pointing right and a bar.
+    NextFrame,
+    ChevronDown,
+    ChevronUp,
+    ChevronRight,
+    /// A cross: close, remove.
+    Close,
+    Plus,
+    /// The tick of a checkbox.
+    Check,
+    /// A frame with two side columns: the side panels.
+    Panels,
+    /// A rounded triangle outline with an exclamation mark.
+    Warning,
+    /// A video: a rounded frame with a small play triangle, the placeholder
+    /// of a thumbnail.
+    Film,
+    /// A gear outline with a hole: the settings.
+    Gear,
+    /// A circle with an «i»: about the file.
+    Info,
+    /// A clock face: how long something takes.
+    Clock,
+}
+
+// --- The transport: Play, Pause and the frame steps share one grid, in
+// points at scale 1, with rounded corners and ends.
+
+/// Play's triangle: this high and this wide, its corners rounded.
+pub const PLAY_H: f32 = 18.0;
+pub const PLAY_W: f32 = 16.0;
+/// Play's triangle sits this far right of its box's middle: its weight is
+/// in the left half, so moved over it looks centred in the circle.
+pub const PLAY_SHIFT: f32 = 1.5;
+/// Pause: two bars this high and wide, this far apart, rounded ends.
+pub const PAUSE_H: f32 = 16.0;
+pub const PAUSE_W: f32 = 4.0;
+pub const PAUSE_GAP: f32 = 4.0;
+/// The frame steps: the bar and the triangle's base are both exactly this
+/// high, top to bottom.
+pub const STEP_H: f32 = 14.0;
+/// The frame step's bar (ends rounded by half its width), the gap after
+/// it, the triangle.
+pub const STEP_BAR_W: f32 = 2.5;
+pub const STEP_GAP: f32 = 2.0;
+pub const STEP_TRI_W: f32 = 10.0;
+/// The corners of every transport triangle.
+pub const TRI_CORNER: f32 = 1.75;
+
+/// Where each transport icon's parts go at `center`, `scale` times their
+/// size, with the icon's box on the pixel grid of `ppp` pixels per point.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransportShape {
+    /// A filled outline (a rounded triangle).
+    Outline(Vec<Pos2>),
+    /// A bar with ends rounded by `radius`.
+    Bar(Rect, f32),
+}
+
+/// The parts of Play, Pause, PrevFrame or NextFrame; nothing for the others.
+pub fn transport_shapes(icon: Icon, center: Pos2, scale: f32, ppp: f32) -> Vec<TransportShape> {
+    // The icon's box starts on a pixel: its edges do not swim.
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let boxed = |w: f32, h: f32, dx: f32| {
+        Rect::from_min_size(
+            pos2(
+                snap(center.x + dx * scale - w * scale / 2.0),
+                snap(center.y - h * scale / 2.0),
+            ),
+            vec2(w, h) * scale,
+        )
+    };
+    match icon {
+        Icon::Play => {
+            let b = boxed(PLAY_W, PLAY_H, PLAY_SHIFT);
+            vec![TransportShape::Outline(triangle_in(
+                b,
+                1.0,
+                TRI_CORNER * scale,
+            ))]
+        }
+        Icon::Pause => {
+            let b = boxed(2.0 * PAUSE_W + PAUSE_GAP, PAUSE_H, 0.0);
+            let w = PAUSE_W * scale;
+            vec![
+                TransportShape::Bar(Rect::from_min_size(b.min, vec2(w, b.height())), w / 2.0),
+                TransportShape::Bar(
+                    Rect::from_min_size(pos2(b.right() - w, b.top()), vec2(w, b.height())),
+                    w / 2.0,
+                ),
+            ]
+        }
+        Icon::PrevFrame | Icon::NextFrame => {
+            let b = boxed(STEP_BAR_W + STEP_GAP + STEP_TRI_W, STEP_H, 0.0);
+            let (bar_w, tri_w) = (STEP_BAR_W * scale, STEP_TRI_W * scale);
+            // |◀ and ▶|: the bar on the outer side, the same height as the triangle.
+            let (bar_x, tri, dir) = if icon == Icon::NextFrame {
+                (
+                    b.right() - bar_w,
+                    Rect::from_min_size(b.min, vec2(tri_w, b.height())),
+                    1.0,
+                )
+            } else {
+                (
+                    b.left(),
+                    Rect::from_min_size(pos2(b.right() - tri_w, b.top()), vec2(tri_w, b.height())),
+                    -1.0,
+                )
+            };
+            vec![
+                TransportShape::Outline(triangle_in(tri, dir, TRI_CORNER * scale)),
+                TransportShape::Bar(
+                    Rect::from_min_size(pos2(bar_x, b.top()), vec2(bar_w, b.height())),
+                    bar_w / 2.0,
+                ),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Draws a transport icon (Play, Pause, the frame steps) at `scale` times
+/// its size, centred on `center`.
+pub fn paint_transport(painter: &Painter, icon: Icon, center: Pos2, scale: f32, color: Color32) {
+    for shape in transport_shapes(icon, center, scale, painter.ctx().pixels_per_point()) {
+        match shape {
+            TransportShape::Outline(points) => {
+                painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+            }
+            TransportShape::Bar(rect, radius) => capsule(painter, rect, radius, color),
+        }
+    }
+}
+
+/// A bar whose ends are half circles of `radius` (half its width): exactly
+/// as high as `rect`.
+fn capsule(painter: &Painter, rect: Rect, radius: f32, color: Color32) {
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let (top, bottom) = (rect.top() + r, rect.bottom() - r);
+    painter.rect_filled(
+        Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), bottom)),
+        0.0,
+        color,
+    );
+    painter.circle_filled(pos2(rect.center().x, top), r, color);
+    painter.circle_filled(pos2(rect.center().x, bottom), r, color);
+}
+
+/// The outline of a triangle pointing right (`dir` 1) or left (-1) with
+/// corners rounded by `radius`, filling `target` exactly: rounding takes
+/// a little off each corner, so the corners are pushed out until the
+/// rounded outline reaches every edge of `target`.
+fn triangle_in(target: Rect, dir: f32, radius: f32) -> Vec<Pos2> {
+    let corners = |b: Rect| {
+        if dir > 0.0 {
+            [b.left_top(), pos2(b.right(), b.center().y), b.left_bottom()]
+        } else {
+            [
+                b.right_top(),
+                pos2(b.left(), b.center().y),
+                b.right_bottom(),
+            ]
+        }
+    };
+    let mut b = target;
+    for _ in 0..8 {
+        let ink = bounds(&rounded_points(&corners(b), radius));
+        b = Rect::from_min_max(
+            b.min + (target.min - ink.min),
+            b.max + (target.max - ink.max),
+        );
+    }
+    rounded_points(&corners(b), radius)
+}
+
+/// The box around `points`.
+fn bounds(points: &[Pos2]) -> Rect {
+    points
+        .iter()
+        .fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)))
+}
+
+/// Draws `icon`, `size` points across, centred on `center`, in `color`.
+pub fn paint(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
+    let s = size / 16.0; // the shapes below are drawn on a 16-point grid
+    let at = |x: f32, y: f32| center + vec2(x, y) * s;
+    let line = STROKE * s.max(0.75);
+    match icon {
+        Icon::Play | Icon::Pause | Icon::PrevFrame | Icon::NextFrame => {
+            paint_transport(painter, icon, center, s, color)
+        }
+        Icon::ChevronDown => round_line(
+            painter,
+            &[at(-4.0, -2.0), at(0.0, 2.0), at(4.0, -2.0)],
+            line,
+            color,
+        ),
+        Icon::ChevronUp => round_line(
+            painter,
+            &[at(-4.0, 2.0), at(0.0, -2.0), at(4.0, 2.0)],
+            line,
+            color,
+        ),
+        Icon::ChevronRight => round_line(
+            painter,
+            &[at(-2.0, -4.0), at(2.0, 0.0), at(-2.0, 4.0)],
+            line,
+            color,
+        ),
+        Icon::Close => {
+            round_line(painter, &[at(-4.0, -4.0), at(4.0, 4.0)], line, color);
+            round_line(painter, &[at(-4.0, 4.0), at(4.0, -4.0)], line, color);
+        }
+        Icon::Plus => {
+            round_line(painter, &[at(0.0, -5.0), at(0.0, 5.0)], line, color);
+            round_line(painter, &[at(-5.0, 0.0), at(5.0, 0.0)], line, color);
+        }
+        Icon::Check => round_line(
+            painter,
+            &[at(-4.6, 0.2), at(-1.4, 3.4), at(4.8, -3.4)],
+            line,
+            color,
+        ),
+        Icon::Warning => {
+            let corners = [at(0.0, -6.0), at(6.6, 5.4), at(-6.6, 5.4)];
+            let mut outline = rounded_points(&corners, 1.6 * s);
+            outline.push(outline[0]);
+            round_line(painter, &outline, line, color);
+            round_line(painter, &[at(0.0, -1.8), at(0.0, 1.4)], line, color);
+            painter.circle_filled(at(0.0, 3.5), line * 0.6, color);
+        }
+        Icon::Film => {
+            let frame = Rect::from_center_size(center, vec2(14.0, 11.0) * s);
+            rounded_outline(painter, frame, 2.5 * s, line, color);
+            rounded_polygon(
+                painter,
+                &[at(-1.6, -2.4), at(2.4, 0.0), at(-1.6, 2.4)],
+                0.8 * s,
+                color,
+            );
+        }
+        Icon::Panels => {
+            let frame = Rect::from_center_size(center, vec2(13.0, 11.0) * s);
+            rounded_outline(painter, frame, 2.5 * s, line, color);
+            for x in [-2.4, 2.4] {
+                let x = frame.center().x + x * s;
+                round_line(
+                    painter,
+                    &[pos2(x, frame.top()), pos2(x, frame.bottom())],
+                    line,
+                    color,
+                );
+            }
+        }
+        Icon::Gear => {
+            // Eight teeth: each a step out to the rim and back.
+            const TEETH: usize = 8;
+            let (inner, outer) = (5.0, 7.0);
+            let step = std::f32::consts::TAU / TEETH as f32;
+            let mut points = Vec::with_capacity(TEETH * 4);
+            for k in 0..TEETH {
+                let a = k as f32 * step;
+                for (r, da) in [(inner, -0.3), (outer, -0.17), (outer, 0.17), (inner, 0.3)] {
+                    let (sin, cos) = (a + da * step * 1.6).sin_cos();
+                    points.push(at(r * cos, r * sin));
+                }
+            }
+            // Round joins at every tooth, like the other line icons.
+            painter.add(Shape::closed_line(
+                rounded_points(&points, 0.6 * s),
+                Stroke::new(line, color),
+            ));
+            painter.circle_stroke(center, 2.2 * s, Stroke::new(line, color));
+        }
+        Icon::Info => {
+            painter.circle_stroke(center, 6.0 * s, Stroke::new(line, color));
+            round_line(painter, &[at(0.0, -0.6), at(0.0, 3.0)], line, color);
+            painter.circle_filled(at(0.0, -3.0), line * 0.65, color);
+        }
+        Icon::Clock => {
+            painter.circle_stroke(center, 6.0 * s, Stroke::new(line, color));
+            round_line(
+                painter,
+                &[at(0.0, -3.4), at(0.0, 0.0), at(2.4, 1.6)],
+                line,
+                color,
+            );
+        }
+    }
+}
+
+/// An arrow pointing down, `size` high, with round ends and joins, lines
+/// `width` wide: the drop zone's.
+pub fn arrow_down(painter: &Painter, center: Pos2, size: f32, width: f32, color: Color32) {
+    let s = size / 16.0;
+    let at = |x: f32, y: f32| center + vec2(x, y) * s;
+    round_line(painter, &[at(0.0, -7.0), at(0.0, 6.0)], width, color);
+    round_line(
+        painter,
+        &[at(-5.5, 0.5), at(0.0, 6.0), at(5.5, 0.5)],
+        width,
+        color,
+    );
+}
+
+/// A line through `points` with round joins and round ends.
+pub fn round_line(painter: &Painter, points: &[Pos2], width: f32, color: Color32) {
+    if points.len() < 2 {
+        return;
+    }
+    painter.add(Shape::line(points.to_vec(), Stroke::new(width, color)));
+    // A dot over a see-through line would show darker: such lines (none in
+    // the theme's colours) keep plain ends.
+    if color.a() == 255 {
+        for &p in points {
+            painter.circle_filled(p, width / 2.0, color);
+        }
+    }
+}
+
+/// A filled convex polygon whose corners are arcs of `radius`.
+pub fn rounded_polygon(painter: &Painter, corners: &[Pos2], radius: f32, color: Color32) {
+    painter.add(Shape::convex_polygon(
+        rounded_points(corners, radius),
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// The outline of a rectangle with rounded corners, `width` wide, inside `rect`.
+fn rounded_outline(painter: &Painter, rect: Rect, radius: f32, width: f32, color: Color32) {
+    let r = rect.shrink(width / 2.0);
+    let points = rounded_points(
+        &[
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+        ],
+        (radius - width / 2.0).max(0.5),
+    );
+    painter.add(Shape::closed_line(points, Stroke::new(width, color)));
+}
+
+/// The outline of a convex polygon with each corner cut by an arc of
+/// `radius` (smaller where an edge is too short for it), clockwise or not.
+fn rounded_points(corners: &[Pos2], radius: f32) -> Vec<Pos2> {
+    let n = corners.len();
+    let mut points = Vec::with_capacity(n * 8);
+    for i in 0..n {
+        let (prev, v, next) = (corners[(i + n - 1) % n], corners[i], corners[(i + 1) % n]);
+        let (to_prev, to_next) = (prev - v, next - v);
+        let (a, b) = (to_prev.normalized(), to_next.normalized());
+        let angle = a.dot(b).clamp(-1.0, 1.0).acos();
+        if angle < 1e-3 || angle > PI - 1e-3 {
+            points.push(v);
+            continue;
+        }
+        let half = angle / 2.0;
+        // How far from the corner the arc meets each edge: at most 45 % of
+        // the shorter edge, so neighbouring arcs never cross.
+        let reach = (radius / half.tan()).min(0.45 * to_prev.length().min(to_next.length()));
+        let r = reach * half.tan();
+        let center = v + (a + b).normalized() * (r / half.sin());
+        let (from, to) = (v + a * reach, v + b * reach);
+        let start = angle_of(from - center);
+        let mut sweep = angle_of(to - center) - start;
+        if sweep > PI {
+            sweep -= TAU;
+        } else if sweep < -PI {
+            sweep += TAU;
+        }
+        let steps = 6;
+        for k in 0..=steps {
+            let t = start + sweep * k as f32 / steps as f32;
+            points.push(center + vec2(t.cos(), t.sin()) * r);
+        }
+    }
+    points
+}
+
+fn angle_of(v: Vec2) -> f32 {
+    v.y.atan2(v.x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_corners_stay_inside_the_shape() {
+        let triangle = [pos2(0.0, 0.0), pos2(16.0, 8.0), pos2(0.0, 16.0)];
+        let points = rounded_points(&triangle, 2.0);
+        assert_eq!(points.len(), 3 * 7);
+        for p in &points {
+            assert!(
+                p.x >= -0.01 && p.x <= 16.01 && p.y >= -0.01 && p.y <= 16.01,
+                "{p:?}"
+            );
+        }
+        // The sharp tip is cut off: no point reaches it.
+        assert!(points.iter().all(|p| p.distance(pos2(16.0, 8.0)) > 1.0));
+        // Still convex: every turn goes the same way.
+        let n = points.len();
+        let turns: Vec<f32> = (0..n)
+            .map(|i| {
+                let (a, b, c) = (points[i], points[(i + 1) % n], points[(i + 2) % n]);
+                (b - a).x * (c - b).y - (b - a).y * (c - b).x
+            })
+            .filter(|t| t.abs() > 1e-4)
+            .collect();
+        assert!(turns.iter().all(|t| *t > 0.0) || turns.iter().all(|t| *t < 0.0));
+    }
+
+    /// The box a transport shape covers.
+    fn covers(shape: &TransportShape) -> Rect {
+        match shape {
+            TransportShape::Outline(points) => bounds(points),
+            TransportShape::Bar(rect, _) => *rect,
+        }
+    }
+
+    #[test]
+    fn a_frame_steps_bar_and_triangle_are_one_height() {
+        for icon in [Icon::PrevFrame, Icon::NextFrame] {
+            for ppp in [1.0, 1.25, 1.5, 2.0] {
+                let shapes = transport_shapes(icon, pos2(100.3, 50.7), 1.0, ppp);
+                let [tri, bar] = [covers(&shapes[0]), covers(&shapes[1])];
+                // Both exactly STEP_H, top to bottom, on one middle line.
+                assert!(
+                    (tri.height() - STEP_H).abs() < 0.01,
+                    "{icon:?} {ppp}: triangle {}",
+                    tri.height()
+                );
+                assert!(
+                    (bar.height() - STEP_H).abs() < 0.01,
+                    "{icon:?} {ppp}: bar {}",
+                    bar.height()
+                );
+                assert!(
+                    (tri.top() - bar.top()).abs() < 0.01
+                        && (tri.bottom() - bar.bottom()).abs() < 0.01
+                );
+                assert!((tri.width() - STEP_TRI_W).abs() < 0.01, "{}", tri.width());
+                assert!((bar.width() - STEP_BAR_W).abs() < 0.01);
+                // 2 between them, the bar on the outer side.
+                let gap = if icon == Icon::NextFrame {
+                    bar.left() - tri.right()
+                } else {
+                    tri.left() - bar.right()
+                };
+                assert!((gap - STEP_GAP).abs() < 0.01, "{icon:?}: gap {gap}");
+                // The group in the middle of its button (within the pixel it is snapped to).
+                let group = tri.union(bar);
+                assert!(
+                    (group.center().x - 100.3).abs() <= 0.5 / ppp + 0.01
+                        && (group.center().y - 50.7).abs() <= 0.5 / ppp + 0.01
+                );
+                // Its top edge on a whole pixel.
+                assert!(
+                    ((group.top() * ppp) - (group.top() * ppp).round()).abs() < 0.01,
+                    "{ppp}: {}",
+                    group.top()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn play_is_big_and_sits_right_of_its_box_middle_pause_bars_match() {
+        let c = pos2(200.0, 100.0);
+        let play = covers(&transport_shapes(Icon::Play, c, 1.0, 1.0)[0]);
+        assert!(
+            (play.height() - PLAY_H).abs() < 0.01 && (play.width() - PLAY_W).abs() < 0.01,
+            "{play:?}"
+        );
+        // Within the half pixel its box is snapped by.
+        assert!(
+            (play.center().x - c.x - PLAY_SHIFT).abs() <= 0.51
+                && (play.center().y - c.y).abs() <= 0.51,
+            "{play:?}"
+        );
+        // Its weight (the corners' mean) lands near the circle's middle.
+        let TransportShape::Outline(points) = &transport_shapes(Icon::Play, c, 1.0, 1.0)[0] else {
+            panic!()
+        };
+        let mean = points.iter().fold(vec2(0.0, 0.0), |s, p| s + p.to_vec2()) / points.len() as f32;
+        assert!((mean.x - c.x).abs() < 1.5, "{}", mean.x - c.x);
+
+        let bars: Vec<Rect> = transport_shapes(Icon::Pause, c, 1.0, 1.0)
+            .iter()
+            .map(covers)
+            .collect();
+        assert_eq!(bars.len(), 2);
+        for b in &bars {
+            assert_eq!((b.width(), b.height()), (PAUSE_W, PAUSE_H));
+        }
+        assert_eq!(bars[1].left() - bars[0].right(), PAUSE_GAP);
+        // Smaller Play buttons scale the icons with them.
+        let half = covers(&transport_shapes(Icon::Play, c, 0.5, 1.0)[0]);
+        assert!((half.height() - PLAY_H / 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_radius_too_big_for_the_edges_is_made_smaller() {
+        let thin = Rect::from_min_size(pos2(0.0, 0.0), vec2(2.0, 10.0));
+        let points = rounded_points(
+            &[
+                thin.left_top(),
+                thin.right_top(),
+                thin.right_bottom(),
+                thin.left_bottom(),
+            ],
+            5.0,
+        );
+        for p in &points {
+            assert!(thin.expand(0.01).contains(*p), "{p:?}");
+        }
+    }
+}

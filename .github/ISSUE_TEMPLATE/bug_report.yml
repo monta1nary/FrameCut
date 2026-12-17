@@ -1,0 +1,43 @@
+name: Ошибка / Bug report
+description: Что-то работает не так / Something does not work
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо! Проще всего приложить отчёт: «Настройки» → «О программе» → «Скопировать отчёт» (или кнопка в окне ошибки). Имя пользователя в путях в нём уже заменено на %USERPROFILE%.
+        Thank you! The easiest is to paste the report: Settings → About → "Copy report" (or the button in the error window). The user name in its paths is already replaced with %USERPROFILE%.
+  - type: textarea
+    id: what
+    attributes:
+      label: Что случилось / What happened
+      description: Что вы делали, что ожидали и что получилось / What you did, what you expected and what happened
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить / Steps to reproduce
+      placeholder: |
+        1. Открыть файл …
+        2. Режим «Точный», формат MP4 …
+        3. «Экспорт» …
+  - type: textarea
+    id: report
+    attributes:
+      label: Отчёт FrameCut / FrameCut report
+      description: Вставьте текст «Скопировать отчёт» / Paste the "Copy report" text
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Версия FrameCut / FrameCut version
+      placeholder: "0.5.0"
+    validations:
+      required: true
+  - type: input
+    id: video
+    attributes:
+      label: Видео / Video
+      description: Откуда запись (OBS, телефон, …), контейнер и кодек, если знаете / Where it comes from, container and codec if known

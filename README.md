@@ -1,7 +1,5 @@
 # FrameCut
 
-**English** · [Русский](README.ru.md) · [Українська](README.ua.md)
-
 Fast video trimming on top of FFmpeg: open a file, pick a fragment, press
 "Export". It is not a video editor: there is no joining, no effects and no
 subtitles, and there will not be.
@@ -9,11 +7,9 @@ subtitles, and there will not be.
 Made for game recordings where the game and the microphone are on separate
 audio tracks.
 
-The program used to be called QuickCut. What changes between versions is in
-[CHANGELOG.md](CHANGELOG.md) (in Russian). The Russian README is the complete
-reference; this one covers everything you need to build, install and use the
-program, with the deepest technical notes (how sizes are estimated, the
-packet index) kept short.
+The program used to be called QuickCut. This README covers everything you
+need to build, install and use the program, with the deepest technical notes
+(how sizes are estimated, the packet index) kept short.
 
 ## Requirements
 

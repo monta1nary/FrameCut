@@ -17,6 +17,11 @@ PUBLISH_STEPS.txt
 # Local secrets.
 .env
 
+# Kept on disk, off GitHub for now (to come back later).
+/README.ru.md
+/README.ua.md
+/CHANGELOG.md
+
 # Test videos: scripts/make-test-videos.ps1 makes them again (one is 180 MB,
 # over GitHub's 100 MB limit for a file).
 /testdata/

@@ -38,11 +38,15 @@ pub enum Action {
     PlayBackward,
     /// Ctrl+I: «Инфо о файле».
     FileInfo,
+    /// Ctrl+←: the video before this one in its folder.
+    PrevFile,
+    /// Ctrl+→: the video after this one.
+    NextFile,
 }
 
 impl Action {
     /// In the order of the settings list.
-    pub const ALL: [Action; 22] = [
+    pub const ALL: [Action; 24] = [
         Action::PlayPause,
         Action::PlayForward,
         Action::Pause,
@@ -61,6 +65,8 @@ impl Action {
         Action::TogglePanels,
         Action::OpenSettings,
         Action::FileInfo,
+        Action::PrevFile,
+        Action::NextFile,
         Action::MuteGame,
         Action::MuteMic,
         Action::CompactSave,
@@ -92,6 +98,8 @@ impl Action {
             Action::Pause => "pause",
             Action::PlayBackward => "play_backward",
             Action::FileInfo => "file_info",
+            Action::PrevFile => "prev_file",
+            Action::NextFile => "next_file",
         }
     }
 
@@ -129,6 +137,8 @@ impl Action {
             Action::Pause => "action.pause",
             Action::PlayBackward => "action.play_backward",
             Action::FileInfo => "action.file_info",
+            Action::PrevFile => "action.prev_file",
+            Action::NextFile => "action.next_file",
         }
     }
 
@@ -168,6 +178,8 @@ impl Action {
             Action::Pause => ("K", false, false),
             Action::PlayBackward => ("J", false, false),
             Action::FileInfo => ("I", true, false),
+            Action::PrevFile => ("Left", true, false),
+            Action::NextFile => ("Right", true, false),
         };
         Some(KeyBind {
             key: key.into(),
@@ -194,8 +206,8 @@ impl KeyBind {
         let mut s = String::new();
         for (on, name) in [
             (self.ctrl, "Ctrl+"),
-            (self.shift, "Shift+"),
             (self.alt, "Alt+"),
+            (self.shift, "Shift+"),
         ] {
             if on {
                 s += name;
@@ -204,7 +216,11 @@ impl KeyBind {
         s + &self.key
     }
 
-    /// Reads [`Self::to_config`]'s form; the key name is checked by the program.
+    /// Reads [`Self::to_config`]'s form, in any order of the modifiers; the
+    /// key name is checked by the program. A modifier key in a modifier's
+    /// place counts as that modifier ("ShiftLeft+E" is Shift+E). `None` for
+    /// a shortcut that is only modifiers ("Shift+ShiftLeft", written by
+    /// recording before 0.6) or names something unknown.
     pub fn from_config(text: &str) -> Option<Self> {
         let mut bind = KeyBind {
             key: String::new(),
@@ -221,23 +237,18 @@ impl KeyBind {
         }
         let key = parts.pop().filter(|k| !k.is_empty())?;
         for m in parts {
-            match m.to_ascii_lowercase().as_str() {
-                "ctrl" | "cmd" | "command" => bind.ctrl = true,
-                "shift" => bind.shift = true,
-                "alt" => bind.alt = true,
-                _ => return None,
+            match modifier_of(m) {
+                Some(Modifier::Ctrl) => bind.ctrl = true,
+                Some(Modifier::Shift) => bind.shift = true,
+                Some(Modifier::Alt) => bind.alt = true,
+                // The Windows key is not a modifier of the program's shortcuts.
+                Some(Modifier::Win) | None => return None,
             }
         }
-        // egui names letters in capitals.
-        bind.key = match key {
-            "ArrowLeft" => "Left".into(),
-            "ArrowRight" => "Right".into(),
-            "ArrowUp" => "Up".into(),
-            "ArrowDown" => "Down".into(),
-            "Esc" => "Escape".into(),
-            k if k.chars().count() == 1 => k.to_uppercase(),
-            k => k.to_string(),
-        };
+        if modifier_of(key).is_some() {
+            return None;
+        }
+        bind.key = normalize_key(key);
         Some(bind)
     }
 
@@ -250,8 +261,8 @@ impl KeyBind {
     pub fn parts(&self) -> Vec<String> {
         let mut parts: Vec<String> = [
             (self.ctrl, "Ctrl"),
-            (self.shift, "Shift"),
             (self.alt, "Alt"),
+            (self.shift, "Shift"),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -280,6 +291,68 @@ impl KeyBind {
             other => other,
         }
     }
+}
+
+/// A modifier, whichever of its keys (left, right) is meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Win,
+}
+
+/// The modifier a key name stands for: "Shift", "ShiftLeft", "ControlRight",
+/// "Ctrl", "AltLeft", "SuperLeft"… (case aside); `None` for any other key.
+pub fn modifier_of(name: &str) -> Option<Modifier> {
+    let n = name.trim().to_ascii_lowercase();
+    let n = n
+        .strip_suffix("left")
+        .or_else(|| n.strip_suffix("right"))
+        .unwrap_or(&n);
+    match n {
+        "ctrl" | "control" | "cmd" | "command" => Some(Modifier::Ctrl),
+        "shift" => Some(Modifier::Shift),
+        "alt" | "option" | "altgr" => Some(Modifier::Alt),
+        "win" | "super" | "meta" | "windows" | "os" => Some(Modifier::Win),
+        _ => None,
+    }
+}
+
+/// Whether `name` is a key of a modifier, left or right: pressing it alone
+/// never ends the recording of a shortcut.
+pub fn is_modifier_key(name: &str) -> bool {
+    modifier_of(name).is_some()
+}
+
+/// One name for each key, as egui names it: "Left" for "ArrowLeft", "Comma"
+/// for ",", letters in capitals.
+pub fn normalize_key(key: &str) -> String {
+    match key {
+        "ArrowLeft" => "Left".into(),
+        "ArrowRight" => "Right".into(),
+        "ArrowUp" => "Up".into(),
+        "ArrowDown" => "Down".into(),
+        "Esc" => "Escape".into(),
+        "," => "Comma".into(),
+        "." => "Period".into(),
+        "-" => "Minus".into(),
+        ";" => "Semicolon".into(),
+        "/" => "Slash".into(),
+        k if k.chars().count() == 1 => k.to_uppercase(),
+        k => k.to_string(),
+    }
+}
+
+/// What the field shows while a shortcut is recorded and only modifiers are
+/// held: "Shift + …", "Ctrl + Alt + …"; `None` with none held.
+pub fn held_label(ctrl: bool, alt: bool, shift: bool) -> Option<String> {
+    let names: Vec<&str> = [(ctrl, "Ctrl"), (alt, "Alt"), (shift, "Shift")]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, n)| n)
+        .collect();
+    (!names.is_empty()).then(|| format!("{} + …", names.join(" + ")))
 }
 
 /// Every action's shortcut; `None` when the user cleared it.
@@ -380,6 +453,7 @@ impl<'de> Deserialize<'de> for Keybinds {
         let map = BTreeMap::<String, String>::deserialize(deserializer)?;
         let mut binds = Keybinds::default();
         let mut listed = Vec::new();
+        let mut broken = Vec::new();
         for (id, value) in &map {
             let Some(action) = Action::from_id(id) else {
                 continue;
@@ -389,6 +463,11 @@ impl<'de> Deserialize<'de> for Keybinds {
                 binds.set(action, None);
             } else if let Some(bind) = KeyBind::from_config(value) {
                 binds.set(action, Some(bind));
+            } else {
+                // Unreadable, or only modifiers ("Shift+ShiftLeft", which the
+                // recording wrote before 0.6): the default, unless another
+                // action of the file holds it (seen below).
+                broken.push(action);
             }
         }
         if listed.is_empty() {
@@ -399,6 +478,14 @@ impl<'de> Deserialize<'de> for Keybinds {
                 && binds.get(moved).map(KeyBind::to_config).as_deref() == Some(old)
             {
                 binds.reset(moved);
+            }
+        }
+        for &action in &broken {
+            binds.reset(action);
+            if let Some(bind) = action.default_bind()
+                && binds.holder(&bind, action).is_some()
+            {
+                binds.set(action, None);
             }
         }
         for action in Action::ALL.into_iter().filter(|a| !listed.contains(a)) {
@@ -445,7 +532,7 @@ mod tests {
         for text in [
             "Space",
             "Ctrl+E",
-            "Ctrl+Shift+Alt+F5",
+            "Ctrl+Alt+Shift+F5",
             "Shift+Left",
             "Ctrl++",
         ] {
@@ -590,5 +677,57 @@ mod tests {
         let new: File = toml::from_str("[keybinds]\nloop = \"L\"\nplay_forward = \"\"\n").unwrap();
         assert_eq!(new.keybinds.get(Action::Loop), Some(&bind("L")));
         assert_eq!(new.keybinds.get(Action::PlayForward), None);
+    }
+
+    #[test]
+    fn modifiers_are_written_ctrl_alt_shift_and_left_or_right_are_one() {
+        assert_eq!(bind("Shift+Alt+Ctrl+F5").to_config(), "Ctrl+Alt+Shift+F5");
+        assert_eq!(bind("Alt+Shift+E").label(), "Alt+Shift+E");
+        assert_eq!(bind("ShiftLeft+E"), bind("Shift+E"));
+        assert_eq!(bind("ControlRight+AltLeft+X"), bind("Ctrl+Alt+X"));
+        assert_eq!(bind("Ctrl+,"), bind("Ctrl+Comma"));
+        assert!(is_modifier_key("ShiftLeft"));
+        assert!(is_modifier_key("ControlRight"));
+        assert!(is_modifier_key("AltRight"));
+        assert!(is_modifier_key("SuperLeft"));
+        assert!(!is_modifier_key("S"));
+        assert!(!is_modifier_key("Space"));
+        assert_eq!(held_label(false, false, true).as_deref(), Some("Shift + …"));
+        assert_eq!(
+            held_label(true, true, true).as_deref(),
+            Some("Ctrl + Alt + Shift + …")
+        );
+        assert_eq!(held_label(false, false, false), None);
+    }
+
+    #[test]
+    fn shortcuts_of_only_modifiers_are_refused_and_mended_on_load() {
+        for broken in [
+            "Shift+ShiftLeft",
+            "ShiftRight",
+            "Ctrl+ControlLeft",
+            "Alt+AltLeft",
+        ] {
+            assert_eq!(KeyBind::from_config(broken), None, "{broken}");
+        }
+        #[derive(Deserialize)]
+        struct File {
+            keybinds: Keybinds,
+        }
+        // As the recording wrote it before: the modifier as the key.
+        let file: File = toml::from_str(
+            "[keybinds]\nset_start = \"Shift+ShiftLeft\"\nexport = \"Ctrl+ControlLeft\"\nloop = \"Ctrl+ShiftLeft+L\"\n",
+        )
+        .unwrap();
+        assert_eq!(file.keybinds.get(Action::SetStart), Some(&bind("I")));
+        assert_eq!(file.keybinds.get(Action::Export), Some(&bind("Ctrl+E")));
+        // A modifier key among the modifiers is that modifier.
+        assert_eq!(file.keybinds.get(Action::Loop), Some(&bind("Ctrl+Shift+L")));
+        // The default of a broken one held by another action of the file: none.
+        let taken: File =
+            toml::from_str("[keybinds]\nset_start = \"Shift+ShiftLeft\"\nexport = \"I\"\n")
+                .unwrap();
+        assert_eq!(taken.keybinds.get(Action::Export), Some(&bind("I")));
+        assert_eq!(taken.keybinds.get(Action::SetStart), None);
     }
 }

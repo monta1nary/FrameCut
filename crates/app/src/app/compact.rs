@@ -50,6 +50,7 @@ impl App {
                 height: None,
                 hold_thumbs: self.thumbs_held(&ctx),
                 wave: self.config.wave_mode,
+                volume_unit: self.config.volume_unit,
             };
             egui::Panel::bottom("compact-timeline")
                 .frame(frame(BG, pad, 10.0, 0.0))
@@ -61,6 +62,7 @@ impl App {
                 });
         }
         self.update_playback(&ctx);
+        self.update_resume(&ctx);
         self.update_reverse(&ctx);
         self.update_still(&ctx);
         self.prepare_playback(&ctx);
@@ -163,7 +165,7 @@ impl App {
                     }
                     widgets::tabular_text(
                         ui,
-                        tr!("view.selected", time = seconds_text(doc.sel.1 - doc.sel.0)),
+                        tr!("view.selected", time = length_text(doc.sel.1 - doc.sel.0)),
                         theme::font(theme::SIZE_BODY),
                         MUTED,
                     );

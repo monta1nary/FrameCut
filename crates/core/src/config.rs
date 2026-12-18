@@ -363,6 +363,27 @@ pub struct Config {
     /// A newer release found then, shown in the status bar until this
     /// version or a later one runs.
     pub update_available: Option<UpdateNote>,
+    /// A newer release is downloaded and unpacked in the background as soon
+    /// as it is found; it replaces this one only after «Перезапустить и
+    /// обновить» and the confirmation (beta).
+    pub auto_download_updates: bool,
+    /// The version «Что нового» was last shown for (or the first one run):
+    /// a later one shows it once. None before the first start.
+    pub last_seen_version: Option<String>,
+    /// Track volumes are shown and typed in decibels (or percent); the
+    /// volume itself is kept as a factor either way.
+    pub volume_unit: crate::gain::Unit,
+    /// Playback under way goes on from where the playhead is moved (a click
+    /// or drag on the timeline, the arrows, the jumps); off: it pauses there.
+    pub resume_after_seek: bool,
+    /// Play keeps to the cut: from its start (or the playhead inside it) to
+    /// its end. Off: the whole file plays, from the playhead.
+    pub play_selection: bool,
+    /// Positions in frames (`мм:сс:кк`) or milliseconds (`мм:сс.ммм`).
+    pub time_format: crate::timefmt::Style,
+    /// «Предыдущий файл» / «Следующий файл» go through the folder by name or
+    /// by date.
+    pub file_order: crate::siblings::Order,
 }
 
 /// What the export makes.
@@ -876,6 +897,13 @@ impl Default for Config {
             check_updates: true,
             update_checked: 0,
             update_available: None,
+            auto_download_updates: false,
+            last_seen_version: None,
+            volume_unit: crate::gain::Unit::Db,
+            resume_after_seek: true,
+            play_selection: true,
+            time_format: crate::timefmt::Style::Frames,
+            file_order: crate::siblings::Order::Name,
         }
     }
 }

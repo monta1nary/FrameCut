@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "framecut"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1292,11 +1292,13 @@ dependencies = [
 
 [[package]]
 name = "framecut-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "directories",
  "image",
+ "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
  "tempfile",

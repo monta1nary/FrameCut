@@ -140,6 +140,24 @@ pub fn source_short_side(info: &MediaInfo) -> u32 {
     w.min(h)
 }
 
+/// Whether the resolution `short` (the shorter side, 720 for 720p) can be
+/// chosen for a source whose shorter side is `source_short`: anything up to
+/// the source's own, never above it (that would only blow the picture up).
+/// The source's own size is no scaling at all.
+pub fn resolution_allowed(source_short: u32, short: u32) -> bool {
+    short > 0 && short <= source_short
+}
+
+/// The resolutions of [`config::RESOLUTIONS`] with whether each can be chosen
+/// for this picture size (by its shorter side: 1080×1920 counts as 1080).
+pub fn resolution_choices(width: u32, height: u32) -> Vec<(u32, bool)> {
+    let source_short = width.min(height);
+    config::RESOLUTIONS
+        .iter()
+        .map(|&s| (s, resolution_allowed(source_short, s)))
+        .collect()
+}
+
 /// The source's video bitrate, kbit/s, when the file tells or its size does.
 pub fn source_video_kbps(info: &MediaInfo) -> Option<u32> {
     crate::estimate::average_rates(info).map(|r| (r.video / 1000.0).round().max(1.0) as u32)
@@ -168,7 +186,10 @@ pub fn precise_out(info: &MediaInfo, settings: &Settings) -> PreciseOut {
     let p = &settings.precise;
     let (w, h) = info.video.display_size();
     let source_short = w.min(h);
-    let short = p.short_side.filter(|&s| s > 0 && s < source_short);
+    // The source's own size is no scaling: no filter at all.
+    let short = p
+        .short_side
+        .filter(|&s| resolution_allowed(source_short, s) && s < source_short);
     let (width, height) = match short {
         Some(s) => sizefit::scaled_size(w, h, s),
         None => (w, h),
@@ -3358,5 +3379,38 @@ mod tests {
                 "-threads", "1", "-i", "a.mp4", "-c", "copy", "-threads", "1", "out.mp4"
             ])
         );
+    }
+
+    #[test]
+    fn resolutions_up_to_the_source_can_be_chosen() {
+        let allowed = |w: u32, h: u32| -> Vec<u32> {
+            resolution_choices(w, h)
+                .into_iter()
+                .filter(|(_, on)| *on)
+                .map(|(s, _)| s)
+                .collect()
+        };
+        assert_eq!(allowed(2560, 1440), [1440, 1080, 720, 480, 360]);
+        assert_eq!(allowed(1920, 1080), [1080, 720, 480, 360]);
+        assert_eq!(
+            allowed(1080, 1920),
+            [1080, 720, 480, 360],
+            "portrait: by the shorter side"
+        );
+        assert_eq!(allowed(3840, 2160), [2160, 1440, 1080, 720, 480, 360]);
+        assert_eq!(allowed(854, 480), [480, 360]);
+        // The source's own size adds no scaling filter.
+        let mut i = info(&[1]);
+        i.video.width = 2560;
+        i.video.height = 1440;
+        let mut s = settings(ExportMode::Precise, AudioMode::Mix, &[(true, 1.0)]);
+        s.precise.short_side = Some(1440);
+        let out = precise_out(&i, &s);
+        assert!(!out.scaled);
+        assert_eq!((out.width, out.height), (2560, 1440));
+        s.precise.short_side = Some(1080);
+        let out = precise_out(&i, &s);
+        assert!(out.scaled);
+        assert_eq!((out.width, out.height), (1920, 1080));
     }
 }

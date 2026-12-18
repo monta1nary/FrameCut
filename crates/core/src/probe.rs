@@ -134,6 +134,9 @@ pub struct VideoStream {
     pub color_transfer: String,
     /// Bits per sample as the stream states them, 0 when it does not.
     pub bits_per_raw_sample: u32,
+    /// The frame rate as a fraction (30000/1001), the average one ffprobe
+    /// states, else the nominal one; `None` when it states neither.
+    pub frame_rate: Option<crate::timefmt::Rate>,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +174,12 @@ impl VideoStream {
 
     pub fn frame_duration(&self) -> f64 {
         1.0 / self.fps()
+    }
+
+    /// The rate positions are counted in frames by: `None` for a variable
+    /// frame rate (or none stated), which is shown in milliseconds.
+    pub fn frame_grid(&self) -> Option<crate::timefmt::Rate> {
+        self.frame_rate.filter(|_| !self.is_variable_fps())
     }
 
     pub fn is_variable_fps(&self) -> bool {
@@ -548,6 +557,16 @@ fn parse_inner(json: &[u8], path: &Path, fallback: Option<f64>) -> Result<MediaI
                 .as_deref()
                 .and_then(|b| b.parse().ok())
                 .unwrap_or(0),
+            frame_rate: video
+                .avg_frame_rate
+                .as_deref()
+                .and_then(crate::timefmt::rate_of)
+                .or_else(|| {
+                    video
+                        .r_frame_rate
+                        .as_deref()
+                        .and_then(crate::timefmt::rate_of)
+                }),
         },
         audio,
         size: number(&raw.format.size)
@@ -799,11 +818,21 @@ mod tests {
         );
         assert!(info.video.is_variable_fps());
         assert!((info.video.frame_duration() - 1001.0 / 30000.0).abs() < 1e-6);
+        // Its rate is kept as a fraction, but there is no frame grid: such a
+        // file is shown in milliseconds.
+        assert_eq!(info.video.frame_rate, Some((30000, 1001)));
+        assert_eq!(info.video.frame_grid(), None);
+        // A constant 59.94: counted in frames of 60000/1001.
+        let json = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
+            "avg_frame_rate":"60000/1001","r_frame_rate":"60000/1001"}],"format":{"duration":"10"}}"#;
+        let info = parse(json.as_bytes(), Path::new("game.mp4")).unwrap();
+        assert_eq!(info.video.frame_grid(), Some((60000, 1001)));
         // Neither rate known: 30, never a division by zero.
         let json = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":2,"height":2,
             "avg_frame_rate":"0/0","r_frame_rate":"0/0"}],"format":{"duration":"1"}}"#;
         let info = parse(json.as_bytes(), Path::new("x.mp4")).unwrap();
         assert!(info.video.fps() > 0.0 && info.video.frame_duration().is_finite());
+        assert_eq!(info.video.frame_grid(), None);
     }
 
     #[test]

@@ -68,9 +68,12 @@ pub const HWACCEL: &str = "d3d11va";
 #[cfg(not(windows))]
 pub const HWACCEL: &str = "auto";
 
+/// The preview's scaling: Lanczos with exact rounding and the colour read
+/// at every pixel (not every other one), straight to RGBA. Bilinear made the
+/// picture soft and the colour edges smeared.
 fn scale_filter((w, h): (u32, u32)) -> String {
     // Rotation is applied by ffmpeg before this, so the size is the display size.
-    format!("scale={w}:{h}:flags=bilinear,setsar=1,format=rgba")
+    format!("scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,format=rgba")
 }
 
 /// Arguments for one picture at `t`.
@@ -386,13 +389,15 @@ pub fn merge_tracks_graph(info: &MediaInfo, rate: u32, sample_fmt: &str) -> Opti
 }
 
 /// [`merge_tracks_graph`] played `tempo` times as fast, at the same pitch
-/// (atempo takes 0.5 to 100; 1 leaves the graph as it is).
+/// (a chain of atempo filters; 1 leaves the graph as it is).
 pub fn tempo_graph(graph: String, tempo: f64) -> String {
     if (tempo - 1.0).abs() < 1e-9 {
         return graph;
     }
     let body = graph.strip_suffix("[aout]").unwrap_or(&graph);
-    format!("{body}[pre];[pre]atempo={tempo:.4}[aout]")
+    // One atempo takes 0.5–2: slower or faster is a chain, the pitch kept.
+    let chain = crate::speed::atempo_filter(tempo);
+    format!("{body}[pre];[pre]{chain}[aout]")
 }
 
 /// Interleaved 32-bit float stereo of every track (`2 * tracks` channels) from `start`.
@@ -508,6 +513,7 @@ pub(crate) mod tests {
                 profile: "High".into(),
                 color_transfer: String::new(),
                 bits_per_raw_sample: 8,
+                frame_rate: Some((60, 1)),
             },
             audio: audio_indexes
                 .iter()

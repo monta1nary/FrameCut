@@ -479,7 +479,10 @@ impl App {
             &mut state,
             |ui, col, (_, p)| {
                 column(ui, col, t("precise.resolution"), |ui| {
-                    let selected = match p.short_side.filter(|&s| s < source_short) {
+                    let selected = match p
+                        .short_side
+                        .filter(|&s| export::resolution_allowed(source_short, s))
+                    {
                         Some(s) => format!("{s}p"),
                         None => t("precise.original_n").to_string(),
                     };
@@ -494,8 +497,12 @@ impl App {
                                 None,
                                 tr!("precise.original_res", short = source_short),
                             );
-                            for s in config::RESOLUTIONS {
-                                ui.add_enabled_ui(s < source_short, |ui| {
+                            // Up to the source's own size, as the sound's
+                            // list offers every rate: only a larger picture,
+                            // which would only blow it up, is not offered.
+                            let (sw, sh) = info.video.display_size();
+                            for (s, allowed) in export::resolution_choices(sw, sh) {
+                                ui.add_enabled_ui(allowed, |ui| {
                                     ui.selectable_value(&mut p.short_side, Some(s), format!("{s}p"))
                                 })
                                 .response
@@ -906,8 +913,21 @@ impl App {
                 })
                 .collect();
             let mut gains = false;
+            let unit = self.config.volume_unit;
             let audio_mode = &mut self.config.audio_mode;
             let Some(doc) = &mut self.doc else { return };
+            let peaks: Vec<Option<f32>> = {
+                let waveform = lock(&doc.media.waveform);
+                (0..info.audio.len())
+                    .map(|k| {
+                        waveform
+                            .tracks
+                            .get(k)
+                            .map(|t| t.loudest())
+                            .filter(|&p| p > 0.0)
+                    })
+                    .collect()
+            };
             widgets::section(ui, t("panels.audio"), |ui, _| {
                 if info.audio.len() >= 2 {
                     widgets::radio_value(ui, audio_mode, AudioMode::Mix, t("panels.mix"))
@@ -944,13 +964,27 @@ impl App {
                             gains = true;
                         }
                         let mut gain = setting.volume;
-                        if widgets::volume(ui, &mut gain, ui.available_width(), !setting.enabled)
-                            .changed()
+                        if widgets::volume(
+                            ui,
+                            ("panel-volume", k),
+                            &mut gain,
+                            ui.available_width(),
+                            !setting.enabled,
+                            unit,
+                            peaks[k],
+                            true,
+                        )
+                        .changed()
                         {
-                            setting.volume = gain.clamp(0.0, 1.5);
+                            setting.volume = gain.clamp(0.0, framecut_core::gain::max_gain());
                             gains = true;
                         }
                     });
+                    // Louder than the source: the peaks would go past full
+                    // scale; the export's limiter holds them, at a cost.
+                    if setting.enabled && framecut_core::gain::may_clip(setting.volume, peaks[k]) {
+                        widgets::hint(ui, t("panels.volume_clips"));
+                    }
                 }
                 let why = t("panels.audio_soon");
                 let mut off = false;

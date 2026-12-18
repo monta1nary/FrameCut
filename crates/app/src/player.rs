@@ -80,8 +80,8 @@ const REUSE_AHEAD: f64 = 1.0;
 const TRACE_GIVE_UP: Duration = Duration::from_secs(5);
 /// With «Цикл», the next round starts decoding this long before the end.
 const LOOP_AHEAD: f64 = 1.0;
-/// Above this speed playback is silent: atempo would only chop the sound up.
-pub const MAX_SOUNDING_SPEED: f64 = 2.0;
+/// Above this speed playback is silent: the sound would only be chopped up.
+pub const MAX_SOUNDING_SPEED: f64 = framecut_core::speed::MAX;
 /// The most pictures a second shown, whatever the speed.
 const SHOWN_FPS: f64 = 60.0;
 
@@ -702,7 +702,7 @@ impl Player {
     /// The speed sessions are opened with from now on; a session at another
     /// speed is replaced at the next [`Self::prepare`] or [`Self::play`].
     pub fn set_speed(&mut self, speed: f64) {
-        self.speed = speed.clamp(0.25, 8.0);
+        self.speed = speed.clamp(framecut_core::speed::MIN, framecut_core::speed::MAX);
     }
 
     /// Whether sessions opened from now on decode on the video card.
@@ -1585,7 +1585,11 @@ mod tests {
         assert_eq!(device_frames(10.0, 13.0, 48000, 0.5), 288_000);
         assert_eq!(device_frames(10.0, 13.0, 48000, 2.0), 72_000);
         assert!(sounds_at(0.5) && sounds_at(1.0) && sounds_at(2.0));
-        assert!(!sounds_at(4.0), "4× is silent");
+        assert!(
+            sounds_at(4.0),
+            "4× sounds: a chain of atempo keeps the pitch"
+        );
+        assert!(!sounds_at(8.0));
     }
 
     fn picture() -> Picture {

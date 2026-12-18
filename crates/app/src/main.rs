@@ -31,6 +31,7 @@ use eframe::egui;
 use framecut_core::config::{self, Config};
 use framecut_core::i18n::{self, t};
 use framecut_core::instance::{self, Command, Role};
+use framecut_core::selfupdate;
 use framecut_core::shellmenu;
 use framecut_core::tr;
 
@@ -104,6 +105,79 @@ fn parse(args: Vec<OsString>) -> Result<Launch, String> {
             Ok(Launch::Run(Command::Open(files)))
         }
     }
+}
+
+/// The argument of a start after an update (or after putting the previous
+/// version back), taken off the command line.
+fn take_update_arg(args: &mut Vec<OsString>) -> Option<&'static str> {
+    let found = [selfupdate::CLEANUP_ARG, selfupdate::FAILED_ARG]
+        .into_iter()
+        .find(|flag| args.first().and_then(|a| a.to_str()) == Some(flag))?;
+    args.remove(0);
+    Some(found)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AfterStart {
+    Run,
+    /// The previous version was put back and started: this one leaves.
+    Exit,
+}
+
+/// What an update left for this start: the launch counted (a version that
+/// never got going is replaced by the previous one), files that waited put
+/// in place, the old ones and temporary folders taken away.
+fn update_start(after: Option<&'static str>) -> AfterStart {
+    let (Some(data), Ok(exe)) = (config::app_dir(), std::env::current_exe()) else {
+        return AfterStart::Run;
+    };
+    let (Some(dir), Some(name)) = (exe.parent().map(PathBuf::from), exe.file_name()) else {
+        return AfterStart::Run;
+    };
+    let name = name.to_string_lossy().into_owned();
+    if after == Some(selfupdate::FAILED_ARG) {
+        selfupdate::remove_pending(&data);
+        app::updater::set_start_notice(t("update.restored").into());
+    }
+    match selfupdate::on_start(&data, &dir, env!("CARGO_PKG_VERSION")) {
+        selfupdate::Start::Normal => {}
+        selfupdate::Start::Restore => match selfupdate::restore_previous(&dir, &name) {
+            Ok(()) => {
+                let restored = dir.join(&name);
+                match std::process::Command::new(&restored)
+                    .arg(selfupdate::FAILED_ARG)
+                    .spawn()
+                {
+                    Ok(_) => return AfterStart::Exit,
+                    Err(e) => {
+                        framecut_core::applog::warn(format_args!(
+                            "updater: {} did not start: {e}",
+                            restored.display()
+                        ));
+                        app::updater::set_start_notice(t("update.restored_restart").into());
+                    }
+                }
+            }
+            Err(e) => {
+                framecut_core::applog::warn(format_args!("updater: could not put back: {e}"));
+                app::updater::set_start_notice(t("update.cannot_restore").into());
+            }
+        },
+        selfupdate::Start::CannotRestore => {
+            app::updater::set_start_notice(t("update.cannot_restore").into());
+        }
+    }
+    let temp = std::env::temp_dir();
+    let _ = std::thread::Builder::new()
+        .name("update cleanup".into())
+        .spawn(move || {
+            if after.is_some() {
+                selfupdate::cleanup(&dir, &temp);
+            } else {
+                selfupdate::cleanup_temp(&temp);
+            }
+        });
+    AfterStart::Run
 }
 
 /// How the window starts.
@@ -180,7 +254,9 @@ fn main() -> eframe::Result {
             let _ = config.save(path);
         }
     }
-    let launch = match parse(std::env::args_os().skip(1).collect()) {
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let after_update = take_update_arg(&mut args);
+    let launch = match parse(args) {
         Ok(l) => l,
         Err(message) => {
             // Release builds have no console: run as `framecut.exe --help | Out-Host`.
@@ -226,21 +302,39 @@ fn main() -> eframe::Result {
     // before it creates a window.
     let name = instance::default_name();
     let mut guard = None;
-    for _ in 0..3 {
-        match instance::claim(&name) {
-            Role::First(g) => {
+    if after_update.is_some() {
+        // Started by the version before, which is closing: its place is
+        // waited for, not handed over to.
+        for _ in 0..50 {
+            if let Role::First(g) = instance::claim(&name) {
                 guard = Some(g);
                 break;
             }
-            Role::Later => match instance::send(&name, &command, instance::SEND_PATIENCE) {
-                Ok(()) => {
-                    trace!("main: handed over to the running copy");
-                    return Ok(());
-                }
-                // The other copy was just closing: try to be the first.
-                Err(_) => continue,
-            },
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
+    }
+    if guard.is_none() {
+        for _ in 0..3 {
+            match instance::claim(&name) {
+                Role::First(g) => {
+                    guard = Some(g);
+                    break;
+                }
+                Role::Later => match instance::send(&name, &command, instance::SEND_PATIENCE) {
+                    Ok(()) => {
+                        trace!("main: handed over to the running copy");
+                        return Ok(());
+                    }
+                    // The other copy was just closing: try to be the first.
+                    Err(_) => continue,
+                },
+            }
+        }
+    }
+    // Only the one running copy looks at the update: a second launch in the
+    // first seconds must not count as a failed start.
+    if guard.is_some() && update_start(after_update) == AfterStart::Exit {
+        return Ok(());
     }
     let (tx, inbox) = mpsc::channel();
     let ctx_slot: Arc<OnceLock<egui::Context>> = Arc::default();
@@ -382,6 +476,15 @@ mod tests {
             Ok(Launch::Run(Command::Open(vec![PathBuf::from("клип.mp4")])))
         );
         assert_eq!(parse(args(&["--register-shell"])), Ok(Launch::Register));
+        // After an update: the flag is taken off, the rest is a plain start.
+        let mut after = args(&["--cleanup-old"]);
+        assert_eq!(take_update_arg(&mut after), Some(selfupdate::CLEANUP_ARG));
+        assert_eq!(parse(after), Ok(Launch::Run(Command::Focus)));
+        let mut failed = args(&["--update-failed"]);
+        assert_eq!(take_update_arg(&mut failed), Some(selfupdate::FAILED_ARG));
+        let mut file = args(&["clip.mp4"]);
+        assert_eq!(take_update_arg(&mut file), None);
+        assert_eq!(file.len(), 1);
         assert_eq!(
             parse(args(&["--remux", r"D:\Видео\клип.mkv"])),
             Ok(Launch::Run(Command::Remux(vec![PathBuf::from(

@@ -263,6 +263,8 @@ impl App {
             || self.done_notice.is_some()
             || !self.trash_asks.is_empty()
             || self.info_open
+            || self.updater.wants_card()
+            || self.updater.notes_up
     }
 
     /// «Убрать исходник в корзину?»: the file, its size, that it can be

@@ -5,8 +5,8 @@
   CHANGELOG.md, a short text of what the release is.
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\release-notes.ps1 -Version 0.5.0
-  powershell -ExecutionPolicy Bypass -File scripts\release-notes.ps1 -Version 0.5.0 -OutFile notes.md
+  powershell -ExecutionPolicy Bypass -File scripts\release-notes.ps1 -Version 0.6.0
+  powershell -ExecutionPolicy Bypass -File scripts\release-notes.ps1 -Version 0.6.0 -OutFile notes.md
 #>
 param(
     [Parameter(Mandatory)] [string]$Version,

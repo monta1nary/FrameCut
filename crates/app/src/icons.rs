@@ -54,6 +54,10 @@ pub enum Icon {
     Info,
     /// A clock face: how long something takes.
     Clock,
+    /// A page with a chevron on its left: the file before this one.
+    PrevFile,
+    /// A page with a chevron on its right: the file after this one.
+    NextFile,
 }
 
 // --- The transport: Play, Pause and the frame steps share one grid, in
@@ -315,6 +319,32 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Colo
             round_line(
                 painter,
                 &[at(0.0, -3.4), at(0.0, 0.0), at(2.4, 1.6)],
+                line,
+                color,
+            );
+        }
+        Icon::PrevFile | Icon::NextFile => {
+            // A page 14 high with rounded corners and two lines of text, the
+            // chevron beside it pointing the way; lines 1.5 wide.
+            let line = 1.5 * s.max(0.75);
+            let dir = if icon == Icon::PrevFile { -1.0 } else { 1.0 };
+            let page = Rect::from_center_size(at(-dir * 2.5, 0.0), vec2(9.0, 14.0) * s);
+            rounded_outline(painter, page, 2.0 * s, line, color);
+            for y in [-1.5, 1.5] {
+                let y = page.center().y + y * s;
+                round_line(
+                    painter,
+                    &[
+                        pos2(page.left() + 2.8 * s, y),
+                        pos2(page.right() - 2.8 * s, y),
+                    ],
+                    line,
+                    color,
+                );
+            }
+            round_line(
+                painter,
+                &[at(dir * 4.5, -3.0), at(dir * 7.5, 0.0), at(dir * 4.5, 3.0)],
                 line,
                 color,
             );

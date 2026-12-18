@@ -2,12 +2,13 @@
 //! through [`take`]; recording a new one goes through [`record`].
 
 use eframe::egui::{self, Event, Key, Modifiers};
-use framecut_core::keybinds::{Action, KeyBind, Keybinds};
+use framecut_core::keybinds::{self, Action, KeyBind, Keybinds};
 
-/// A press as a shortcut. Ctrl and ⌘ count the same.
+/// A press as a shortcut. Ctrl and ⌘ count the same. The modifiers come from
+/// the event's state, never from the key: the key is the one pressed.
 pub fn bind(key: Key, m: Modifiers) -> KeyBind {
     KeyBind {
-        key: key.name().to_string(),
+        key: keybinds::normalize_key(key.name()),
         ctrl: m.ctrl || m.command,
         shift: m.shift,
         alt: m.alt,
@@ -81,8 +82,23 @@ pub enum Recorded {
     Bind(KeyBind),
 }
 
+/// What a key press means while a shortcut is being recorded: Esc cancels,
+/// Backspace or Delete alone clears, a modifier key alone (Shift, Ctrl, Alt,
+/// Win, left or right) only shows what is held, any other key is the shortcut
+/// with the modifiers held at that moment.
+pub fn recorded(key: Key, modifiers: Modifiers) -> Option<Recorded> {
+    let plain = !(modifiers.ctrl || modifiers.command || modifiers.shift || modifiers.alt);
+    match key {
+        k if keybinds::is_modifier_key(k.name()) => None,
+        Key::Escape => Some(Recorded::Cancel),
+        Key::Backspace | Key::Delete if plain => Some(Recorded::Clear),
+        k => Some(Recorded::Bind(bind(k, modifiers))),
+    }
+}
+
 /// While recording, every key press and typed character is taken from the
-/// input: nothing else reacts. Returns the first press, if there was one.
+/// input: nothing else reacts. Returns the first press that ends the
+/// recording, if there was one (see [`recorded`]).
 pub fn record(ctx: &egui::Context) -> Option<Recorded> {
     ctx.input_mut(|i| {
         let mut got = None;
@@ -94,13 +110,7 @@ pub fn record(ctx: &egui::Context) -> Option<Recorded> {
                 ..
             } => {
                 if *pressed && got.is_none() {
-                    let plain =
-                        !(modifiers.ctrl || modifiers.command || modifiers.shift || modifiers.alt);
-                    got = Some(match key {
-                        Key::Escape => Recorded::Cancel,
-                        Key::Backspace | Key::Delete if plain => Recorded::Clear,
-                        k => Recorded::Bind(bind(*k, *modifiers)),
-                    });
+                    got = recorded(*key, *modifiers);
                 }
                 false
             }
@@ -109,6 +119,12 @@ pub fn record(ctx: &egui::Context) -> Option<Recorded> {
         });
         got
     })
+}
+
+/// "Shift + …" while only modifiers are held during a recording.
+pub fn held(ctx: &egui::Context) -> Option<String> {
+    let m = ctx.input(|i| i.modifiers);
+    keybinds::held_label(m.ctrl || m.command, m.alt, m.shift)
 }
 
 /// "Играть или пауза (Пробел)": a hover text with the action's shortcut.
@@ -285,5 +301,47 @@ mod tests {
         assert_eq!(hint("Экспорт", &binds, Action::Export), "Экспорт (Ctrl+E)");
         binds.set(Action::Export, None);
         assert_eq!(hint("Экспорт", &binds, Action::Export), "Экспорт");
+    }
+
+    #[test]
+    fn a_modifier_alone_does_not_end_the_recording() {
+        for key in [
+            Key::ShiftLeft,
+            Key::ShiftRight,
+            Key::ControlLeft,
+            Key::ControlRight,
+            Key::AltLeft,
+            Key::AltRight,
+            Key::SuperLeft,
+            Key::SuperRight,
+        ] {
+            assert_eq!(recorded(key, Modifiers::SHIFT), None, "{key:?}");
+        }
+        // The key pressed with Shift held: Shift from the state, not the key.
+        assert_eq!(
+            recorded(Key::S, Modifiers::SHIFT),
+            Some(Recorded::Bind(KeyBind::from_config("Shift+S").unwrap()))
+        );
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let Some(Recorded::Bind(b)) = recorded(Key::F5, ctrl_alt) else {
+            panic!("no shortcut");
+        };
+        assert_eq!(b.to_config(), "Ctrl+Alt+F5");
+        assert_eq!(
+            recorded(Key::Escape, Modifiers::NONE),
+            Some(Recorded::Cancel)
+        );
+        assert_eq!(
+            recorded(Key::Delete, Modifiers::NONE),
+            Some(Recorded::Clear)
+        );
+        assert_eq!(
+            recorded(Key::Backspace, Modifiers::NONE),
+            Some(Recorded::Clear)
+        );
     }
 }

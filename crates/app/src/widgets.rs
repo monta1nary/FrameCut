@@ -502,15 +502,35 @@ pub fn splitter(ui: &mut Ui, id: egui::Id, at: Split) -> Splitter {
     }
 }
 
-/// Volume, 0–150 %: a 3 px line, filled up to a round knob, the value at the
-/// right. Double click: 100 %.
-pub fn volume(ui: &mut Ui, gain: &mut f32, width: f32, dimmed: bool) -> Response {
-    const MAX: f32 = 1.5;
-    const VALUE_W: f32 = 36.0;
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 18.0), Sense::click_and_drag());
+/// Room of the value field right of the volume slider.
+pub const VOLUME_FIELD_W: f32 = 84.0;
+
+/// A track's volume: a 3 px line filled up to a round knob, in decibels
+/// (−∞ to +12 dB, 0 dB about five sixths along) or in percent (0–200 %), and
+/// a field on its right that shows the value and takes a typed one (see
+/// [`framecut_core::gain::parse`]). Double click on the line or the field:
+/// 0 dB (100 %). Under the line a thin meter shows the track's loudest peak at
+/// this volume on a decibel scale (−60 to 0 dBFS), red where it would clip.
+/// Without `field` (a narrow place) the value is only written on the right.
+#[allow(clippy::too_many_arguments)]
+pub fn volume(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    gain: &mut f32,
+    width: f32,
+    dimmed: bool,
+    unit: framecut_core::gain::Unit,
+    peak: Option<f32>,
+    field: bool,
+) -> Response {
+    use framecut_core::gain;
+    const VALUE_W: f32 = 50.0;
+    let right = if field { VOLUME_FIELD_W + 8.0 } else { VALUE_W };
+    let slider_w = (width - right).max(40.0);
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(slider_w, 22.0), Sense::click_and_drag());
     let line = Rect::from_min_max(
         pos2(rect.left() + 6.0, rect.center().y - 1.5),
-        pos2(rect.right() - VALUE_W - 6.0, rect.center().y + 1.5),
+        pos2(rect.right() - 6.0, rect.center().y + 1.5),
     );
     if resp.double_clicked() {
         *gain = 1.0;
@@ -518,24 +538,19 @@ pub fn volume(ui: &mut Ui, gain: &mut f32, width: f32, dimmed: bool) -> Response
     } else if (resp.dragged() || resp.clicked())
         && let Some(p) = resp.interact_pointer_pos()
     {
-        let v = ((p.x - line.left()) / line.width()).clamp(0.0, 1.0) * MAX;
-        // Sticks to 100 % near it.
-        let v = if (v - 1.0).abs() < 0.03 {
-            1.0
-        } else {
-            (v * 100.0).round() / 100.0
-        };
+        let v = gain::from_slider((p.x - line.left()) / line.width(), unit);
         if v != *gain {
             *gain = v;
             resp.mark_changed();
         }
     }
-    let shown = gain.clamp(0.0, MAX);
+    let fraction = gain::slider_fraction(*gain, unit);
     let enabled = ui.is_enabled();
-    resp.widget_info(|| WidgetInfo::slider(enabled, (shown * 100.0) as f64, t("widget.volume")));
+    let label = gain::label(*gain, unit);
+    resp.widget_info(|| WidgetInfo::slider(enabled, f64::from(fraction), &label));
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let x = line.left() + shown / MAX * line.width();
+        let x = line.left() + fraction * line.width();
         let (fill, knob) = if dimmed {
             (DIM, DIM)
         } else {
@@ -547,24 +562,197 @@ pub fn volume(ui: &mut Ui, gain: &mut f32, width: f32, dimmed: bool) -> Response
             CornerRadius::same(1),
             faded(ui, fill),
         );
+        // 0 dB (100 %): a short mark across the line.
+        let zero = line.left() + gain::slider_fraction(1.0, unit) * line.width();
+        theme::vline(
+            p,
+            zero,
+            (line.top() - 3.0)..=(line.bottom() + 3.0),
+            faded(ui, MUTED),
+        );
+        // The loudest peak at this volume, −60…0 dBFS.
+        if let Some(peak) = peak.filter(|_| !dimmed) {
+            let level = gain::meter_fraction(peak * *gain);
+            let meter = Rect::from_min_max(
+                pos2(line.left(), line.bottom() + 4.0),
+                pos2(line.left() + level * line.width(), line.bottom() + 6.0),
+            );
+            let color = if gain::may_clip(*gain, Some(peak)) {
+                theme::CLIP
+            } else {
+                MUTED.gamma_multiply(0.6)
+            };
+            if meter.width() > 0.0 {
+                p.rect_filled(meter, CornerRadius::same(1), faded(ui, color));
+            }
+        }
         let hovered = (resp.hovered() || resp.dragged()) && enabled;
         p.circle_filled(
             pos2(x, line.center().y),
             if hovered { 6.5 } else { 6.0 },
             faded(ui, knob),
         );
-        p.text(
-            pos2(rect.right(), rect.center().y),
-            Align2::RIGHT_CENTER,
-            format!("{:.0}", shown * 100.0),
-            theme::font(theme::SIZE_CAPTION),
-            faded(ui, MUTED),
-        );
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
+    let resp = resp.on_hover_text(&label);
+    if !field {
+        let (r, _) = ui.allocate_exact_size(vec2(VALUE_W, 22.0), Sense::hover());
+        ui.painter().text(
+            pos2(r.right(), r.center().y),
+            Align2::RIGHT_CENTER,
+            &label,
+            theme::font(theme::SIZE_CAPTION),
+            faded(ui, MUTED),
+        );
+        return resp;
+    }
+    // The value, typed in either unit.
+    let mut typed = *gain;
+    value_field(
+        ui,
+        ("volume-field", &id_salt),
+        &mut typed,
+        VOLUME_FIELD_W,
+        Some(1.0),
+        |g| gain::label(*g, unit),
+        |text| gain::parse(text, unit),
+    )
+    .on_hover_text(t("widget.volume_field_hint"));
+    let mut resp = resp;
+    if typed != *gain {
+        *gain = typed;
+        resp.mark_changed();
+    }
     resp
+}
+
+/// Width of the speed field.
+pub const SPEED_FIELD_W: f32 = 64.0;
+
+/// The playback speed: a slider from 0.1× to 4× (even by doubling, marks at
+/// 0.5×, 1× and 2× that the knob sticks to) and a field on its right («1,0×»,
+/// typed as «1,5», «1,5x» or «150%»); without `slider` the field alone.
+/// Double click on either: 1×. While the knob is dragged the speed shown
+/// follows it, and `changed()` comes once it is let go, so that playback is
+/// not started over at every step. `reverse`: J plays backward at this speed,
+/// shown in the field («◀ 2×»).
+pub fn speed(
+    ui: &mut Ui,
+    speed: &mut f64,
+    width: f32,
+    height: f32,
+    slider: bool,
+    reverse: Option<f64>,
+) -> Response {
+    use framecut_core::speed as sp;
+    let id = ui.make_persistent_id("playback-speed");
+    let dragging_id = id.with("dragging");
+    let mut changed = false;
+    let mut resp = None;
+    if slider {
+        let slider_w = (width - SPEED_FIELD_W - 8.0).max(40.0);
+        let (rect, r) = ui.allocate_exact_size(vec2(slider_w, height), Sense::click_and_drag());
+        let line = Rect::from_min_max(
+            pos2(rect.left() + 7.0, rect.center().y - 1.5),
+            pos2(rect.right() - 7.0, rect.center().y + 1.5),
+        );
+        let mut shown = ui
+            .data(|d| d.get_temp::<f64>(dragging_id))
+            .unwrap_or(*speed);
+        if r.double_clicked() {
+            shown = 1.0;
+            changed = true;
+            ui.data_mut(|d| d.remove::<f64>(dragging_id));
+        } else if let Some(p) = r
+            .interact_pointer_pos()
+            .filter(|_| r.dragged() || r.clicked())
+        {
+            shown = sp::from_slider(f64::from((p.x - line.left()) / line.width()));
+            if r.dragged() && !r.drag_stopped() {
+                ui.data_mut(|d| d.insert_temp(dragging_id, shown));
+            } else {
+                changed = true;
+            }
+        }
+        if r.drag_stopped() {
+            changed = true;
+            ui.data_mut(|d| d.remove::<f64>(dragging_id));
+        }
+        if changed {
+            *speed = shown;
+        }
+        let enabled = ui.is_enabled();
+        let label = sp::label(shown);
+        r.widget_info(|| WidgetInfo::slider(enabled, shown, &label));
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            p.rect_filled(line, CornerRadius::same(1), faded(ui, theme::OUTLINE));
+            let x = line.left() + sp::slider_fraction(shown) as f32 * line.width();
+            p.rect_filled(
+                Rect::from_min_max(line.min, pos2(x, line.max.y)),
+                CornerRadius::same(1),
+                faded(ui, theme::FILL),
+            );
+            for mark in sp::MARKS {
+                let mx = line.left() + sp::slider_fraction(mark) as f32 * line.width();
+                theme::vline(
+                    p,
+                    mx,
+                    (line.top() - 3.0)..=(line.bottom() + 3.0),
+                    faded(ui, MUTED),
+                );
+            }
+            let hovered = (r.hovered() || r.dragged()) && enabled;
+            p.circle_filled(
+                pos2(x, line.center().y),
+                if hovered { 6.5 } else { 6.0 },
+                faded(ui, TEXT),
+            );
+        }
+        if r.hovered() && enabled {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+        resp = Some(r.on_hover_text(t("view.speed_hint")));
+        if let Some(d) = ui.data(|d| d.get_temp::<f64>(dragging_id)) {
+            // The field follows the knob while it moves.
+            let mut v = d;
+            value_field(
+                ui,
+                ("speed-field", 0),
+                &mut v,
+                SPEED_FIELD_W,
+                None,
+                |v| sp::label(*v),
+                sp::parse,
+            );
+            return resp.expect("set above");
+        }
+    }
+    let mut typed = *speed;
+    let field = value_field(
+        ui,
+        ("speed-field", 0),
+        &mut typed,
+        SPEED_FIELD_W.min(width),
+        Some(1.0),
+        |v| match reverse {
+            Some(r) => framecut_core::tr!("speed.reverse_short", speed = sp::label(r)),
+            None => sp::label(*v),
+        },
+        sp::parse,
+    )
+    .on_hover_text(t("view.speed_field_hint"));
+    if typed != *speed {
+        *speed = typed;
+        changed = true;
+    }
+    let mut out = resp.unwrap_or(field);
+    if changed {
+        out.mark_changed();
+    }
+    out
 }
 
 /// The main action: light fill, dark bold text, radius 6.
@@ -915,9 +1103,27 @@ pub fn text_field(ui: &mut Ui, text: &mut String, width: f32, field: Field<'_>) 
     if let Some(id) = field.id {
         edit = edit.id(id);
     }
-    let edit = ui.put(text_rect, edit);
+    let mut edit = ui.put(text_rect, edit);
     if field.focus || (around.clicked() && !edit.has_focus()) {
         edit.request_focus();
+    }
+    // Esc puts back the text the field had when the keyboard came in.
+    let before_id = edit.id.with("before-typing");
+    if edit.gained_focus() {
+        ui.data_mut(|d| d.insert_temp(before_id, text.clone()));
+    } else if edit.lost_focus()
+        && let Some(before) = ui.data_mut(|d| d.remove_temp::<String>(before_id))
+        && escaped(ui, edit.id)
+        && *text != before
+    {
+        *text = before;
+        edit.mark_changed();
+    }
+    // A press anywhere else (the picture, the timeline, a panel's background,
+    // a button) takes the keyboard out of the field: the caret goes, and a
+    // field that keeps a value takes what is typed, as Enter does.
+    if edit.has_focus() && pressed_outside(ui, r) {
+        edit.surrender_focus();
     }
     if around.hovered() && ui.is_enabled() {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
@@ -976,6 +1182,156 @@ pub fn text_field(ui: &mut Ui, text: &mut String, width: f32, field: Field<'_>) 
         );
     }
     edit
+}
+
+/// Whether the pointer was pressed this frame somewhere outside `rect`.
+fn pressed_outside(ui: &Ui, rect: Rect) -> bool {
+    ui.input(|i| {
+        i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| !rect.contains(p))
+    })
+}
+
+/// How the keyboard left a field: Enter, Tab or a press elsewhere keep what
+/// is typed; Esc puts back the value it had before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    Keep,
+    Revert,
+}
+
+/// The value a field is left with. Kept: what is typed, read by `parse` and
+/// brought into range by `fit`; something unreadable gives `last`, the last
+/// good value. Reverted: `start`, the value before the typing began.
+pub fn leave_value<T>(
+    typed: &str,
+    last: T,
+    start: T,
+    leave: Leave,
+    parse: impl Fn(&str) -> Option<T>,
+    fit: impl Fn(T) -> T,
+) -> T {
+    match leave {
+        Leave::Revert => start,
+        Leave::Keep => parse(typed).map_or(last, fit),
+    }
+}
+
+/// Whether Esc left the field `id` this frame (it had the keyboard before).
+fn escaped(ui: &Ui, id: egui::Id) -> bool {
+    ui.input(|i| i.key_pressed(egui::Key::Escape)) && ui.memory(|m| m.had_focus_last_frame(id))
+}
+
+/// How a one-off typing field was left: Enter, Tab or a press elsewhere
+/// take what is typed; Esc drops it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryEnd {
+    Commit,
+    Cancel,
+}
+
+/// A field opened over something shown (the time code) to type a new value
+/// into: the keyboard goes in at once (`first`), and the field says when it
+/// is left and how.
+pub fn entry(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    text: &mut String,
+    width: f32,
+    first: bool,
+) -> Option<EntryEnd> {
+    let id = ui.make_persistent_id(id_salt);
+    let escape = escaped(ui, id);
+    let resp = text_field(
+        ui,
+        text,
+        width,
+        Field {
+            id: Some(id),
+            focus: first,
+            ..Field::default()
+        },
+    );
+    if first {
+        // The whole text selected: typing replaces it.
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(text.chars().count()),
+            );
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), id);
+        }
+        return None;
+    }
+    if escape {
+        return Some(EntryEnd::Cancel);
+    }
+    (!resp.has_focus()).then_some(EntryEnd::Commit)
+}
+
+/// A value of any kind in a [`text_field`]: shown by `show`, read from what
+/// is typed by `parse`. While the keyboard is in it, a readable text is taken
+/// at once; leaving with Enter, Tab or a press elsewhere keeps what is there
+/// (something unreadable gives the last good value back), Esc puts back the
+/// value before the typing. A double click gives `reset`, when there is one.
+/// `changed()` when the value changed.
+pub fn value_field<T: Clone + PartialEq + Send + Sync + 'static>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut T,
+    width: f32,
+    reset: Option<T>,
+    show: impl Fn(&T) -> String,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Response {
+    let id = ui.make_persistent_id(id_salt);
+    let (typed_id, start_id) = (id.with("typed"), id.with("start"));
+    let escape = escaped(ui, id);
+    let typed: Option<String> = ui.data(|d| d.get_temp(typed_id));
+    let mut text = typed.clone().unwrap_or_else(|| show(value));
+    let before = value.clone();
+    let mut resp = text_field(
+        ui,
+        &mut text,
+        width,
+        Field {
+            id: Some(id),
+            right: true,
+            ..Field::default()
+        },
+    );
+    if let Some(r) = reset.filter(|_| resp.double_clicked()) {
+        *value = r;
+        resp.surrender_focus();
+        ui.data_mut(|d| {
+            d.remove::<String>(typed_id);
+            d.remove::<T>(start_id);
+        });
+    } else if resp.has_focus() {
+        if ui.data(|d| d.get_temp::<T>(start_id)).is_none() {
+            ui.data_mut(|d| d.insert_temp(start_id, value.clone()));
+        }
+        if resp.changed()
+            && let Some(v) = parse(&text)
+        {
+            *value = v;
+        }
+        ui.data_mut(|d| d.insert_temp(typed_id, text));
+    } else if typed.is_some() {
+        let start = ui
+            .data(|d| d.get_temp::<T>(start_id))
+            .unwrap_or_else(|| value.clone());
+        let leave = if escape { Leave::Revert } else { Leave::Keep };
+        *value = leave_value(&text, value.clone(), start, leave, &parse, |v| v);
+        ui.data_mut(|d| {
+            d.remove::<String>(typed_id);
+            d.remove::<T>(start_id);
+        });
+    }
+    if *value != before {
+        resp.mark_changed();
+    }
+    resp
 }
 
 /// A search field: [`text_field`] with `shortcut` shown on its right.
@@ -1053,9 +1409,10 @@ pub fn number_field_with(
     look: Field<'_>,
 ) -> Response {
     let id = ui.make_persistent_id(id_salt);
-    let typed_id = id.with("typed");
+    let (typed_id, start_id) = (id.with("typed"), id.with("start"));
     let shown = |v: f64| framecut_core::i18n::decimal_trimmed(v, n.decimals);
     let fit = |v: f64| round_to(v.clamp(n.min, n.max), n.decimals);
+    let escape = escaped(ui, id);
     // While the keyboard is in it, what is typed stays as typed.
     let typed: Option<String> = ui.data(|d| d.get_temp(typed_id));
     let mut text = typed.clone().unwrap_or_else(|| shown(*value));
@@ -1071,6 +1428,9 @@ pub fn number_field_with(
         },
     );
     if resp.has_focus() {
+        if ui.data(|d| d.get_temp::<f64>(start_id)).is_none() {
+            ui.data_mut(|d| d.insert_temp(start_id, *value));
+        }
         let (up, down) = ui.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
@@ -1089,11 +1449,15 @@ pub fn number_field_with(
         }
         ui.data_mut(|d| d.insert_temp(typed_id, text));
     } else if typed.is_some() {
-        // The keyboard left it: what is there, brought into range.
-        if let Some(v) = parse_number(&text) {
-            *value = fit(v);
-        }
-        ui.data_mut(|d| d.remove::<String>(typed_id));
+        // The keyboard left it: what is there, brought into range (Enter, a
+        // press elsewhere), or with Esc the number before the typing.
+        let start = ui.data(|d| d.get_temp::<f64>(start_id)).unwrap_or(*value);
+        let leave = if escape { Leave::Revert } else { Leave::Keep };
+        *value = leave_value(&text, *value, start, leave, parse_number, fit);
+        ui.data_mut(|d| {
+            d.remove::<String>(typed_id);
+            d.remove::<f64>(start_id);
+        });
     }
     if *value != before {
         resp.mark_changed();
@@ -1221,7 +1585,12 @@ pub fn transport_button(ui: &mut Ui, icon: Icon, size: f32, active: bool, hint: 
             );
         }
         let color = anim::mix(TEXT, theme::PRIMARY_HOVER, h);
-        icons::paint_transport(p, icon, r.center(), 1.0, faded(ui, color));
+        match icon {
+            Icon::Play | Icon::Pause | Icon::PrevFrame | Icon::NextFrame => {
+                icons::paint_transport(p, icon, r.center(), 1.0, faded(ui, color))
+            }
+            _ => icons::paint(p, icon, r.center(), icons::SIZE, faded(ui, color)),
+        }
         focus_ring(ui, &resp, r, theme::R);
     }
     if resp.hovered() && enabled {
@@ -1980,5 +2349,58 @@ mod field_tests {
         assert_eq!(parse_number("abc"), None);
         assert_eq!(parse_number("inf"), None);
         assert_eq!(round_to(29.9705, 3), 29.971);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_field_keeps_what_is_typed_or_puts_back_the_value_before() {
+        let fit = |v: f64| v.clamp(0.1, 200.0);
+        // Enter or a press elsewhere: what is typed, in range.
+        assert_eq!(
+            leave_value("2,5", 1.0, 1.0, Leave::Keep, parse_number, fit),
+            2.5
+        );
+        assert_eq!(
+            leave_value("900", 1.0, 1.0, Leave::Keep, parse_number, fit),
+            200.0
+        );
+        // Something unreadable: the last good value, never an error left behind.
+        assert_eq!(
+            leave_value("2,5x", 3.0, 1.0, Leave::Keep, parse_number, fit),
+            3.0
+        );
+        assert_eq!(
+            leave_value("", 3.0, 1.0, Leave::Keep, parse_number, fit),
+            3.0
+        );
+        // Esc: the value before the typing, whatever was taken meanwhile.
+        assert_eq!(
+            leave_value("7", 7.0, 1.0, Leave::Revert, parse_number, fit),
+            1.0
+        );
+        // Any kind of value: a volume typed in decibels.
+        use framecut_core::gain::{Unit, parse};
+        let v = leave_value(
+            "-6 дБ",
+            1.0f32,
+            1.0,
+            Leave::Keep,
+            |t| parse(t, Unit::Db),
+            |g| g,
+        );
+        assert!((v - 0.501).abs() < 1e-3);
+        let v = leave_value(
+            "тихо",
+            0.8f32,
+            1.0,
+            Leave::Keep,
+            |t| parse(t, Unit::Db),
+            |g| g,
+        );
+        assert_eq!(v, 0.8);
     }
 }

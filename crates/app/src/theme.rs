@@ -212,6 +212,9 @@ pub const SIZE_BUTTON: f32 = 15.0;
 pub const SIZE_BODY: f32 = 13.0;
 /// Captions, notes and hints.
 pub const SIZE_CAPTION: f32 = 12.0;
+/// The «Бета» mark (SemiBold, in a frame): the one text below
+/// [`MIN_TEXT`], a single short word.
+pub const SIZE_BADGE: f32 = 11.0;
 /// The least size of any text.
 pub const MIN_TEXT: f32 = SIZE_CAPTION;
 /// Every size there is, largest first.

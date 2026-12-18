@@ -222,6 +222,7 @@ impl Minimums {
             height: None,
             hold_thumbs: false,
             wave: Default::default(),
+            volume_unit: Default::default(),
         };
         let (timeline_low, _) = timeline::heights(look(false, false), content.audio_tracks);
         let (editor_low, _) = view::editor_range(EDITOR_FIXED_H + timeline_low, f32::INFINITY);

@@ -27,8 +27,18 @@ const EDITOR_GAP: f32 = 6.0;
 const STEP_W: f32 = crate::icons::STEP_HIT;
 /// Between the buttons' click areas.
 const BUTTON_GAP: f32 = crate::icons::TRANSPORT_GAP;
-/// Previous frame, Play, next frame, with their gaps.
-pub(super) const BUTTONS_W: f32 = STEP_W + BUTTON_GAP + 2.0 * PLAY_R + BUTTON_GAP + STEP_W;
+/// Between the file buttons and the frame steps.
+const FILE_GAP: f32 = 14.0;
+/// Previous file, previous frame, Play, next frame, next file, with their gaps.
+pub(super) const BUTTONS_W: f32 = STEP_W
+    + FILE_GAP
+    + STEP_W
+    + BUTTON_GAP
+    + 2.0 * PLAY_R
+    + BUTTON_GAP
+    + STEP_W
+    + FILE_GAP
+    + STEP_W;
 /// «Экспорт» in the bottom bar.
 pub(super) const EXPORT_W: f32 = 160.0;
 /// Room the editor panel takes above and below the timeline: its top
@@ -151,21 +161,16 @@ fn fit_link() -> &'static str {
 }
 /// The folder in the bottom bar is at most this wide.
 const FOLDER_MAX_W: f32 = 260.0;
-/// The speed switch in the transport row: its height, a cell's width, the
-/// width folded to one button, its distance from «Выбрано …» and the least
-/// distance from the frame step on its left.
+/// The speed control in the transport row: its height, its width with the
+/// slider, folded to the field alone, its distance from «Выбрано …» and the
+/// least distance from the frame step on its left.
 pub(super) const SPEED_H: f32 = 30.0;
-const SPEED_CELL_W: f32 = 46.0;
-pub(super) const SPEED_FOLDED_W: f32 = 64.0;
+pub(super) const SPEED_FULL_W: f32 = 200.0;
+pub(super) const SPEED_FOLDED_W: f32 = widgets::SPEED_FIELD_W;
 pub(super) const SPEED_TO_CHOSEN: f32 = 20.0;
 pub(super) const SPEED_MIN_GAP: f32 = 24.0;
-/// Between the checkboxes and the speed switch.
+/// Between the checkboxes and the speed control.
 const CHECKS_GAP: f32 = 24.0;
-
-/// Width of the speed switch with `cells` cells.
-fn speed_switch_w(cells: usize) -> f32 {
-    widgets::tabs_width_for(&vec![SPEED_CELL_W - 32.0; cells])
-}
 
 /// What the transport row holds, measured.
 #[derive(Clone, Copy, Debug)]
@@ -244,73 +249,28 @@ pub(super) fn plan_transport(left: f32, right: f32, w: TransportWidths) -> Trans
     place(SPEED_FOLDED_W, false).1
 }
 
+/// Where a picture of `size` pixels goes to be drawn pixel for pixel in
+/// `place` (in points, at `ppp` pixels a point): centred on it, its corner
+/// on a whole pixel. `None` when it is not about that size (a smaller file
+/// is scaled up, a picture for another size scaled until the right one comes).
+pub(super) fn one_to_one(place: Rect, size: [usize; 2], ppp: f32) -> Option<Rect> {
+    let (w, h) = (size[0] as f32, size[1] as f32);
+    let (pw, ph) = (place.width() * ppp, place.height() * ppp);
+    // Within two pixels: the decoded size is rounded to even numbers.
+    if (w - pw).abs() > 2.0 || (h - ph).abs() > 2.0 {
+        return None;
+    }
+    let left = (place.center().x * ppp - w / 2.0).round() / ppp;
+    let top = (place.center().y * ppp - h / 2.0).round() / ppp;
+    Some(Rect::from_min_size(pos2(left, top), vec2(w / ppp, h / ppp)))
+}
+
 /// The picture's place in `area`: as big as fits with its proportions
 /// (`size`, as shown), centred. No bars around it: the card is the frame.
 pub(super) fn fit_frame(area: Rect, size: (u32, u32)) -> Rect {
     let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
     let scale = (area.width() / w).min(area.height() / h).max(0.0);
     Rect::from_center_size(area.center(), vec2(w * scale, h * scale))
-}
-
-/// The speed switch folded to one button: the current speed and a chevron
-/// in the switch's well; a click opens 0.5× / 1× / 2× under it.
-fn speed_menu(ui: &mut Ui, k: &mut usize, labels: &[String], width: f32) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, SPEED_H), Sense::click());
-    let current = labels.get(*k).cloned().unwrap_or_default();
-    let enabled = ui.is_enabled();
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, &current)
-    });
-    if ui.is_rect_visible(rect) {
-        let r = theme::snap(ui.ctx(), rect);
-        let h = crate::anim::hover(ui.ctx(), resp.id, resp.hovered() && enabled);
-        let p = ui.painter();
-        p.rect_filled(r, CornerRadius::same(theme::R_CARD), theme::TRACK);
-        p.rect_stroke(
-            r,
-            CornerRadius::same(theme::R_CARD),
-            egui::Stroke::new(1.0, crate::anim::mix(theme::LINE, theme::EDGE_HOVER, h)),
-            egui::StrokeKind::Inside,
-        );
-        let color = crate::anim::mix(theme::TEXT_SOFT, TEXT, h);
-        p.text(
-            pos2(r.left() + 12.0, r.center().y),
-            Align2::LEFT_CENTER,
-            &current,
-            theme::semibold(theme::SIZE_BODY),
-            color,
-        );
-        crate::icons::paint(
-            p,
-            Icon::ChevronDown,
-            pos2(r.right() - 14.0, r.center().y + 1.0),
-            crate::icons::SIZE,
-            color,
-        );
-    }
-    if resp.hovered() && enabled {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let resp = resp.on_hover_text(tr!("view.speed_menu_hint", speed = current));
-    egui::Popup::from_toggle_button_response(&resp)
-        .close_behavior(PopupCloseBehavior::CloseOnClick)
-        .gap(6.0)
-        .show(|ui| {
-            ui.set_min_width(width);
-            for (i, speed) in SPEEDS.iter().enumerate() {
-                if ui.selectable_label(i == *k, speed_text(*speed)).clicked() {
-                    *k = i;
-                }
-            }
-        });
-}
-
-/// "0,5×", "2×".
-pub(super) fn speed_text(speed: f64) -> String {
-    tr!(
-        "speed.value",
-        value = framecut_core::i18n::decimal_trimmed(speed, 1)
-    )
 }
 
 /// Widths of the size line's parts, as [`App::size_line`] draws them: the
@@ -431,6 +391,7 @@ impl App {
             height: None,
             hold_thumbs,
             wave: self.config.wave_mode,
+            volume_unit: self.config.volume_unit,
         };
         let fixed = EDITOR_FIXED_H;
         let editor_low = self.doc.as_ref().map_or(0.0, |doc| {
@@ -508,6 +469,7 @@ impl App {
             editor = Some((shown.response.rect, range));
         }
         self.update_playback(&ctx);
+        self.update_resume(&ctx);
         self.update_reverse(&ctx);
         self.update_still(&ctx);
         self.prepare_playback(&ctx);
@@ -847,12 +809,49 @@ impl App {
         let total_w = total.size().x;
         // The small text sits on the big one's baseline.
         let base = cy + time.size().y * 0.28;
-        painter.galley(pos2(rect.left(), cy - time.size().y / 2.0), time, TEXT);
+        let time_rect =
+            Rect::from_min_size(pos2(rect.left(), cy - time.size().y / 2.0), time.size());
+        if let Some((text, first)) = &mut self.time_entry {
+            // Typed: «01:32:10», «01:32.5», «92», «2218f»; Enter goes there.
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(Rect::from_center_size(
+                        pos2(rect.left() + time_w.max(130.0) / 2.0, cy),
+                        vec2(time_w.max(130.0), theme::FIELD_H),
+                    ))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            let end = widgets::entry(&mut child, "time-entry", text, time_w.max(130.0), *first);
+            *first = false;
+            match end {
+                Some(widgets::EntryEnd::Commit) => {
+                    let typed = framecut_core::timefmt::parse(text);
+                    self.time_entry = None;
+                    // Something unreadable: the playhead stays where it was.
+                    if let Some(t) = typed {
+                        self.seek(t.min(duration));
+                    }
+                }
+                Some(widgets::EntryEnd::Cancel) => self.time_entry = None,
+                None => {}
+            }
+        } else {
+            painter.galley(time_rect.min, time, TEXT);
+            let click = ui
+                .interact(time_rect, ui.scope_id().with("timecode"), Sense::click())
+                .on_hover_text(t("view.time_entry_hint"));
+            if click.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            }
+            if click.clicked() {
+                self.time_entry = Some((timecode(cursor), true));
+            }
+        }
 
         // Right: "Выбрано 18,7 с", the two checkboxes left of it.
         let chosen = painter.layout_job(theme::tabular(
             ui.ctx(),
-            &tr!("view.selected", time = seconds_text(selected)),
+            &tr!("view.selected", time = length_text(selected)),
             theme::font(theme::SIZE_BODY),
             TEXT,
         ));
@@ -879,22 +878,9 @@ impl App {
                 .size()
                 .x;
 
-        // The speeds the switch offers: 0.5×, 1×, 2×, and for a while J's or
-        // L's speed when it is none of them.
+        // The speed: L's or the slider's; J's backward speed is shown too.
         let reverse = self.reverse_speed();
-        let current = reverse.unwrap_or_else(|| self.play_speed());
-        let mut labels: Vec<String> = SPEEDS.iter().map(|s| speed_text(*s)).collect();
-        let mut k = SPEEDS
-            .iter()
-            .position(|s| reverse.is_none() && (*s - current).abs() < 1e-9);
-        if k.is_none() {
-            labels.push(match reverse {
-                Some(s) => tr!("speed.reverse_short", speed = speed_text(s)),
-                None => speed_text(current),
-            });
-            k = Some(labels.len() - 1);
-        }
-        let mut k = k.unwrap_or(1);
+        let current = self.play_speed();
         let plan = plan_transport(
             rect.left(),
             rect.right(),
@@ -902,7 +888,7 @@ impl App {
                 time: time_w,
                 total: total_w,
                 chosen: chosen_w,
-                speed: speed_switch_w(labels.len()),
+                speed: SPEED_FULL_W,
                 checks: checks_w,
             },
         );
@@ -937,6 +923,18 @@ impl App {
         );
         // Whatever happens around it, nothing of the row is drawn outside it.
         middle.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let (before, after) = self.neighbours();
+        let file_hints = (
+            self.hint(t("view.prev_file"), Action::PrevFile),
+            self.hint(t("view.next_file"), Action::NextFile),
+        );
+        let prev_file = middle
+            .add_enabled_ui(before.is_some(), |ui| {
+                widgets::transport_button(ui, Icon::PrevFile, STEP_W, false, &file_hints.0)
+            })
+            .inner
+            .clicked();
+        middle.add_space(FILE_GAP - BUTTON_GAP);
         let prev = widgets::transport_button(&mut middle, Icon::PrevFrame, STEP_W, false, &hints.0)
             .clicked();
         let toggle = widgets::play_button(&mut middle, playing, PLAY_R)
@@ -944,6 +942,19 @@ impl App {
             .clicked();
         let next = widgets::transport_button(&mut middle, Icon::NextFrame, STEP_W, false, &hints.2)
             .clicked();
+        middle.add_space(FILE_GAP - BUTTON_GAP);
+        let next_file = middle
+            .add_enabled_ui(after.is_some(), |ui| {
+                widgets::transport_button(ui, Icon::NextFile, STEP_W, false, &file_hints.1)
+            })
+            .inner
+            .clicked();
+        if prev_file {
+            self.switch_file(ui.ctx(), false);
+        }
+        if next_file {
+            self.switch_file(ui.ctx(), true);
+        }
 
         let mut switch = ui.new_child(
             UiBuilder::new()
@@ -954,18 +965,18 @@ impl App {
                 .layout(Layout::left_to_right(Align::Center)),
         );
         switch.set_clip_rect(rect.intersect(ui.clip_rect()));
-        let before = k;
-        if plan.speed_folded {
-            speed_menu(&mut switch, &mut k, &labels, plan.speed_w);
-        } else {
-            let tabs: Vec<widgets::Tab> = labels
-                .iter()
-                .map(|l| widgets::Tab::new(l, t("view.speed_hint")))
-                .collect();
-            widgets::segmented(&mut switch, &mut k, &tabs, Some(plan.speed_w), SPEED_H);
-        }
-        // A click on J's or L's own cell changes nothing.
-        let new_speed = (k != before).then(|| SPEEDS.get(k).copied()).flatten();
+        switch.spacing_mut().item_spacing.x = 8.0;
+        let mut speed = current;
+        let new_speed = widgets::speed(
+            &mut switch,
+            &mut speed,
+            plan.speed_w,
+            SPEED_H,
+            !plan.speed_folded,
+            reverse,
+        )
+        .changed()
+        .then_some(speed);
 
         if let Some(checks_x) = plan.checks_x {
             let mut right = ui.new_child(
@@ -1075,7 +1086,7 @@ impl App {
         let mut copy = None;
         let mut fit = false;
         // A newer release found by the background check: a link at the right
-        // end, to its page. Nothing pops up, nothing is downloaded.
+        // end, to «Обновления» in the settings. Nothing pops up.
         if let Some(note) = self.config.update_available.clone()
             && update::still_newer(Some(&note), env!("CARGO_PKG_VERSION"))
             && widgets::link_sized(
@@ -1084,11 +1095,11 @@ impl App {
                 true,
                 theme::SIZE_CAPTION,
             )
-            .on_hover_text(&note.page)
+            .on_hover_text(t("update.available_hint"))
             .clicked()
-            && let Err(e) = process::open_url(&note.page)
         {
-            self.notice = Some((tr!("error.browser", error = e), false, Instant::now()));
+            self.config.settings_section = super::settings::Section::About.id().into();
+            self.settings_open = true;
         }
         if compact {
             if let Some(Ok(())) = status.and_then(|s| s.fit_link.clone())
@@ -1858,6 +1869,10 @@ impl App {
                 match &doc.texture {
                     Some(texture) => {
                         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                        // A picture decoded at the size it is shown is drawn
+                        // pixel for pixel, on the screen's pixel grid: no
+                        // second scaling to soften it.
+                        let image = one_to_one(image, texture.resolution(), ppp).unwrap_or(image);
                         painter.add(
                             RectShape::filled(
                                 image,
@@ -1991,12 +2006,26 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_picture_of_the_shown_size_is_drawn_pixel_for_pixel() {
+        let place = Rect::from_min_size(pos2(10.3, 20.7), vec2(640.4, 360.2));
+        // 150 %: 960.6 × 540.3 pixels shown, 960 × 540 decoded (even).
+        let r = one_to_one(place, [960, 540], 1.5).unwrap();
+        assert!((r.width() * 1.5 - 960.0).abs() < 1e-3);
+        assert!((r.height() * 1.5 - 540.0).abs() < 1e-3);
+        assert!(((r.left() * 1.5) - (r.left() * 1.5).round()).abs() < 1e-3);
+        assert!(((r.top() * 1.5) - (r.top() * 1.5).round()).abs() < 1e-3);
+        assert!((r.center().x - place.center().x).abs() <= 1.0);
+        // A smaller picture (a small file, or one made for playback): scaled.
+        assert!(one_to_one(place, [640, 360], 1.5).is_none());
+    }
+
     fn widths() -> TransportWidths {
         TransportWidths {
             time: 120.0,
             total: 90.0,
             chosen: 100.0,
-            speed: speed_switch_w(3),
+            speed: SPEED_FULL_W,
             checks: 220.0,
         }
     }
@@ -2022,21 +2051,21 @@ mod tests {
     }
 
     #[test]
-    fn the_speed_switch_sits_before_the_selection_and_folds_when_short() {
+    fn the_speed_control_sits_before_the_selection_and_folds_when_short() {
         let w = widths();
         // Wide: the buttons right in the middle, the full switch, the checkboxes.
-        let wide = plan_transport(0.0, 1400.0, w);
+        let wide = plan_transport(0.0, 1700.0, w);
         assert!(
-            (wide.buttons_x + BUTTONS_W / 2.0 - 700.0).abs() < 0.01,
+            (wide.buttons_x + BUTTONS_W / 2.0 - 850.0).abs() < 0.01,
             "{wide:?}"
         );
         assert!(!wide.speed_folded && wide.checks_x.is_some() && wide.show_total);
-        apart(&wide, 0.0, 1400.0, w);
-        // Narrower: the checkboxes stay, the switch folds to one button.
-        let mid = plan_transport(0.0, 900.0, w);
+        apart(&wide, 0.0, 1700.0, w);
+        // Narrower: the checkboxes stay, the speed folds to its field.
+        let mid = plan_transport(0.0, 1050.0, w);
         assert!(mid.speed_folded && mid.checks_x.is_some(), "{mid:?}");
         assert!((mid.speed_w - SPEED_FOLDED_W).abs() < 0.01);
-        apart(&mid, 0.0, 900.0, w);
+        apart(&mid, 0.0, 1050.0, w);
         // The least width: the folded switch still fits, the checkboxes go.
         let least =
             w.time + 24.0 + BUTTONS_W + SPEED_MIN_GAP + SPEED_FOLDED_W + SPEED_TO_CHOSEN + w.chosen;
@@ -2046,14 +2075,8 @@ mod tests {
             "{small:?}"
         );
         apart(&small, 0.0, least, w);
-        // A fourth cell (L at 4×) makes the switch wider, never overlapping.
-        let four = TransportWidths {
-            speed: speed_switch_w(4),
-            ..w
-        };
-        for right in [700.0, 900.0, 1100.0, 1400.0] {
-            apart(&plan_transport(0.0, right, four), 0.0, right, four);
+        for right in [800.0, 1000.0, 1200.0, 1400.0, 1700.0] {
+            apart(&plan_transport(0.0, right, w), 0.0, right, w);
         }
-        assert!(speed_switch_w(4) > speed_switch_w(3));
     }
 }

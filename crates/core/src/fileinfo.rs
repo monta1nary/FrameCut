@@ -348,6 +348,7 @@ mod tests {
                 profile: "High".into(),
                 color_transfer: transfer.into(),
                 bits_per_raw_sample: 8,
+                frame_rate: Some((60, 1)),
             },
             audio: audio
                 .iter()

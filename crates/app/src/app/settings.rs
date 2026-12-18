@@ -147,6 +147,8 @@ pub(super) struct Row {
     /// Shown only when this holds: a row that depends on the one above it,
     /// drawn moved in.
     pub when: Option<fn(&Config) -> bool>,
+    /// A small mark after the name: «Бета».
+    pub badge: bool,
 }
 
 /// How a setting is changed.
@@ -264,6 +266,7 @@ fn toggle(
         control: Control::Toggle { get, set },
         extra: None,
         when: None,
+        badge: false,
     }
 }
 
@@ -290,6 +293,7 @@ fn choice(
         },
         extra: None,
         when: None,
+        badge: false,
     }
 }
 
@@ -310,6 +314,7 @@ fn custom(
         control: Control::Custom { draw, width, reset },
         extra: None,
         when: None,
+        badge: false,
     }
 }
 
@@ -325,6 +330,11 @@ impl Row {
     }
 
     /// Shown only while `when` holds, moved in under the row above.
+    fn badge(mut self) -> Self {
+        self.badge = true;
+        self
+    }
+
     fn depends(mut self, when: fn(&Config) -> bool) -> Self {
         self.when = Some(when);
         self
@@ -506,6 +516,7 @@ pub(super) fn rows() -> Vec<Row> {
             },
             extra: None,
             when: None,
+            badge: false,
         },
         custom(
             Export,
@@ -640,6 +651,13 @@ pub(super) fn rows() -> Vec<Row> {
             },
         ),
         // Playback.
+        toggle(
+            Playback,
+            "set.play_selection",
+            "set.play_selection_desc",
+            |c| c.play_selection,
+            |c, v| c.play_selection = v,
+        ),
         choice(
             Playback,
             "set.play_start",
@@ -661,6 +679,14 @@ pub(super) fn rows() -> Vec<Row> {
             |c, k| {
                 c.play_start = [PlayStart::Auto, PlayStart::CutStart, PlayStart::Playhead][k.min(2)]
             },
+        )
+        .depends(|c| c.play_selection),
+        toggle(
+            Playback,
+            "set.resume_after_seek",
+            "set.resume_after_seek_desc",
+            |c| c.resume_after_seek,
+            |c, v| c.resume_after_seek = v,
         ),
         toggle(
             Playback,
@@ -699,6 +725,56 @@ pub(super) fn rows() -> Vec<Row> {
             |c| c.show_keyframes,
             |c, v| c.show_keyframes = v,
         ),
+        choice(
+            Playback,
+            "set.file_order",
+            "set.file_order_desc",
+            || {
+                vec![
+                    t("set.file_order_name").into(),
+                    t("set.file_order_date").into(),
+                ]
+            },
+            false,
+            |c| usize::from(c.file_order == framecut_core::siblings::Order::Modified),
+            |c, k| {
+                c.file_order = if k == 1 {
+                    framecut_core::siblings::Order::Modified
+                } else {
+                    framecut_core::siblings::Order::Name
+                }
+            },
+        ),
+        choice(
+            Playback,
+            "set.time_format",
+            "set.time_format_desc",
+            || vec![t("set.time_frames").into(), t("set.time_millis").into()],
+            false,
+            |c| usize::from(c.time_format == framecut_core::timefmt::Style::Millis),
+            |c, k| {
+                c.time_format = if k == 1 {
+                    framecut_core::timefmt::Style::Millis
+                } else {
+                    framecut_core::timefmt::Style::Frames
+                }
+            },
+        ),
+        choice(
+            Playback,
+            "set.volume_unit",
+            "set.volume_unit_desc",
+            || vec![t("set.volume_db").into(), t("set.volume_percent").into()],
+            false,
+            |c| usize::from(c.volume_unit == framecut_core::gain::Unit::Percent),
+            |c, k| {
+                c.volume_unit = if k == 1 {
+                    framecut_core::gain::Unit::Percent
+                } else {
+                    framecut_core::gain::Unit::Db
+                }
+            },
+        ),
     ]);
     // Shortcuts: one row per action.
     rows.extend(Action::ALL.into_iter().map(|action| Row {
@@ -709,6 +785,7 @@ pub(super) fn rows() -> Vec<Row> {
         control: Control::Shortcut(action),
         extra: None,
         when: None,
+        badge: false,
     }));
     rows.extend([
         // Appearance.
@@ -776,22 +853,35 @@ pub(super) fn rows() -> Vec<Row> {
             App::version_control,
             0.0,
             None,
-        ),
-        custom(
-            About,
-            "about.updates",
-            "about.updates_desc",
-            App::updates_control,
-            0.0,
-            None,
         )
-        .extra(App::update_notes),
+        .extra(App::version_notes),
+        Row {
+            section: About,
+            group: None,
+            name: "about.updates",
+            desc: "about.updates_desc",
+            control: Control::Block {
+                draw: App::updates_block,
+                reset: None,
+            },
+            extra: None,
+            when: None,
+            badge: false,
+        }
+        .badge(),
         toggle(
             About,
             "about.auto_check",
             "about.auto_check_desc",
             |c| c.check_updates,
             |c, v| c.check_updates = v,
+        ),
+        toggle(
+            About,
+            "about.auto_download",
+            "about.auto_download_desc",
+            |c| c.auto_download_updates,
+            |c, v| c.auto_download_updates = v,
         ),
         custom(
             About,
@@ -843,7 +933,7 @@ fn fit(full: f32, least: f32, most: f32) -> f32 {
 }
 
 /// A wrapped note in a row, `color`.
-fn note(ui: &mut Ui, text: impl Into<String>, color: egui::Color32) -> egui::Response {
+pub(super) fn note(ui: &mut Ui, text: impl Into<String>, color: egui::Color32) -> egui::Response {
     ui.add(
         egui::Label::new(
             RichText::new(text)
@@ -876,6 +966,8 @@ impl App {
         // Esc lets go of what is going on, else closes. A shortcut being
         // recorded took its keys before anything was drawn.
         if self.recording.is_none()
+            && !self.updater.wants_card()
+            && !self.updater.notes_up
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             if self.bind_conflict.is_some() {
@@ -1270,7 +1362,18 @@ impl App {
             top + (base_h - text_h) / 2.0
         };
         let name_h = name_g.size().y;
+        let name_w = name_g.size().x;
         p.galley(pos2(text_left, text_top), name_g, TEXT);
+        if row.badge {
+            let at =
+                Rect::from_min_size(pos2(text_left + name_w + 8.0, text_top), vec2(60.0, name_h));
+            let mut b = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(at)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            super::updater::beta_badge(&mut b);
+        }
         if let Some(g) = desc_g {
             p.galley(pos2(text_left, text_top + name_h + 3.0), g, theme::DESC);
         }
@@ -1457,7 +1560,11 @@ impl App {
     /// The keys of `action` as keycaps, or what recording shows.
     fn shortcut_parts(&self, action: Action) -> Vec<String> {
         if self.recording == Some(action) {
-            return vec![t("keys.press").to_string()];
+            return vec![
+                self.recording_held
+                    .clone()
+                    .unwrap_or_else(|| t("keys.press").to_string()),
+            ];
         }
         match self.config.keybinds.get(action) {
             Some(bind) => bind.parts(),
@@ -1477,6 +1584,7 @@ impl App {
         if r.clicked() {
             self.bind_conflict = None;
             self.recording = if waiting { None } else { Some(action) };
+            self.recording_held = None;
             r.surrender_focus();
         }
     }
@@ -2014,76 +2122,10 @@ impl App {
     fn version_control(&mut self, ui: &mut Ui) {
         widgets::tabular_text(
             ui,
-            env!("CARGO_PKG_VERSION"),
+            format!("FrameCut {}", env!("CARGO_PKG_VERSION")),
             theme::semibold(theme::SIZE_BODY),
             MUTED,
         );
-    }
-
-    fn updates_control(&mut self, ui: &mut Ui) {
-        let repository = update::repository();
-        let running = matches!(self.update, UpdateCheck::Running(_));
-        let button = ui
-            .add_enabled_ui(repository.is_some() && !running, |ui| {
-                widgets::secondary_button(ui, t("about.check"))
-            })
-            .inner;
-        let button = if repository.is_none() {
-            button.on_disabled_hover_text(t("about.no_repo"))
-        } else {
-            button
-        };
-        if running {
-            widgets::spinner(ui);
-        }
-        if button.clicked()
-            && let Some(repository) = repository
-        {
-            // The releases page in the browser, and the version check in the background.
-            if let Err(e) = process::open_url(&repository.releases_page()) {
-                self.notice = Some((tr!("error.browser", error = e), false, Instant::now()));
-            }
-            let (tx, rx) = mpsc::channel();
-            let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(update::check(&repository, env!("CARGO_PKG_VERSION")));
-                ctx.request_repaint();
-            });
-            self.update = UpdateCheck::Running(rx);
-        }
-    }
-
-    fn update_notes(&mut self, ui: &mut Ui, _width: f32) {
-        if let UpdateCheck::Running(rx) = &self.update
-            && let Ok(result) = rx.try_recv()
-        {
-            self.update = UpdateCheck::Done(result);
-        }
-        let UpdateCheck::Done(result) = &self.update else {
-            return;
-        };
-        let current = env!("CARGO_PKG_VERSION");
-        let text = match result {
-            Ok(update::Outcome::Newer(r)) => {
-                tr!("about.newer", version = r.version, current = current)
-            }
-            Ok(update::Outcome::Same(r)) => tr!("about.same", version = r.version),
-            Ok(update::Outcome::Older(r)) => {
-                tr!("about.older", version = r.version, current = current)
-            }
-            Err(e) => tr!("common.error", error = e),
-        };
-        note(ui, text, TEXT);
-        if let Ok(outcome) = result {
-            let page = outcome.release().page.clone();
-            if widgets::link_sized(ui, t("about.download"), true, theme::SIZE_CAPTION)
-                .on_hover_text(&page)
-                .clicked()
-                && let Err(e) = process::open_url(&page)
-            {
-                self.notice = Some((tr!("error.browser", error = e), false, Instant::now()));
-            }
-        }
     }
 
     /// «Скопировать отчёт» and «Открыть папку журналов».
@@ -2399,6 +2441,12 @@ mod tests {
             export_low_priority: false,
             export_threads: ExportThreads::Half,
             check_updates: false,
+            auto_download_updates: true,
+            volume_unit: framecut_core::gain::Unit::Percent,
+            time_format: framecut_core::timefmt::Style::Millis,
+            file_order: framecut_core::siblings::Order::Modified,
+            resume_after_seek: false,
+            play_selection: false,
             ..Config::default()
         };
         for a in Action::ALL {
@@ -2584,8 +2632,11 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let (_tx, rx) = mpsc::channel();
         let dir = tempfile::tempdir().unwrap();
+        // No look for updates: an answer from the network would come at any
+        // moment and change the settings.
         let mut config = Config {
             list_thumbs: false,
+            check_updates: false,
             ..Config::default()
         };
         config.add_export_dir(dir.path().to_path_buf());

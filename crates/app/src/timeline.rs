@@ -33,7 +33,6 @@ const LABEL_GAP: f64 = 80.0;
 /// Ticks on the ruler: long ones with a label, short ones between them.
 const MAJOR_TICK: f32 = 8.0;
 const MINOR_TICK: f32 = 4.0;
-const MINOR_PER_MAJOR: i64 = 5;
 /// The waveform is sampled every this many pixels.
 const WAVE_STEP: f32 = 2.0;
 
@@ -80,6 +79,8 @@ pub struct Look {
     pub hold_thumbs: bool,
     /// Waveforms as they are, or each made as tall as the track allows.
     pub wave: WaveMode,
+    /// Track volumes in decibels or percent.
+    pub volume_unit: framecut_core::gain::Unit,
 }
 
 /// The lowest and the natural height of the timeline with `audio` tracks.
@@ -102,6 +103,8 @@ pub struct Timeline {
     /// How wide ruler labels are at each step, for the current scale.
     label_rooms: Vec<(u64, bool, f64)>,
     rooms_ppp: f32,
+    /// The clock the widths were measured for (frames or milliseconds).
+    rooms_clock: framecut_core::timefmt::Clock,
     /// The times under the brackets as text, for the cut they were made of.
     times: Option<((u64, u64), [String; 3])>,
 }
@@ -330,6 +333,7 @@ impl Timeline {
             waves: Vec::new(),
             label_rooms: Vec::new(),
             rooms_ppp: 0.0,
+            rooms_clock: Default::default(),
             times: None,
         }
     }
@@ -560,9 +564,13 @@ impl Timeline {
         let label_font = theme::font(theme::SIZE_CAPTION);
         let ctx = ui.ctx().clone();
         let hours = duration >= 3600.0;
-        if self.rooms_ppp != ctx.pixels_per_point() {
+        let clock = framecut_core::timefmt::clock();
+        if self.rooms_ppp != ctx.pixels_per_point() || self.rooms_clock != clock {
             self.rooms_ppp = ctx.pixels_per_point();
+            self.rooms_clock = clock;
             self.label_rooms.clear();
+            // The times under the brackets are written anew too.
+            self.times = None;
         }
         let rooms = std::cell::RefCell::new(std::mem::take(&mut self.label_rooms));
         let room = |step: f64| {
@@ -574,7 +582,7 @@ impl Timeline {
                 return w;
             }
             // The widest label at this step: all digits are as wide (tabular).
-            let sample = tick_label(if hours { 35999.999 } else { 3599.999 }, step);
+            let sample = framecut_core::timefmt::widest_tick_label(step);
             let w = f64::from(
                 painter
                     .layout_job(theme::tabular(&ctx, &sample, label_font.clone(), MUTED))
@@ -586,11 +594,13 @@ impl Timeline {
         };
         let major = ruler_step(pps, LABEL_GAP, room);
         self.label_rooms = rooms.into_inner();
-        let minor = major / MINOR_PER_MAJOR as f64;
+        // Short ticks: five between labels, or whole frames at a step of frames.
+        let per_major = framecut_core::timefmt::minor_per_major(major);
+        let minor = major / per_major as f64;
         let mut i = (vs / minor).floor() as i64;
         while (i as f64) * minor <= ve {
             let x = x_of(i as f64 * minor);
-            if i % MINOR_PER_MAJOR == 0 {
+            if i % per_major == 0 {
                 theme::vline(
                     &painter,
                     x,
@@ -635,6 +645,8 @@ impl Timeline {
         // 90 %); the sound is not changed. Thin red marks where the sound
         // reaches full scale with the track's volume: it will clip.
         let mut wave_gains = vec![None; audio_rows];
+        // The loudest sample of each track, for the level under its volume.
+        let mut peaks: Vec<Option<f32>> = vec![None; audio_rows];
         {
             let waveform = lock(&media.waveform);
             for k in 0..audio_rows {
@@ -655,6 +667,9 @@ impl Timeline {
                     (base.gamma_multiply(0.22), 1.0)
                 };
                 let loudest = track.loudest();
+                if let Some(slot) = peaks.get_mut(k).filter(|_| loudest > 0.0) {
+                    *slot = Some(loudest);
+                }
                 let shape = match look.wave {
                     WaveMode::Normalized => waveform::normal_gain(loudest),
                     WaveMode::Normal => 1.0,
@@ -933,11 +948,26 @@ impl Timeline {
                     pos2(rect.left(), row.top() + 21.0),
                     vec2(dims.header_w - 12.0, 18.0),
                 );
-                let mut s_ui = child.new_child(UiBuilder::new().max_rect(slider));
+                let mut s_ui = child.new_child(
+                    UiBuilder::new()
+                        .max_rect(slider)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                s_ui.spacing_mut().item_spacing.x = 0.0;
                 let mut gain = setting.volume;
-                if widgets::volume(&mut s_ui, &mut gain, slider.width(), !setting.enabled).changed()
+                if widgets::volume(
+                    &mut s_ui,
+                    ("track-volume", k),
+                    &mut gain,
+                    slider.width(),
+                    !setting.enabled,
+                    look.volume_unit,
+                    peaks.get(k).copied().flatten(),
+                    false,
+                )
+                .changed()
                 {
-                    setting.volume = gain.clamp(0.0, 1.5);
+                    setting.volume = gain.clamp(0.0, framecut_core::gain::max_gain());
                     out.tracks_changed = true;
                 }
             }
@@ -1110,6 +1140,7 @@ mod tests {
             height: None,
             hold_thumbs: false,
             wave: WaveMode::default(),
+            volume_unit: Default::default(),
         }
     }
 

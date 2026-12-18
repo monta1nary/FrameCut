@@ -9,6 +9,7 @@ mod info;
 mod minimums;
 mod panels;
 mod settings;
+pub(crate) mod updater;
 mod view;
 
 use std::collections::VecDeque;
@@ -57,8 +58,15 @@ use crate::widgets;
 /// Largest preview picture for stills, and for playback (decoding must keep up).
 /// Below that the picture is decoded as large as the preview shows it, in
 /// the screen's pixels.
-const STILL_BOX: (u32, u32) = (1920, 1920);
-const PLAY_BOX: (u32, u32) = (1280, 720);
+const STILL_BOX: (u32, u32) = (3840, 3840);
+/// Pictures while playing: as large as shown, at most this many pixels
+/// (1920×1080, either way round), so that decoding keeps up.
+const PLAY_PIXELS: u64 = 1920 * 1080;
+/// How long the playhead must rest while the mouse still holds it before
+/// the exact frame is decoded instead of the nearest keyframe.
+const SCRUB_REST: std::time::Duration = std::time::Duration::from_millis(200);
+/// Decoded pictures kept for going back and forth, at most this much memory.
+const PREVIEW_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// A new preview size is taken once the panel stays that size this long.
 const PREVIEW_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 /// After this long minimized without input or work, what can be made again is let go.
@@ -147,10 +155,57 @@ struct Doc {
     play_to: PlayTo,
     /// Playing backward (J) at this speed: stills, no sound.
     reverse: Option<f64>,
+    /// Playback was under way when the playhead was moved: it goes on from
+    /// the new place once the playhead has rested since this moment (and the
+    /// mouse is let go), see [`RESUME_AFTER`].
+    resume: Option<Instant>,
+    /// Where the playhead last stopped while dragged, and since when: after
+    /// [`SCRUB_REST`] there the exact frame is decoded.
+    rest: (i64, Instant),
 }
 
-/// The speeds of the switch under the preview.
-pub(super) const SPEEDS: [f64; 3] = [0.5, 1.0, 2.0];
+/// What is kept of a file left for another one in this run.
+#[derive(Clone, Debug, PartialEq)]
+struct Kept {
+    cursor: f64,
+    sel: (f64, f64),
+    tracks: Vec<TrackSetting>,
+}
+
+impl Kept {
+    /// What `doc` has chosen.
+    fn of(doc: &Doc) -> Self {
+        Kept {
+            cursor: doc.cursor,
+            sel: doc.sel,
+            tracks: doc.tracks.clone(),
+        }
+    }
+
+    /// Put back in a file `duration` long with `tracks` audio tracks: the cut
+    /// and the playhead within it, the tracks when they are still as many.
+    /// `None` when it no longer fits (the file was changed meanwhile).
+    fn fitted(&self, duration: f64, tracks: usize) -> Option<Kept> {
+        let (a, b) = self.sel;
+        if !(0.0..=duration + 1e-6).contains(&a) || b > duration + 1e-6 || b <= a {
+            return None;
+        }
+        Some(Kept {
+            cursor: self.cursor.clamp(0.0, duration),
+            sel: (a, b.min(duration)),
+            tracks: if self.tracks.len() == tracks {
+                self.tracks.clone()
+            } else {
+                vec![TrackSetting::default(); tracks]
+            },
+        })
+    }
+}
+
+/// How long the playhead rests after a move before playback goes on there:
+/// holding ← or dragging only shows pictures, without sound.
+const RESUME_AFTER: std::time::Duration = std::time::Duration::from_millis(120);
+
 /// L and J go faster with every press up to this.
 const SHUTTLE_MAX: f64 = 4.0;
 /// Backward at 1× the stills are this far apart (beyond that, keyframes).
@@ -180,14 +235,25 @@ enum PlayTo {
 
 /// Where Play starts, and where it stops. «Цикл» always goes round to the
 /// cut's start. On the cut's end (where playback stops) or on its last frame
-/// counts as outside it, as the file's end always did.
+/// counts as outside it, as the file's end always did. With «Воспроизводить
+/// выделенную область» off (`selection` false) the whole file plays: from the
+/// playhead to the file's end, at the end from the start.
 fn play_start(
     cursor: f64,
     sel: (f64, f64),
     duration: f64,
     frame: f64,
     how: PlayStart,
+    selection: bool,
 ) -> (f64, PlayTo) {
+    if !selection {
+        let from = if cursor < duration - frame - 1e-6 {
+            cursor
+        } else {
+            0.0
+        };
+        return (from, PlayTo::FileEnd);
+    }
     let before_end = cursor < sel.1 - frame - 1e-6;
     let inside = cursor >= sel.0 - 1e-6 && before_end;
     match how {
@@ -198,6 +264,34 @@ fn play_start(
         // Past it: on to the file's end; at the file's end, the cut again.
         PlayStart::Playhead if cursor < duration - frame - 1e-6 => (cursor, PlayTo::FileEnd),
         PlayStart::Playhead => (sel.0, PlayTo::CutEnd),
+    }
+}
+
+/// The playback size for a preview of `shown` pixels: the same, brought
+/// down to at most [`PLAY_PIXELS`] with its proportions.
+fn play_size_in(info: &MediaInfo, shown: (u32, u32)) -> (u32, u32) {
+    let (w, h) = decode::fit_size(info, shown.0.max(2), shown.1.max(2));
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels <= PLAY_PIXELS {
+        return (w, h);
+    }
+    let k = (PLAY_PIXELS as f64 / pixels as f64).sqrt();
+    decode::fit_size(
+        info,
+        (f64::from(w) * k).floor() as u32,
+        (f64::from(h) * k).floor() as u32,
+    )
+}
+
+/// Where playback stops when it goes on from `t` after the playhead was
+/// moved while playing: before the cut's end it plays into the cut and stops
+/// at its end; past it (or with the whole file played) on to the file's end,
+/// with nothing in the way.
+fn resume_to(t: f64, sel: (f64, f64), frame: f64, selection: bool) -> PlayTo {
+    if selection && t < sel.1 - frame - 1e-6 {
+        PlayTo::CutEnd
+    } else {
+        PlayTo::FileEnd
     }
 }
 
@@ -240,24 +334,25 @@ impl Doc {
     }
 
     /// The size pictures are decoded at while playing: as the preview shows
-    /// them, no larger than [`PLAY_BOX`] (decoding must keep up).
+    /// them, no more than [`PLAY_PIXELS`] (decoding must keep up).
     fn play_size(&self) -> (u32, u32) {
         let (w, h) = if self.still_size == (0, 0) {
-            PLAY_BOX
+            (1920, 1920)
         } else {
             self.still_size
         };
-        decode::fit_size(&self.media.info, w.min(PLAY_BOX.0), h.min(PLAY_BOX.1))
+        play_size_in(&self.media.info, (w, h))
     }
 
-    /// Where the playback under way stops, and with «Цикл» where it goes on from.
-    fn bounds(&self, looping: bool) -> Bounds {
+    /// Where the playback under way stops, and with «Цикл» where it goes on
+    /// from: the cut's start, or the file's when the whole file plays.
+    fn bounds(&self, looping: bool, selection: bool) -> Bounds {
         Bounds {
             until: match self.play_to {
                 PlayTo::CutEnd => self.sel.1,
                 PlayTo::FileEnd => self.media.info.duration,
             },
-            again: looping.then_some(self.sel.0),
+            again: looping.then_some(if selection { self.sel.0 } else { 0.0 }),
         }
     }
 
@@ -350,6 +445,11 @@ fn short_time(seconds: f64) -> String {
 /// "18,7 с" ("18.7 s").
 fn seconds_text(seconds: f64) -> String {
     i18n::seconds(seconds)
+}
+
+/// «Выбрано»: "12,3 с (295 кадров)", or "12,3 с" in milliseconds.
+fn length_text(seconds: f64) -> String {
+    framecut_core::timefmt::length_text(seconds)
 }
 
 /// «Проверить обновления»: not asked yet, the request on its way, or its answer.
@@ -656,6 +756,19 @@ pub struct App {
     zoom_applied: Option<u32>,
     /// The shortcut waiting for its new keys.
     recording: Option<Action>,
+    /// While recording: the modifiers held so far, «Shift + …».
+    recording_held: Option<String>,
+    /// The time code turned into a field (a click on it): what is typed, and
+    /// whether it was opened this frame.
+    time_entry: Option<(String, bool)>,
+    /// The videos of the open file's folder, in «Порядок переключения
+    /// файлов»: read when a file opens and again before each switch.
+    siblings: Vec<framecut_core::siblings::Sibling>,
+    /// The order they were read in: read again when the setting changes.
+    siblings_order: framecut_core::siblings::Order,
+    /// What was chosen in each file opened in this run (the cut, the
+    /// playhead, the tracks): coming back to a file finds it as it was left.
+    kept: std::collections::HashMap<PathBuf, Kept>,
     /// A new shortcut already in use: for which action, the keys, and whose they are.
     bind_conflict: Option<(Action, KeyBind, Action)>,
     /// Which export folders were missing when last looked, and when.
@@ -724,6 +837,8 @@ pub struct App {
     menu_stale: Option<PathBuf>,
     /// «Проверить обновления».
     update: UpdateCheck,
+    /// Self-update (beta): the download, the confirmation, «Что нового».
+    updater: updater::Updater,
     /// The start-up check (once in three days), until it answers.
     auto_update: Option<mpsc::Receiver<Result<update::Outcome, update::Error>>>,
     /// The compact window's size and since when it has not changed.
@@ -821,7 +936,7 @@ const SAVE_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        config: Config,
+        mut config: Config,
         mode: Mode,
         command: Command,
         inbox: mpsc::Receiver<Command>,
@@ -873,6 +988,7 @@ impl App {
                 ));
             });
         }
+        let updater = updater::Updater::new(&mut config);
         let auto_update = background_update_check(&ctx, &config);
         let (clip_tx, clip_rx) = mpsc::channel();
         let mut app = Self {
@@ -904,6 +1020,7 @@ impl App {
             shell_target: None,
             menu_stale: None,
             update: UpdateCheck::Idle,
+            updater,
             auto_update,
             size_seen: None,
             hwnd: crate::winframe::handle(cc),
@@ -933,6 +1050,11 @@ impl App {
             config_pending: None,
             zoom_applied: None,
             recording: None,
+            recording_held: None,
+            time_entry: None,
+            siblings: Vec::new(),
+            siblings_order: Default::default(),
+            kept: std::collections::HashMap::new(),
             bind_conflict: None,
             missing_dirs: Vec::new(),
             dirs_stale: true,
@@ -1291,6 +1413,10 @@ impl App {
         }
         trace!("ui: file probed: {}", path.display());
         self.player.stop();
+        // The file left behind is found as it was when it is opened again.
+        if let Some(doc) = &self.doc {
+            self.kept.insert(doc.media.info.path.clone(), Kept::of(doc));
+        }
         self.config
             .remember_recent(config::RecentFile::of(&path, info.duration));
         self.recent_missing = None;
@@ -1322,11 +1448,62 @@ impl App {
             settled: player::Settle::default(),
             play_to: PlayTo::CutEnd,
             reverse: None,
+            resume: None,
+            rest: (-1, Instant::now()),
         });
+        // Opened before in this run: the cut, the playhead and the tracks as
+        // they were left.
+        if let Some(doc) = &mut self.doc
+            && let Some(kept) = self
+                .kept
+                .get(&path)
+                .and_then(|k| k.fitted(duration, doc.tracks.len()))
+        {
+            doc.cursor = kept.cursor;
+            doc.sel = kept.sel;
+            doc.tracks = kept.tracks;
+            doc.timeline.follow(doc.cursor);
+        }
+        self.read_siblings();
         // Every file starts at 1×.
         self.speed = 1.0;
         self.shuttle = None;
         self.player.set_speed(1.0);
+    }
+
+    /// Reads the open file's folder for «Предыдущий/Следующий файл».
+    fn read_siblings(&mut self) {
+        self.siblings_order = self.config.file_order;
+        self.siblings = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.media.info.path.parent().map(Path::to_path_buf))
+            .map(|dir| framecut_core::siblings::list(&dir, self.config.file_order))
+            .unwrap_or_default();
+    }
+
+    /// The videos before and after the open one in its folder, as last read.
+    pub(super) fn neighbours(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        match &self.doc {
+            Some(doc) if self.opening.is_none() => {
+                framecut_core::siblings::around(&self.siblings, &doc.media.info.path)
+            }
+            _ => (None, None),
+        }
+    }
+
+    /// Opens the video before (or after) this one: the folder is read again
+    /// first, so files added or removed meanwhile count.
+    fn switch_file(&mut self, ctx: &egui::Context, forward: bool) {
+        if self.opening.is_some() {
+            return;
+        }
+        self.read_siblings();
+        let (before, after) = self.neighbours();
+        if let Some(path) = if forward { after } else { before } {
+            trace!("ui: switching to {}", path.display());
+            self.open(ctx, path);
+        }
     }
 
     /// Whether the export copies the packets (cut on keyframes): only MP4 does.
@@ -1343,11 +1520,36 @@ impl App {
         }
     }
 
-    /// Moves the cursor; stops playback.
+    /// How positions are written for the open file: in its frames (a
+    /// constant frame rate and «Формат времени» → «Кадры»), else milliseconds.
+    fn clock(&self) -> framecut_core::timefmt::Clock {
+        framecut_core::timefmt::Clock {
+            rate: self
+                .doc
+                .as_ref()
+                .and_then(|d| d.media.info.video.frame_grid()),
+            style: self.config.time_format,
+            hours: self
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.media.info.duration >= 3600.0),
+        }
+    }
+
+    /// Moves the cursor. Playback under way stops; with «Продолжать
+    /// воспроизведение после перемотки» it goes on from the new place once
+    /// the playhead rests (see [`Self::update_resume`]).
     fn seek(&mut self, t: f64) {
+        let resume = self.config.resume_after_seek;
         let Some(doc) = &mut self.doc else { return };
         if self.player.is_playing() {
             self.player.stop();
+            if resume {
+                doc.resume = Some(Instant::now());
+            }
+        } else if doc.resume.is_some() {
+            // Still moving: the rest starts again.
+            doc.resume = Some(Instant::now());
         }
         doc.cursor = t.clamp(0.0, doc.media.info.duration);
         doc.override_time = None;
@@ -1373,6 +1575,12 @@ impl App {
     /// Space or the play button: at the switch's speed, whatever L did.
     pub(super) fn toggle_play(&mut self) {
         self.stop_shuttle();
+        // Playback waiting to go on after a move counts as playing: paused.
+        if let Some(doc) = &mut self.doc
+            && doc.resume.take().is_some()
+        {
+            return;
+        }
         if !self.player.is_playing() {
             self.player.set_speed(self.speed);
         }
@@ -1392,9 +1600,9 @@ impl App {
         self.shuttle.filter(|s| !s.forward).map(|s| s.speed)
     }
 
-    /// The switch: 0.5×, 1× or 2×. Playing goes on at once at the new speed.
+    /// The slider or the field: 0.1×–4×. Playing goes on at once at the new speed.
     pub(super) fn set_speed(&mut self, speed: f64) {
-        self.speed = speed;
+        self.speed = framecut_core::speed::fit(speed);
         self.stop_shuttle();
         self.apply_speed();
     }
@@ -1425,13 +1633,20 @@ impl App {
         }
         let info = doc.media.info.clone();
         let size = doc.play_size();
-        let bounds = doc.bounds(self.config.loop_playback);
+        let bounds = doc.bounds(self.config.loop_playback, self.config.play_selection);
         self.player
             .play(tools, &info, doc.cursor, size, &doc.gains(), Some(bounds));
     }
 
     /// L: forward, faster with each press while it plays (1×, 2×, 4×).
     fn shuttle_forward(&mut self) {
+        if let Some(doc) = &mut self.doc
+            && doc.resume.take().is_some()
+        {
+            // Waiting to go on after a move: L goes on at once.
+            let t = doc.cursor;
+            self.play_from(t);
+        }
         let speed = match self.shuttle {
             Some(s) if s.forward && self.player.is_playing() => faster(s.speed),
             _ => 1.0,
@@ -1454,6 +1669,9 @@ impl App {
 
     /// J: backward, faster with each press, as stills without sound.
     fn shuttle_backward(&mut self) {
+        if let Some(doc) = &mut self.doc {
+            doc.resume = None;
+        }
         let speed = match self.shuttle {
             Some(s) if !s.forward => faster(s.speed),
             _ => 1.0,
@@ -1476,6 +1694,9 @@ impl App {
     /// K: pause, and J or L are over.
     fn pause_shuttle(&mut self) {
         self.stop_shuttle();
+        if let Some(doc) = &mut self.doc {
+            doc.resume = None;
+        }
         if self.player.is_playing() {
             self.play_pause();
         }
@@ -1518,11 +1739,17 @@ impl App {
             if let Some(t) = self.player.pause() {
                 doc.cursor = t.min(doc.media.info.duration);
             }
-            // The picture stays: it is the frame at the cursor already.
+            // The picture stays: it is the frame at the cursor already. When
+            // it was decoded smaller for playback, the same frame is decoded
+            // again at the preview's full size; the small one shows meanwhile.
             let key = lock(&doc.media.index)
                 .frame_at(doc.cursor)
                 .map_or(ms(doc.cursor), ms);
-            doc.shown = Some((key, Seek::Exact));
+            let full = doc.texture.as_ref().is_some_and(|t| {
+                let [w, h] = t.resolution();
+                (w as u32, h as u32) == doc.still_size
+            });
+            doc.shown = full.then_some((key, Seek::Exact));
             doc.requested = doc.shown;
             return;
         }
@@ -1535,15 +1762,65 @@ impl App {
             info.duration,
             info.video.frame_duration(),
             self.config.play_start,
+            self.config.play_selection,
         );
         doc.cursor = from;
         doc.play_to = to;
         doc.override_time = None;
         doc.timeline.follow(from);
         let size = doc.play_size();
-        let bounds = doc.bounds(self.config.loop_playback);
+        let bounds = doc.bounds(self.config.loop_playback, self.config.play_selection);
         self.player
             .play(tools, &info, from, size, &doc.gains(), Some(bounds));
+    }
+
+    /// Playback from `t`, where the playhead was moved to while playing: it
+    /// does not jump to the cut's start, and stops where [`resume_to`] says.
+    fn play_from(&mut self, t: f64) {
+        let Some(doc) = &mut self.doc else { return };
+        let Ok(tools) = &self.tools else { return };
+        let info = doc.media.info.clone();
+        let t = t.clamp(0.0, info.duration);
+        doc.cursor = t;
+        doc.play_to = resume_to(
+            t,
+            doc.sel,
+            info.video.frame_duration(),
+            self.config.play_selection,
+        );
+        doc.override_time = None;
+        doc.timeline.follow(t);
+        let size = doc.play_size();
+        let bounds = doc.bounds(self.config.loop_playback, self.config.play_selection);
+        self.player.stop();
+        self.player
+            .play(tools, &info, t, size, &doc.gains(), Some(bounds));
+    }
+
+    /// Playback that was under way when the playhead moved goes on from
+    /// there once the playhead has rested [`RESUME_AFTER`] and the mouse is
+    /// let go (while dragging, pictures without sound).
+    fn update_resume(&mut self, ctx: &egui::Context) {
+        let Some(doc) = &mut self.doc else { return };
+        let Some(since) = doc.resume else { return };
+        if !self.config.resume_after_seek {
+            doc.resume = None;
+            return;
+        }
+        if doc.scrubbing || doc.timeline.drag == timeline::Drag::Scrub {
+            doc.resume = Some(Instant::now());
+            ctx.request_repaint_after(RESUME_AFTER);
+            return;
+        }
+        let left = RESUME_AFTER.saturating_sub(since.elapsed());
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
+            return;
+        }
+        doc.resume = None;
+        let t = doc.cursor;
+        self.play_from(t);
+        ctx.request_repaint();
     }
 
     /// Starts decoding where the cursor rests, so that Play needs no wait.
@@ -1568,6 +1845,7 @@ impl App {
             info.duration,
             info.video.frame_duration(),
             self.config.play_start,
+            self.config.play_selection,
         );
         let left = doc.settled.left(from, Instant::now());
         if !left.is_zero() {
@@ -1617,6 +1895,8 @@ impl App {
         let idle = matches!(self.export, ExportState::Idle);
         let doc = self.doc.is_some();
         match action {
+            // Behind a card of the update nothing is pressed.
+            _ if self.updater.wants_card() || self.updater.notes_up => false,
             Action::CompactClose => self.mode == Mode::Compact,
             Action::CompactSave => self.mode == Mode::Compact && idle && doc,
             _ if !idle || self.mode == Mode::Jobs => false,
@@ -1667,6 +1947,8 @@ impl App {
             Action::PlayBackward => self.shuttle_backward(),
             Action::Pause => self.pause_shuttle(),
             Action::FileInfo => self.info_open = !self.info_open,
+            Action::PrevFile => self.switch_file(ctx, false),
+            Action::NextFile => self.switch_file(ctx, true),
             Action::PrevFrame => self.step(-self.frame_step()),
             Action::NextFrame => self.step(self.frame_step()),
             Action::JumpBack => self.seek(cursor - self.config.jump_seconds),
@@ -1734,9 +2016,12 @@ impl App {
             return;
         }
         let Some(recorded) = keys::record(ctx) else {
+            // Only modifiers held: the field shows them, «Shift + …».
+            self.recording_held = keys::held(ctx);
             return;
         };
         self.recording = None;
+        self.recording_held = None;
         match recorded {
             keys::Recorded::Cancel => {}
             keys::Recorded::Clear => self.config.keybinds.set(action, None),
@@ -1785,7 +2070,14 @@ impl App {
             }
             doc.pictures.retain(|(k, s, _)| (*k, *s) != (r.key, r.seek));
             doc.pictures.push_back((r.key, r.seek, result.picture));
-            if doc.pictures.len() > PREVIEW_CACHE {
+            while doc.pictures.len() > PREVIEW_CACHE
+                || doc
+                    .pictures
+                    .iter()
+                    .map(|(_, _, p)| p.rgba.len())
+                    .sum::<usize>()
+                    > PREVIEW_CACHE_BYTES
+            {
                 doc.pictures.pop_front();
             }
         }
@@ -1795,7 +2087,17 @@ impl App {
         }
 
         let t = doc.override_time.unwrap_or(doc.cursor);
-        let dragging = doc.scrubbing || matches!(doc.timeline.drag, timeline::Drag::Handle(_));
+        let held = doc.scrubbing || matches!(doc.timeline.drag, timeline::Drag::Handle(_));
+        // Keyframes while the mouse moves; the exact frame once it has rested
+        // 200 ms in one place, still held.
+        if doc.rest.0 != ms(t) {
+            doc.rest = (ms(t), Instant::now());
+        }
+        let rested = doc.rest.1.elapsed();
+        let dragging = held && rested < SCRUB_REST;
+        if dragging {
+            ctx.request_repaint_after(SCRUB_REST - rested);
+        }
         let (key, seek, at) = {
             let index = lock(&doc.media.index);
             if let Some(speed) = doc.reverse
@@ -1853,15 +2155,21 @@ impl App {
         let Some(doc) = &mut self.doc else { return };
         if self.player.is_playing() {
             // The cut or «Цикл» may change while it plays.
-            self.player
-                .set_bounds(Some(doc.bounds(self.config.loop_playback)));
+            self.player.set_bounds(Some(
+                doc.bounds(self.config.loop_playback, self.config.play_selection),
+            ));
         }
         let Some(tick) = self.player.tick(doc.media.info.duration) else {
             return;
         };
         if tick.wrapped {
-            // «Цикл» went round to the cut's start: from now on the cut's end stops it.
-            doc.play_to = PlayTo::CutEnd;
+            // «Цикл» went round to the cut's start: from now on the cut's end
+            // stops it (the file's, when the whole file plays).
+            doc.play_to = if self.config.play_selection {
+                PlayTo::CutEnd
+            } else {
+                PlayTo::FileEnd
+            };
         }
         doc.cursor = tick.position;
         doc.timeline.follow(doc.cursor);
@@ -1875,7 +2183,11 @@ impl App {
             // «Цикл», but the next round was not ready (it is decoded ahead,
             // so only when decoding failed): start the cut anew.
             self.player.stop();
-            doc.cursor = start;
+            doc.cursor = if self.config.play_selection {
+                start
+            } else {
+                0.0
+            };
             doc.shown = None;
             self.play_pause();
             ctx.request_repaint();
@@ -2002,7 +2314,7 @@ impl App {
 
     /// The background check's answer: a newer release is remembered for the
     /// link in the bottom row; failures go to the journal only.
-    fn poll_auto_update(&mut self) {
+    fn poll_auto_update(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.auto_update else { return };
         let result = match rx.try_recv() {
             Ok(result) => result,
@@ -2019,14 +2331,7 @@ impl App {
                     "update check: latest release {}",
                     outcome.release().version
                 ));
-                self.config.update_checked = update::now_secs();
-                self.config.update_available = match outcome {
-                    update::Outcome::Newer(r) => Some(config::UpdateNote {
-                        version: r.version,
-                        page: r.page,
-                    }),
-                    update::Outcome::Same(_) | update::Outcome::Older(_) => None,
-                };
+                self.note_check(outcome, ctx);
             }
             // Offline, rate limited: quietly, and again at the next start.
             Err(e) => applog::warn(format_args!("update check failed: {e}")),
@@ -3016,11 +3321,6 @@ impl App {
     /// What the settings window keeps going around it: the Explorer menu in
     /// step with the «Сжать до» sizes, the menu's state and the update check.
     fn settings_upkeep(&mut self, ctx: &egui::Context, sizes_before: &[f64]) {
-        if let UpdateCheck::Running(rx) = &self.update
-            && let Ok(result) = rx.try_recv()
-        {
-            self.update = UpdateCheck::Done(result);
-        }
         let exe = std::env::current_exe();
         if config::menu_sizes(&self.config) != sizes_before
             && self.shell_state == Some(shellmenu::State::Current)
@@ -3286,6 +3586,11 @@ impl eframe::App for App {
         self.player.set_hw_decode(self.config.hw_preview_decode);
         crate::perf::set_enabled(self.config.perf_log);
         export::set_load(self.config.export_low_priority, self.config.export_threads);
+        // Positions are written in the open file's frames, or milliseconds.
+        framecut_core::timefmt::set_clock(self.clock());
+        if self.doc.is_some() && self.siblings_order != self.config.file_order {
+            self.read_siblings();
+        }
         // Before anything is drawn, so no widget sees the keys being recorded.
         self.record_keybind(&ctx);
         self.refresh_export_dirs(&ctx);
@@ -3327,6 +3632,7 @@ impl eframe::App for App {
                 self.menu_prompt(ui);
                 self.compact(ui);
                 self.export_dialogs(&ctx);
+                self.update_cards(&ctx);
                 self.info_window(&ctx);
                 self.jobs_window(&ctx);
                 self.done_notice_ui(&ctx);
@@ -3345,6 +3651,8 @@ impl eframe::App for App {
                 self.info_window(&ctx);
                 self.jobs_window(&ctx);
                 self.settings_window(&ctx);
+                // Over the settings: the confirmation is asked from there.
+                self.update_cards(&ctx);
             }
         }
         // egui keeps a dialog's hold on clicks for the frame after it was
@@ -3354,7 +3662,8 @@ impl eframe::App for App {
         }
         self.card_up = card_shown;
         // A panic in a background thread: the window lives on; say so once.
-        self.poll_auto_update();
+        self.poll_auto_update(&ctx);
+        self.update_upkeep(&ctx);
         if crate::crash::take_background().is_some() {
             self.notice = Some((t("error.background").into(), false, Instant::now()));
         }
@@ -3427,7 +3736,7 @@ mod tests {
     #[test]
     fn play_starts_in_the_cut() {
         let (sel, duration, frame) = ((10.0, 20.0), 60.0, 0.04);
-        let at = |cursor: f64, how| play_start(cursor, sel, duration, frame, how);
+        let at = |cursor: f64, how| play_start(cursor, sel, duration, frame, how, true);
         // Outside the cut, or on its end: from its start, to its end.
         for cursor in [0.0, 9.99, 20.0, 19.96, 35.0, 60.0] {
             assert_eq!(
@@ -3453,11 +3762,91 @@ mod tests {
         assert_eq!(at(60.0, PlayStart::Playhead), (10.0, PlayTo::CutEnd));
         // The cut untouched (the whole file): as before, from the playhead,
         // at the end from the start.
-        let whole =
-            |cursor: f64| play_start(cursor, (0.0, duration), duration, frame, PlayStart::Auto);
+        let whole = |cursor: f64| {
+            play_start(
+                cursor,
+                (0.0, duration),
+                duration,
+                frame,
+                PlayStart::Auto,
+                true,
+            )
+        };
         assert_eq!(whole(25.0), (25.0, PlayTo::CutEnd));
         assert_eq!(whole(60.0), (0.0, PlayTo::CutEnd));
         assert_eq!(whole(59.96), (0.0, PlayTo::CutEnd));
+    }
+
+    #[test]
+    fn playback_pictures_are_as_large_as_shown_up_to_full_hd() {
+        let info = |w: u32, h: u32| {
+            let json = format!(
+                r#"{{"streams":[{{"index":0,"codec_type":"video","codec_name":"h264","width":{w},"height":{h},
+                "avg_frame_rate":"60/1","r_frame_rate":"60/1"}}],"format":{{"duration":"10"}}}}"#
+            );
+            framecut_core::probe::parse(json.as_bytes(), Path::new("a.mp4")).unwrap()
+        };
+        // Shown smaller than 1080p: as shown.
+        assert_eq!(play_size_in(&info(1920, 1080), (1280, 720)), (1280, 720));
+        // A 4K file on a large screen: no more pixels than 1920×1080.
+        let (w, h) = play_size_in(&info(3840, 2160), (3000, 1688));
+        assert!(u64::from(w) * u64::from(h) <= PLAY_PIXELS, "{w}x{h}");
+        assert!(w >= 1900, "{w}x{h}");
+        // Upright the same.
+        let (w, h) = play_size_in(&info(1080, 1920), (1080, 1920));
+        assert_eq!((w, h), (1080, 1920));
+        // Never larger than the file.
+        assert_eq!(play_size_in(&info(854, 480), (3000, 2000)), (854, 480));
+    }
+
+    #[test]
+    fn a_file_comes_back_as_it_was_left_when_it_still_fits() {
+        let kept = Kept {
+            cursor: 12.0,
+            sel: (10.0, 20.0),
+            tracks: vec![
+                TrackSetting {
+                    volume: 0.5,
+                    ..TrackSetting::default()
+                };
+                2
+            ],
+        };
+        assert_eq!(kept.fitted(60.0, 2), Some(kept.clone()));
+        // The tracks are not as many now: the cut stays, the tracks as new.
+        let other = kept.fitted(60.0, 3).unwrap();
+        assert_eq!(other.sel, (10.0, 20.0));
+        assert_eq!(other.tracks, vec![TrackSetting::default(); 3]);
+        // The file got shorter than the cut: opened as new.
+        assert_eq!(kept.fitted(15.0, 2), None);
+    }
+
+    #[test]
+    fn the_whole_file_plays_with_the_selection_off() {
+        let (sel, duration, frame) = ((10.0, 20.0), 60.0, 0.04);
+        let at = |cursor: f64| play_start(cursor, sel, duration, frame, PlayStart::Auto, false);
+        assert_eq!(at(3.0), (3.0, PlayTo::FileEnd));
+        assert_eq!(at(15.0), (15.0, PlayTo::FileEnd));
+        assert_eq!(at(35.0), (35.0, PlayTo::FileEnd));
+        assert_eq!(
+            at(60.0),
+            (0.0, PlayTo::FileEnd),
+            "at the end: from the start"
+        );
+    }
+
+    #[test]
+    fn playback_moved_while_playing_stops_at_the_end_of_the_cut_only_from_before_it() {
+        let (sel, frame) = ((10.0, 20.0), 0.04);
+        // Before the cut: plays into it, stops at its end.
+        assert_eq!(resume_to(3.0, sel, frame, true), PlayTo::CutEnd);
+        // Inside it: on to its end.
+        assert_eq!(resume_to(15.0, sel, frame, true), PlayTo::CutEnd);
+        // On its end or past it: nothing in the way.
+        assert_eq!(resume_to(20.0, sel, frame, true), PlayTo::FileEnd);
+        assert_eq!(resume_to(35.0, sel, frame, true), PlayTo::FileEnd);
+        // The whole file plays: never stopped at the cut.
+        assert_eq!(resume_to(15.0, sel, frame, false), PlayTo::FileEnd);
     }
 
     #[test]

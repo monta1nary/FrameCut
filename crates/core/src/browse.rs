@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Extensions the program opens.
-pub const VIDEO_EXTENSIONS: [&str; 6] = ["mp4", "mkv", "mov", "webm", "avi", "m4v"];
+pub const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "mkv", "mov", "webm", "avi", "m4v", "ts"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -19,6 +19,11 @@ pub fn is_video(path: &Path) -> bool {
     path.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// A hidden or system file (Windows' attributes).
+pub fn is_hidden(meta: &std::fs::Metadata) -> bool {
+    hidden(meta)
 }
 
 #[cfg(windows)]

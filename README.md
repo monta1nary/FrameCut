@@ -124,23 +124,47 @@ add, update (for example after moving the folder) or remove. If the menu
 points to a FrameCut that is no longer there, the program offers to update or
 remove it at start.
 
-**Updating.** Close FrameCut and unpack the new zip over the old folder.
-Settings and cache stay. If the new version is in another folder, press
-"Update" in its settings so the menu opens it.
+**Updating by hand.** Close FrameCut and unpack the new zip over the old
+folder. Settings and cache stay. If the new version is in another folder,
+press "Update" in its settings so the menu opens it.
 
-**Checking for updates.** Settings → About → Updates → "Check for updates" asks GitHub
-for the latest release number (`GET
-https://api.github.com/repos/<owner>/<repo>/releases/latest`) and opens the
-releases page in the browser. Nothing is downloaded or installed by the
-program. The request carries only `User-Agent: FrameCut/<version>`: no tokens,
-cookies or details of the computer. With "Check for updates" switched on
-(Settings → About, on by default, `check_updates`) the same request is sent in
-the background at start-up once in 3 days; a newer release shows as a
-"Version X.Y.Z is available" link at the right of the bottom row, nothing pops
-up, and network errors only go to the journal. The repository is the
+**Checking for updates.** Settings → About → Updates → "Check for updates"
+asks GitHub for the latest release (`GET
+https://api.github.com/repos/<owner>/<repo>/releases/latest`; pre-releases and
+drafts are ignored). The request carries only `User-Agent: FrameCut/<version>`:
+no tokens, cookies or details of the computer, 5 s timeout. With "Check for
+updates automatically" on (default, `check_updates`) the same request is sent
+in the background at start-up once in 3 days; a newer release shows as a
+"Version X.Y.Z is available" link at the right of the bottom row that opens
+this section, and network errors only go to the journal. The repository is the
 `REPOSITORY` constant in `crates/core/src/update.rs` (one place),
-`monta1nary/FrameCut`; a fork that sets its owner to `OWNER` has no check at all. `FRAMECUT_UPDATE_REPO` overrides it
-for testing.
+`monta1nary/FrameCut`; a fork that sets its owner to `OWNER` has no check at
+all. `FRAMECUT_UPDATE_REPO` overrides it for testing.
+
+**Self-update (beta).** "Update now" asks for a confirmation ("the app will
+restart"), downloads `FrameCut-X.Y.Z.zip` and `FrameCut-X.Y.Z.zip.sha256` of
+the release with a progress bar and Cancel, checks the SHA-256 and unpacks the
+zip into `%TEMP%\FrameCut-update-<random>`. A mismatch or a missing file
+cancels the update and offers the release page. The running `framecut.exe` is
+renamed to `framecut.old.exe` and the new one copied in; ffmpeg, ffprobe and
+the licenses are replaced only when they differ (a file in use is replaced at
+the next start); any failure puts everything back. Then the new version starts
+and this one exits. A version that does not get through its first 10 seconds
+is replaced by the previous one at the next start ("The update failed, the
+previous version was restored"). "Roll back to the previous version" brings
+back `framecut.old.exe` (the program only; ffmpeg stays as it is). Nothing
+happens during an export, nothing is replaced without the confirmation, and a
+folder that cannot be written to (Program Files) gets the release page
+instead. "Download updates automatically (beta)" (off by default,
+`auto_download_updates`) downloads a found release in the background; it is
+installed only after "Restart and update". Every step goes to the journal with
+an `updater:` tag.
+
+**What's new.** After an update (or after unpacking a newer version by hand)
+a "What's new in version X.Y.Z" window shows once, with the release notes
+(`%APPDATA%\FrameCut\pending_update.json`) or the changelog section built
+into the program. The very first start shows nothing. Settings → About →
+"What's new in this version" opens it again.
 
 **Removing.** Remove the menu items first (Settings → "Remove from menu"),
 close FrameCut, delete its folder, and, if you want, `%APPDATA%\FrameCut` and
@@ -178,7 +202,7 @@ question, unblock the zip before unpacking (file properties → "Unblock", or
 administrator rights are needed. Check the file against `checksums.txt`:
 
 ```powershell
-Get-FileHash .\FrameCut-0.5.0.zip -Algorithm SHA256
+Get-FileHash .\FrameCut-0.6.0.zip -Algorithm SHA256
 ```
 
 ### Installing with a script (for development)
@@ -419,8 +443,10 @@ clipboard is retried 10 times, 40 ms apart.
 ### Audio tracks
 
 Each track on the timeline has its name (a click turns it on or off) and a
-volume slider (0–200 %, double click for 100 %). The preview plays the enabled
-tracks at their volume.
+volume slider in decibels, −60 to +12 dB, with a level meter (double click
+for 0 dB); in the Audio card of the export panel the volume can also be typed.
+A track that may clip is marked. Settings → Playback → "Volume units" switches
+to percent. The preview plays the enabled tracks at their volume.
 
 - **Mix into one** (default): the enabled tracks are mixed into one, peaks
   held by a limiter, no clipping. Discord, browsers and players that only play
@@ -442,7 +468,26 @@ A mono track (usually the microphone) goes to both channels at full volume.
 - Play and Space play the selection: from "[" if the playhead is outside it or
   on "]", else from the playhead. Playback stops at "]"; with "Loop" it goes on
   from "[" without a pause. Settings → Playback → "Where playback starts" can make it
-  always "[" or always the playhead.
+  always "[" or always the playhead. With "Play the selection" off (on by
+  default) the whole file plays from the playhead.
+- Moving the playhead while playing keeps playing from the new place
+  ("Keep playing after seeking", on by default).
+- **Time in frames**: positions read `mm:ss:ff`, ff being the frame within
+  the second (exact for 29.97 and 59.94 fps, no drop-frame). Variable frame
+  rate videos stay in milliseconds; Settings → Playback → "Time format"
+  switches to `mm:ss.mmm`. Zoomed in, the ruler is marked in frames, and
+  "Selected" gives seconds and the number of frames. A click on the time under
+  the player lets you type one: `01:23:12`, `01:23.500`, `83` (seconds) or
+  `2218f` (a frame number).
+- **Speed**: a slider and a field, 0.1× to 4× in steps of 0.05×; the 0.5×, 1×
+  and 2× marks attract the slider. The sound follows the speed (`atempo`).
+- **Previous / next file** buttons by the player (Ctrl+← / Ctrl+→) go through
+  the videos of the same folder by name, as Explorer sorts them, or by date
+  (Settings → Playback → "File switching order"). Each file's selection,
+  playhead and tracks are kept until the program closes.
+- The paused picture is decoded at the size it is shown (up to 3840) and drawn
+  pixel for pixel, scaled with Lanczos; held on the timeline for 200 ms it
+  becomes the exact frame.
 - Stepping frame by frame forward reads from one ffmpeg that waits for the
   next step: 52 ms a step on 4K HEVC instead of 427 ms, 9 ms on 720p H.264
   instead of 78 ms. Hardware decoding is not used: for single frames it was
@@ -483,6 +528,7 @@ Defaults:
 | Space | Play / pause |
 | ← / → | Frame back / forward (the step can be changed) |
 | Shift+← / Shift+→ | Jump back / forward (5 s, can be changed) |
+| Ctrl+← / Ctrl+→ | Previous / next file in the folder |
 | I / O | Selection start / end at the playhead |
 | Home / End | To the selection start / end |
 | L | Loop |
@@ -587,7 +633,7 @@ this workflow may write (`contents: write`), with the token GitHub gives the
 run; no secrets are stored. To release:
 
 ```powershell
-git tag v0.5.0
+git tag v0.6.0
 git push --tags
 ```
 

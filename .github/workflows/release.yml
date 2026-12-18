@@ -1,7 +1,7 @@
 # A tag v<version> builds the portable zip and publishes a GitHub Release with
 # it, its SHA-256 and the CHANGELOG.md section of that version.
 #
-#   git tag v0.5.0
+#   git tag v0.6.0
 #   git push --tags
 name: Release
 

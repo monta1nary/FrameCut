@@ -153,12 +153,13 @@ Write-Host "SHA-256 совпадает: $FfmpegSha256"
 if (Test-Path $unpacked) { Remove-Item $unpacked -Recurse -Force }
 Expand-Archive $zip $unpacked
 $ffmpegDir = Get-ChildItem $unpacked -Directory | Select-Object -First 1 -ExpandProperty FullName
-$ffmpeg = Join-Path $ffmpegDir 'bin\ffmpeg.exe'
+# Not $ffmpeg: PowerShell names ignore case, and that is the -Ffmpeg parameter.
+$ffmpegExe = Join-Path $ffmpegDir 'bin\ffmpeg.exe'
 $ffprobe = Join-Path $ffmpegDir 'bin\ffprobe.exe'
-$encoders = & $ffmpeg -hide_banner -encoders 2>$null | Out-String
+$encoders = & $ffmpegExe -hide_banner -encoders 2>$null | Out-String
 $missing = $NeededEncoders | Where-Object { $encoders -notmatch "\s$_\s" }
 if ($missing) { throw "В сборке ffmpeg нет энкодеров: $($missing -join ', ')." }
-$ffmpegBanner = (& $ffmpeg -hide_banner -version 2>$null | Out-String).Trim()
+$ffmpegBanner = (& $ffmpegExe -hide_banner -version 2>$null | Out-String).Trim()
 
 # --- DLLs: everything an exe imports must come with Windows.
 function Get-PeImports([string]$Path) {
@@ -200,7 +201,7 @@ function Get-PeImports([string]$Path) {
 }
 Write-Step 'Проверка DLL'
 $system32 = Join-Path $env:SystemRoot 'System32'
-foreach ($exe in $program, $ffmpeg, $ffprobe) {
+foreach ($exe in $program, $ffmpegExe, $ffprobe) {
     $imports = Get-PeImports $exe
     # api-ms-win-* are API sets of Windows itself (including the Universal CRT of Windows 10+).
     $foreign = $imports | Where-Object { $_ -notmatch '^(api|ext)-ms-win-' -and -not (Test-Path (Join-Path $system32 $_)) }
@@ -214,7 +215,7 @@ Write-Step 'Сборка комплекта'
 if (Test-Path $stageParent) { Remove-Item $stageParent -Recurse -Force }
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item $program (Join-Path $stage 'FrameCut.exe')
-Copy-Item $ffmpeg, $ffprobe $stage
+Copy-Item $ffmpegExe, $ffprobe $stage
 Copy-Item (Join-Path $root 'assets\icon2\framecut.ico') (Join-Path $stage 'framecut.ico')
 $ffmpegLabel = if ($Ffmpeg -eq 'BtbN') { "$FfmpegVersion (BtbN/FFmpeg-Builds, win64 gpl)" } else { "$FfmpegVersion (gyan.dev essentials)" }
 $userReadme = [IO.File]::ReadAllText((Join-Path $root 'packaging\README.txt')).Replace('@VERSION@', $version).Replace('@FFMPEG@', $ffmpegLabel)

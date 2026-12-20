@@ -74,8 +74,13 @@ impl Bench {
         let mut prepared = false;
         while t0.elapsed() < Duration::from_millis(ms) {
             if !prepared && t0.elapsed() >= crate::player::SETTLE {
-                self.player
-                    .prepare(&self.tools, &self.info, self.cursor, self.size, &self.gains);
+                self.player.prepare(
+                    &self.tools,
+                    &self.info,
+                    self.cursor,
+                    self.size.into(),
+                    &self.gains,
+                );
                 prepared = true;
             }
             std::thread::sleep(Duration::from_millis(4));
@@ -87,7 +92,7 @@ impl Bench {
             &self.tools,
             &self.info,
             self.cursor,
-            self.size,
+            self.size.into(),
             &self.gains,
             None,
         );
@@ -293,7 +298,7 @@ pub fn run(path: &Path) -> Result<()> {
             while t0.elapsed() < Duration::from_secs(10) {
                 if !prepared && t0.elapsed() >= crate::player::SETTLE {
                     b.player
-                        .prepare(&b.tools, &b.info, b.cursor, b.size, &b.gains);
+                        .prepare(&b.tools, &b.info, b.cursor, b.size.into(), &b.gains);
                     prepared = true;
                 }
                 if prepared && b.player.ready() {

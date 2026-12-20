@@ -801,29 +801,68 @@ impl App {
         widgets::hint(ui, t("gif.no_sound"));
     }
 
+    /// «Имя файла»: the name the next export gets, without its extension
+    /// (on the right, from the format). While not typed in it shows the
+    /// typed name or the template filled in (`rendered`: the template's
+    /// alone); what is typed is kept for this and
+    /// the next exports (the same fields are filled in) until «Вернуть
+    /// шаблон». Emptied, it goes back to the template.
+    fn name_field_ui(&mut self, ui: &mut Ui, w: f32, rendered: &str, container: export::Container) {
+        let id = egui::Id::unique("export-name-field");
+        let typing = ui.memory(|m| m.has_focus(id));
+        if !typing {
+            self.name_edit = self
+                .config
+                .export_name
+                .clone()
+                .unwrap_or_else(|| rendered.to_string());
+        }
+        let ext = format!(".{}", container.extension());
+        let field = widgets::text_field(
+            ui,
+            &mut self.name_edit,
+            w,
+            widgets::Field {
+                suffix: &ext,
+                id: Some(id),
+                hint: rendered,
+                ..widgets::Field::default()
+            },
+        )
+        .on_hover_text(t("panels.name_hint"));
+        if field.changed() {
+            let text = self.name_edit.trim();
+            self.config.export_name =
+                (!text.is_empty() && text != rendered).then(|| text.to_string());
+        }
+    }
+
     fn export_settings_ui(&mut self, ui: &mut Ui, status: &SizeStatus) {
         let detection = lock(&self.encoders).clone();
         let Some(doc) = &self.doc else { return };
         let info = doc.media.info.clone();
         let dir = self.config.usable_export_dir().map(Path::to_path_buf);
         // What the next cut will be called.
-        let file_name = {
-            let container = export::container_for(&info, &self.export_settings(doc));
-            let base = export::render_name(
-                &self.config.name_template,
-                &info.path,
-                doc.sel.0,
-                doc.sel.1,
-                &export::Stamp::now(),
-            );
-            let path = match &dir {
-                Some(d) => export::output_path_base(d, &base, container, Path::exists),
-                None => export::output_path_base(Path::new(""), &base, container, |_| false),
-            };
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
+        let container = export::container_for(&info, &self.export_settings(doc));
+        let plan = self.planned_name(doc, None, dir.as_deref(), container);
+        // The setting's template alone, without a name typed over it.
+        let template_name = self
+            .planned_name(
+                doc,
+                Some(&self.config.name_template),
+                dir.as_deref(),
+                container,
+            )
+            .name;
+        let target = match &dir {
+            Some(d) => export::output_path_base(d, &plan.name, container, Path::exists),
+            None => export::output_path_base(Path::new(""), &plan.name, container, |_| false),
         };
+        let file_name = file_name(&target);
+        let taken = dir.as_ref().is_some_and(|d| {
+            d.join(format!("{}.{}", plan.name, container.extension()))
+                .exists()
+        });
         // MP4, WebM or GIF: the last one chosen.
         let format = self.config.output_format;
         widgets::section(ui, t("panels.format"), |ui, w| {
@@ -1003,14 +1042,39 @@ impl App {
             self.folders_ui(ui, w);
             ui.add_space(2.0);
             widgets::field_label(ui, t("panels.file_name"));
-            let font = theme::font(theme::SIZE_BODY);
-            let shown = widgets::fit_end(ui, &file_name, &font, w);
+            self.name_field_ui(ui, w, &template_name, container);
+            if plan.changed {
+                widgets::hint(ui, t("panels.bad_chars"));
+            }
+            widgets::hint(
+                ui,
+                &tr!("panels.name_fields", fields = export::field_list(false)),
+            );
+            let font = theme::font(theme::SIZE_CAPTION);
+            let saved_as = tr!("panels.saved_as", file = file_name);
+            let shown = widgets::fit_end(ui, &saved_as, &font, w);
             let full = match &dir {
                 Some(d) => d.join(&file_name).display().to_string(),
                 None => file_name.clone(),
             };
-            widgets::text(ui, shown, font, TEXT).on_hover_text(full);
-            widgets::hint(ui, t("panels.name_rule"));
+            widgets::text(ui, shown, font, MUTED).on_hover_text(full);
+            if taken {
+                widgets::hint(ui, t("panels.file_exists"));
+            }
+            if self.config.export_name.is_some() {
+                if widgets::action_link(ui, t("panels.back_to_template"))
+                    .on_hover_text(tr!(
+                        "panels.back_to_template_hint",
+                        template = self.config.name_template.as_str()
+                    ))
+                    .clicked()
+                {
+                    self.config.export_name = None;
+                    self.name_edit.clear();
+                }
+            } else {
+                widgets::hint(ui, t("panels.name_rule"));
+            }
             ui.add_space(2.0);
             widgets::checkbox(
                 ui,

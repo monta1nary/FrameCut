@@ -478,6 +478,7 @@ impl Jobs {
                             suffix: export::size_suffix(limit_mb),
                             name: None,
                             copy_to: Vec::new(),
+                            overwrite: false,
                         };
                         let progress_ctx = ctx.clone();
                         let progress = tx.clone();

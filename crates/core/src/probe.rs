@@ -578,12 +578,37 @@ fn parse_inner(json: &[u8], path: &Path, fallback: Option<f64>) -> Result<MediaI
     })
 }
 
+/// What ffprobe is asked: the streams and the container as JSON, from the
+/// first few megabytes and seconds of the file. Nothing that reads the whole
+/// file (counting frames, listing packets or frames): that is done in the
+/// background after the file is open, and only when the length is missing.
+pub fn probe_args(path: &Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = [
+        "-v",
+        "error",
+        "-probesize",
+        PROBE_BYTES,
+        "-analyzeduration",
+        PROBE_MICROSECONDS,
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ]
+    .map(Into::into)
+    .to_vec();
+    args.push(path.into());
+    args
+}
+
+/// How much of the file ffprobe reads to tell its streams: 5 MB and 5 s,
+/// ffmpeg's own defaults, written out so that they stay so.
+const PROBE_BYTES: &str = "5000000";
+const PROBE_MICROSECONDS: &str = "5000000";
+
 pub fn probe(tools: &FfTools, path: &Path, cancel: &CancelToken) -> Result<MediaInfo> {
     let mut command = process::command(&tools.ffprobe, Priority::Normal);
-    command
-        .args(["-v", "error", "-print_format", "json"])
-        .args(["-show_format", "-show_streams"])
-        .arg(path);
+    command.args(probe_args(path));
     crate::applog::info(format_args!("ffprobe: {}", process::describe(&command)));
     let output =
         process::run(command, cancel).context(crate::tr!("error.start_tool", tool = "ffprobe"))?;
@@ -629,6 +654,32 @@ pub fn probe(tools: &FfTools, path: &Path, cancel: &CancelToken) -> Result<Media
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffprobe_is_asked_nothing_that_reads_the_whole_file() {
+        let args: Vec<String> = probe_args(Path::new("a.mkv"))
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for wanted in ["-show_streams", "-show_format", "json"] {
+            assert!(args.iter().any(|a| a == wanted), "{wanted}: {args:?}");
+        }
+        for slow in [
+            "-count_frames",
+            "-count_packets",
+            "-show_frames",
+            "-show_packets",
+        ] {
+            assert!(!args.iter().any(|a| a == slow), "{slow}: {args:?}");
+        }
+        let value = |flag: &str| {
+            let at = args.iter().position(|a| a == flag).unwrap();
+            args[at + 1].parse::<u64>().unwrap()
+        };
+        assert!(value("-probesize") <= 10_000_000);
+        assert!(value("-analyzeduration") <= 10_000_000);
+        assert_eq!(args.last().map(String::as_str), Some("a.mkv"));
+    }
 
     const SAMPLE: &str = r#"{
       "streams": [

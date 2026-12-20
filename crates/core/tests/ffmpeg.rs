@@ -407,6 +407,7 @@ fn export(
         suffix: export::CUT_SUFFIX.into(),
         name: None,
         copy_to: Vec::new(),
+        overwrite: false,
     };
     let done = export::run(tools, &job, &CancelToken::new(), |_| {})
         .unwrap_or_else(|f| panic!("{}", f.message));
@@ -940,6 +941,7 @@ fn cancelling_removes_the_partial_file() {
         suffix: export::CUT_SUFFIX.into(),
         name: None,
         copy_to: Vec::new(),
+        overwrite: false,
     };
     let cancel = CancelToken::new();
     let canceller = cancel.clone();
@@ -985,6 +987,7 @@ fn one_encode_goes_to_several_folders() {
         suffix: export::CUT_SUFFIX.into(),
         name: None,
         copy_to: vec![gone.clone(), b.clone()],
+        overwrite: false,
     };
     let mut stages = Vec::new();
     let done = export::run(tools, &job, &CancelToken::new(), |s| stages.push(s))
@@ -1055,6 +1058,7 @@ fn missing_output_folder_is_reported() {
         suffix: export::CUT_SUFFIX.into(),
         name: None,
         copy_to: Vec::new(),
+        overwrite: false,
     };
     let failure = export::run(tools, &job, &CancelToken::new(), |_| {}).unwrap_err();
     assert!(failure.message.contains("Папка"));
@@ -1514,7 +1518,7 @@ fn waveform_and_thumbnails() {
     let i = info(tools, &game_recording());
     let cancel = CancelToken::new();
     let mut w = waveform::Waveform::new(i.audio.len());
-    waveform::decode(tools, &i, &cancel, |chunk| w.push_interleaved(chunk)).unwrap();
+    waveform::decode(tools, &i, &cancel, |chunk| w.push_mono(chunk)).unwrap();
     for track in &w.tracks {
         assert!(
             (track.known_seconds() - 20.0).abs() < 0.1,
@@ -1538,6 +1542,36 @@ fn waveform_and_thumbnails() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn one_ffmpeg_makes_several_thumbnails() {
+    let tools = require_ffmpeg!();
+    let i = info(tools, &game_recording());
+    let cancel = CancelToken::new();
+    // 19 s by keyframes gives no picture (the last keyframe is at 18 s), as
+    // with one ffmpeg per picture: the others of the batch still come.
+    let times = [1.0, 7.5, 19.0, 15.0];
+    for exact in [false, true] {
+        let pictures = thumbs::grab_many(tools, &i, &times, exact, &cancel).unwrap();
+        assert_eq!(pictures.len(), times.len());
+        for (k, picture) in pictures.iter().enumerate() {
+            let alone = thumbs::grab(tools, &i, times[k], exact, &cancel).unwrap();
+            assert_eq!(
+                picture.is_some(),
+                alone.is_some(),
+                "picture {k}, exact {exact}: batch {:?} bytes, alone {:?} bytes",
+                picture.as_ref().map(Vec::len),
+                alone.as_ref().map(Vec::len)
+            );
+            if let Some(jpeg) = picture {
+                let img = image::load_from_memory(jpeg).unwrap();
+                assert_eq!((img.width(), img.height()), thumbs::size(&i), "picture {k}");
+            }
+        }
+        let made = pictures.iter().filter(|p| p.is_some()).count();
+        assert!(made >= 3, "exact {exact}: {made} of 4");
+    }
 }
 
 /// The two-pass tests run one at a time, so [`two_pass_ffmpegs`] sees only its own.
@@ -1581,6 +1615,7 @@ fn fit_job(info: &MediaInfo, limit_mb: f64, dir: &Path) -> Job {
         suffix: export::CUT_SUFFIX.into(),
         name: None,
         copy_to: Vec::new(),
+        overwrite: false,
     }
 }
 
@@ -2626,6 +2661,7 @@ fn estimate_vs_actual() {
             suffix: export::CUT_SUFFIX.into(),
             name: None,
             copy_to: Vec::new(),
+            overwrite: false,
         };
         let started = std::time::Instant::now();
         let done = export::run(tools, &job, &CancelToken::new(), |_| {}).unwrap();

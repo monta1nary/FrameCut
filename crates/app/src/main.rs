@@ -14,6 +14,7 @@ mod listthumbs;
 mod media;
 mod perf;
 mod player;
+mod probecache;
 mod taskbar;
 mod theme;
 mod timeline;
@@ -236,6 +237,14 @@ fn main() -> eframe::Result {
         .as_ref()
         .map(|p| Config::load(p))
         .unwrap_or_default();
+    // The performance log as the settings say, from the start: the steps
+    // before the window are in it too.
+    crate::perf::set_enabled(config.perf_log);
+    crate::perf::log("startup: process_start at 0 ms");
+    crate::perf::log(format_args!(
+        "startup: settings_loaded at {:.0} ms",
+        crate::perf::since_start() * 1000.0
+    ));
     // The language: the saved one; the first start (or a deleted settings
     // file) takes the system's and saves it at once.
     let (lang, decided) = config.settle_language(i18n::detect);

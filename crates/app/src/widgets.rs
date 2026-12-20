@@ -631,13 +631,15 @@ pub fn volume(
 /// Width of the speed field.
 pub const SPEED_FIELD_W: f32 = 64.0;
 
-/// The playback speed: a slider from 0.1× to 4× (even by doubling, marks at
-/// 0.5×, 1× and 2× that the knob sticks to) and a field on its right («1,0×»,
-/// typed as «1,5», «1,5x» or «150%»); without `slider` the field alone.
-/// Double click on either: 1×. While the knob is dragged the speed shown
-/// follows it, and `changed()` comes once it is let go, so that playback is
-/// not started over at every step. `reverse`: J plays backward at this speed,
-/// shown in the field («◀ 2×»).
+/// The playback speed: a slider of the fixed steps of
+/// [`framecut_core::speed::SCALE`] (0,1× to 10×, evenly apart, the knob
+/// going to the nearest) and a field on its right for any speed between
+/// («1,0×», typed as «1,5», «1,5x» or «150%»; one between two steps puts the
+/// knob between them); without `slider` the field alone. Double click on
+/// either: 1×. While the knob is dragged the speed shown follows it, and
+/// `changed()` comes once it is let go, so that playback is not started over
+/// at every step. Above 4× «звук выкл.» shows under the field. `reverse`: J
+/// plays backward at this speed, shown in the field («◀ 2×»).
 pub fn speed(
     ui: &mut Ui,
     speed: &mut f64,
@@ -714,11 +716,11 @@ pub fn speed(
         if r.hovered() && enabled {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
-        resp = Some(r.on_hover_text(t("view.speed_hint")));
+        resp = Some(r.on_hover_text(format!("{label}\n{}", t("view.speed_hint"))));
         if let Some(d) = ui.data(|d| d.get_temp::<f64>(dragging_id)) {
             // The field follows the knob while it moves.
             let mut v = d;
-            value_field(
+            let field = value_field(
                 ui,
                 ("speed-field", 0),
                 &mut v,
@@ -727,6 +729,7 @@ pub fn speed(
                 |v| sp::label(*v),
                 sp::parse,
             );
+            sound_off_note(ui, field.rect, d);
             return resp.expect("set above");
         }
     }
@@ -744,6 +747,9 @@ pub fn speed(
         sp::parse,
     )
     .on_hover_text(t("view.speed_field_hint"));
+    if reverse.is_none() {
+        sound_off_note(ui, field.rect, typed);
+    }
     if typed != *speed {
         *speed = typed;
         changed = true;
@@ -753,6 +759,22 @@ pub fn speed(
         out.mark_changed();
     }
     out
+}
+
+/// «звук выкл.» in small grey letters under the speed field at `speed` above
+/// 4×, where playback is silent. Drawn without taking room: the transport
+/// bar is taller than the field.
+fn sound_off_note(ui: &Ui, field: Rect, speed: f64) {
+    if framecut_core::speed::sounds_at(speed) {
+        return;
+    }
+    ui.painter().text(
+        pos2(field.center().x, field.bottom() + 1.0),
+        Align2::CENTER_TOP,
+        t("speed.sound_off"),
+        theme::font(theme::SIZE_BADGE),
+        faded(ui, MUTED),
+    );
 }
 
 /// The main action: light fill, dark bold text, radius 6.

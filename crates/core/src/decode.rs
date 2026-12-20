@@ -68,12 +68,54 @@ pub const HWACCEL: &str = "d3d11va";
 #[cfg(not(windows))]
 pub const HWACCEL: &str = "auto";
 
-/// The preview's scaling: Lanczos with exact rounding and the colour read
-/// at every pixel (not every other one), straight to RGBA. Bilinear made the
-/// picture soft and the colour edges smeared.
-fn scale_filter((w, h): (u32, u32)) -> String {
+/// How a preview picture is brought down to its size. Lanczos with exact
+/// rounding and the colour read at every pixel (not every other one) is the
+/// sharpest; bicubic and fast bilinear cost less (Settings → «Качество
+/// предпросмотра»). Bilinear made the picture soft and the colour edges smeared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Scaler {
+    #[default]
+    Lanczos,
+    Bicubic,
+    FastBilinear,
+}
+
+impl Scaler {
+    /// The `flags` of ffmpeg's `scale` filter.
+    pub fn flags(self) -> &'static str {
+        match self {
+            Self::Lanczos => "lanczos+accurate_rnd+full_chroma_int",
+            Self::Bicubic => "bicubic",
+            Self::FastBilinear => "fast_bilinear",
+        }
+    }
+}
+
+/// A preview picture's size and how it is scaled to it. A bare size is
+/// scaled with [`Scaler::Lanczos`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Out {
+    pub size: (u32, u32),
+    pub scaler: Scaler,
+}
+
+impl From<(u32, u32)> for Out {
+    fn from(size: (u32, u32)) -> Self {
+        Self {
+            size,
+            scaler: Scaler::Lanczos,
+        }
+    }
+}
+
+/// The preview's scaling, straight to RGBA.
+fn scale_filter(out: Out) -> String {
+    let (w, h) = out.size;
     // Rotation is applied by ffmpeg before this, so the size is the display size.
-    format!("scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,format=rgba")
+    format!(
+        "scale={w}:{h}:flags={},setsar=1,format=rgba",
+        out.scaler.flags()
+    )
 }
 
 /// Arguments for one picture at `t`.
@@ -81,17 +123,17 @@ pub fn frame_args(
     info: &MediaInfo,
     t: f64,
     seek: Seek,
-    size: (u32, u32),
+    out: impl Into<Out>,
     hw: bool,
 ) -> Vec<OsString> {
     let mode = match seek {
         Seek::Exact => Mode::Exact,
         Seek::Keyframe => Mode::KeyframeAfter,
     };
-    args_for(info, t, mode, size, hw)
+    args_for(info, t, mode, out.into(), hw)
 }
 
-fn args_for(info: &MediaInfo, t: f64, mode: Mode, size: (u32, u32), hw: bool) -> Vec<OsString> {
+fn args_for(info: &MediaInfo, t: f64, mode: Mode, out: Out, hw: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-v", "error"]
         .map(OsString::from)
         .to_vec();
@@ -118,7 +160,7 @@ fn args_for(info: &MediaInfo, t: f64, mode: Mode, size: (u32, u32), hw: bool) ->
             "-sn".into(),
             "-dn".into(),
             "-vf".into(),
-            scale_filter(size),
+            scale_filter(out),
             "-f".into(),
             "rawvideo".into(),
             "pipe:1".into(),
@@ -133,12 +175,13 @@ fn run_frame(
     info: &MediaInfo,
     t: f64,
     mode: Mode,
-    size: (u32, u32),
+    out: Out,
     hw: bool,
     cancel: &CancelToken,
 ) -> Result<Option<Picture>> {
+    let size = out.size;
     let mut command = process::command(&tools.ffmpeg, Priority::Normal);
-    command.args(args_for(info, t, mode, size, hw));
+    command.args(args_for(info, t, mode, out, hw));
     let output =
         process::run(command, cancel).context(crate::tr!("error.start_tool", tool = "ffmpeg"))?;
     let expected = size.0 as usize * size.1 as usize * 4;
@@ -155,10 +198,11 @@ pub fn frame(
     info: &MediaInfo,
     t: f64,
     seek: Seek,
-    size: (u32, u32),
+    out: impl Into<Out>,
     hw: bool,
     cancel: &CancelToken,
 ) -> Result<Option<Picture>> {
+    let out = out.into();
     let t = t.clamp(0.0, info.duration);
     let tries: &[f64] = match seek {
         Seek::Exact => &[0.0, 0.1, 0.5, 2.0],
@@ -172,13 +216,13 @@ pub fn frame(
         if back > 0.0 && t < back * 0.5 {
             break;
         }
-        let picture = run_frame(tools, info, (t - back).max(0.0), mode, size, hw, cancel)?;
+        let picture = run_frame(tools, info, (t - back).max(0.0), mode, out, hw, cancel)?;
         if picture.is_some() {
             return Ok(picture);
         }
     }
     // Past the last frame, or after the last keyframe.
-    run_frame(tools, info, t, Mode::KeyframeBefore, size, hw, cancel)
+    run_frame(tools, info, t, Mode::KeyframeBefore, out, hw, cancel)
 }
 
 /// Exact pictures one after another: the first is the frame [`frame`] gives
@@ -198,10 +242,12 @@ impl FramePipe {
         tools: &FfTools,
         info: &MediaInfo,
         t: f64,
-        size: (u32, u32),
+        out: impl Into<Out>,
         cancel: &CancelToken,
     ) -> Result<Self> {
-        let mut args = args_for(info, t.clamp(0.0, info.duration), Mode::Exact, size, false);
+        let out = out.into();
+        let size = out.size;
+        let mut args = args_for(info, t.clamp(0.0, info.duration), Mode::Exact, out, false);
         // One picture per frame of the file, none repeated or dropped.
         let frames = args
             .iter()
@@ -279,11 +325,13 @@ impl VideoPipe {
         tools: &FfTools,
         info: &MediaInfo,
         start: f64,
-        size: (u32, u32),
+        out: impl Into<Out>,
         fps: f64,
         hw: bool,
         cancel: &CancelToken,
     ) -> Result<Self> {
+        let out = out.into();
+        let size = out.size;
         let mut command = process::command(&tools.ffmpeg, Priority::Normal);
         command.args(["-hide_banner", "-nostdin", "-v", "error"]);
         if hw {
@@ -298,7 +346,7 @@ impl VideoPipe {
             .arg("-map")
             .arg(format!("0:{}", info.video.index))
             .args(["-an", "-sn", "-dn", "-vf"])
-            .arg(format!("fps={fps:.6}:start_time=0,{}", scale_filter(size)))
+            .arg(format!("fps={fps:.6}:start_time=0,{}", scale_filter(out)))
             .args(["-f", "rawvideo", "pipe:1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

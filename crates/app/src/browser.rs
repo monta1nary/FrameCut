@@ -53,6 +53,12 @@ fn list(dir: &Option<PathBuf>) -> Listing {
     }
 }
 
+/// The folder for the performance log.
+fn shown_dir(dir: &Option<PathBuf>) -> String {
+    dir.as_ref()
+        .map_or_else(|| "(drives)".to_string(), |d| d.display().to_string())
+}
+
 /// What a dragged row carries.
 pub struct DraggedVideo(pub PathBuf);
 
@@ -72,6 +78,11 @@ pub struct Browser {
     error: Option<String>,
     /// The folder was read since it was chosen.
     listed: bool,
+    /// The first reading of a newly chosen folder, in the background: a slow
+    /// or network folder does not hold up the window. The number tells the
+    /// folders apart, so a reading of one left meanwhile is dropped.
+    reading: Option<(u64, std::sync::mpsc::Receiver<Listing>)>,
+    readings: u64,
     watch: Option<Watch<Option<PathBuf>, Listing>>,
     filter: String,
     /// Lower rows and smaller thumbnails (Settings → Appearance).
@@ -88,6 +99,8 @@ impl Browser {
             entries: Vec::new(),
             error: None,
             listed: false,
+            reading: None,
+            readings: 0,
             watch: None,
             filter: String::new(),
             compact: false,
@@ -112,13 +125,47 @@ impl Browser {
     fn rescan(&mut self, ctx: &egui::Context) {
         if !self.listed {
             self.listed = true;
-            let listing = list(&self.dir);
-            self.show(listing.clone());
-            match &self.watch {
-                Some(watch) => watch.set(self.dir.clone(), listing),
-                None => self.watch = Some(Watch::new(ctx, RESCAN, self.dir.clone(), listing, list)),
+            self.readings += 1;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (dir, ctx2) = (self.dir.clone(), ctx.clone());
+            let started = std::time::Instant::now();
+            crate::perf::log(format_args!("open: file_list_started {}", shown_dir(&dir)));
+            let _ = std::thread::Builder::new()
+                .name("folder".into())
+                .spawn(move || {
+                    let listing = list(&dir);
+                    crate::perf::log(format_args!(
+                        "open: file_list_ready in {:.0} ms, {} entries",
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        listing.as_ref().map_or(0, Vec::len)
+                    ));
+                    let _ = tx.send(listing);
+                    ctx2.request_repaint();
+                });
+            self.reading = Some((self.readings, rx));
+            // The old folder's rows go at once; the new ones come shortly.
+            self.entries.clear();
+            self.error = None;
+        }
+        if let Some((n, rx)) = &self.reading {
+            match rx.try_recv() {
+                Ok(listing) if *n == self.readings => {
+                    self.reading = None;
+                    self.show(listing.clone());
+                    match &self.watch {
+                        Some(watch) => watch.set(self.dir.clone(), listing),
+                        None => {
+                            self.watch =
+                                Some(Watch::new(ctx, RESCAN, self.dir.clone(), listing, list));
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                _ => self.reading = None,
             }
-        } else if let Some(listing) = self.watch.as_ref().and_then(Watch::take) {
+            return;
+        }
+        if let Some(listing) = self.watch.as_ref().and_then(Watch::take) {
             self.show(listing);
         }
     }
@@ -426,7 +473,9 @@ impl Browser {
                 ui.add_space(8.0);
                 widgets::text(
                     ui,
-                    if filter.is_empty() {
+                    if self.reading.is_some() {
+                        t("browser.reading")
+                    } else if filter.is_empty() {
                         t("browser.no_videos")
                     } else {
                         t("common.nothing_found")

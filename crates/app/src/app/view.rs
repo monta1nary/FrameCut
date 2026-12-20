@@ -660,9 +660,10 @@ impl App {
                     )
                     .clicked();
             }
-            if let Some((path, _)) = &self.opening {
-                widgets::spinner(ui);
-                let name = path
+            if let Some(opening) = &self.opening {
+                // Text only, no spinner: nothing moves on screen while it waits.
+                let name = opening
+                    .path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
@@ -752,13 +753,14 @@ impl App {
                     ));
                     let status = lock(&doc.media.status).clone();
                     if !status.is_empty() {
+                        // «Загрузка волны 40%»: the text says how far, no
+                        // spinner keeps the window drawing meanwhile.
                         widgets::text_truncated(
                             ui,
                             status,
                             theme::font(theme::SIZE_CAPTION),
                             MUTED,
                         );
-                        widgets::spinner(ui);
                     }
                 }
             });
@@ -1861,8 +1863,8 @@ impl App {
                 let px = |v: f32, max: u32| ((v * ppp).ceil() as u32).clamp(16, max);
                 let wanted = decode::fit_size(
                     &doc.media.info,
-                    px(area.width(), STILL_BOX.0),
-                    px(area.height(), STILL_BOX.1),
+                    px(area.width(), preview::STILL_BOX.0),
+                    px(area.height(), preview::STILL_BOX.1),
                 );
                 doc.resize_preview(&ctx, wanted, self.player.is_playing());
                 let image = theme::snap(&ctx, fit_frame(area, doc.media.info.video.display_size()));

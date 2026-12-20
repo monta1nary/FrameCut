@@ -116,9 +116,9 @@ impl App {
                     theme::font(theme::SIZE_CAPTION),
                     MUTED,
                 );
-            } else if let Some((path, _)) = &self.opening {
-                widgets::spinner(ui);
-                let name = path
+            } else if let Some(opening) = &self.opening {
+                let name = opening
+                    .path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
@@ -161,7 +161,7 @@ impl App {
                 if let Some(doc) = &self.doc {
                     let status = lock(&doc.media.status).clone();
                     if !status.is_empty() {
-                        widgets::spinner(ui).on_hover_text(status);
+                        widgets::text(ui, &status, theme::font(theme::SIZE_CAPTION), MUTED);
                     }
                     widgets::tabular_text(
                         ui,

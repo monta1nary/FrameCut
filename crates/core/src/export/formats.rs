@@ -663,6 +663,7 @@ pub(super) fn run_gif(
         failed: dest.failed.clone(),
         order: order(job),
         container: Container::Gif,
+        overwrite: job.overwrite,
     }));
     Err(failure)
 }

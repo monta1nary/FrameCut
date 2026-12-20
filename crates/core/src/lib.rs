@@ -18,6 +18,7 @@ pub mod keybinds;
 pub mod listthumbs;
 pub mod markdown;
 pub mod mix;
+pub mod preview;
 pub mod probe;
 pub mod process;
 pub mod remux;

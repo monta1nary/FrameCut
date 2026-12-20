@@ -344,6 +344,15 @@ pub struct Config {
     pub hw_preview_decode: HwDecode,
     /// Timings of Play and other slow steps go to `%APPDATA%\FrameCut\perf.log`.
     pub perf_log: bool,
+    /// How large and how finely the preview is decoded (see
+    /// [`crate::preview`]). The export is not touched.
+    pub preview_quality: PreviewQuality,
+    /// «Экспорт» first asks for the file's name.
+    pub ask_name_before_export: bool,
+    /// A name typed into the export panel's «Имя файла»: used instead of
+    /// [`Self::name_template`] (the same fields are filled in) until «Вернуть
+    /// шаблон». `None`: the template.
+    pub export_name: Option<String>,
     /// Exports run below normal priority, so a game in front keeps its frames.
     pub export_low_priority: bool,
     /// How many processor threads an export uses.
@@ -684,6 +693,46 @@ impl From<ListDensity> for String {
     }
 }
 
+/// «Качество предпросмотра».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum PreviewQuality {
+    /// As large as shown, a step down while playing when frames come late.
+    #[default]
+    Auto,
+    High,
+    Medium,
+    Low,
+}
+
+impl PreviewQuality {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::High, Self::Medium, Self::Low];
+}
+
+impl From<String> for PreviewQuality {
+    /// An unknown word reads as the default.
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "high" => Self::High,
+            "medium" => Self::Medium,
+            "low" => Self::Low,
+            _ => Self::Auto,
+        }
+    }
+}
+
+impl From<PreviewQuality> for String {
+    fn from(q: PreviewQuality) -> Self {
+        match q {
+            PreviewQuality::Auto => "auto",
+            PreviewQuality::High => "high",
+            PreviewQuality::Medium => "medium",
+            PreviewQuality::Low => "low",
+        }
+        .into()
+    }
+}
+
 /// How the waveform is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
@@ -889,6 +938,9 @@ impl Default for Config {
             window_compact: None,
             hw_preview_decode: HwDecode::Auto,
             perf_log: false,
+            preview_quality: PreviewQuality::Auto,
+            ask_name_before_export: false,
+            export_name: None,
             export_low_priority: true,
             export_threads: ExportThreads::Auto,
             output_format: OutputFormat::Mp4,
@@ -1343,6 +1395,11 @@ mod tests {
         assert!(old.export_low_priority, "on by default");
         assert_eq!(old.hw_preview_decode, HwDecode::Auto);
         assert!(!old.perf_log, "off by default");
+        assert_eq!(old.preview_quality, PreviewQuality::Auto);
+        assert!(!old.ask_name_before_export, "off by default");
+        assert_eq!(old.export_name, None);
+        let odd: Config = toml::from_str("preview_quality = \"ultra\"\n").unwrap();
+        assert_eq!(odd.preview_quality, PreviewQuality::Auto);
         // 0.5.0 knew no WebM, GIF or update check.
         assert_eq!(old.output_format, OutputFormat::Mp4);
         assert_eq!((old.gif_fps, old.gif_width), (15, 480));
@@ -2008,6 +2065,9 @@ mod tests {
             }),
             hw_preview_decode: HwDecode::Off,
             perf_log: true,
+            preview_quality: PreviewQuality::Low,
+            ask_name_before_export: true,
+            export_name: Some("{name} final".into()),
             export_low_priority: false,
             export_threads: ExportThreads::Half,
             ..Config::default()

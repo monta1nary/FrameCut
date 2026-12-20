@@ -912,20 +912,142 @@ impl Stamp {
     }
 }
 
-/// What a name template may hold.
-pub const NAME_FIELDS: [&str; 5] = ["{name}", "{date}", "{time}", "{start}", "{end}"];
+/// What a name template may hold, in English; [`NAME_ALIASES`] are the same
+/// fields as typed in Russian.
+pub const NAME_FIELDS: [&str; 7] = [
+    "{name}", "{n}", "{date}", "{time}", "{start}", "{end}", "{dur}",
+];
 
-/// The name of a cut, without its extension, from `template`: `{name}` the
-/// source's name without its extension, `{date}` 2026-12-15, `{time}`
-/// 14-03-27, `{start}` and `{end}` the cut's ends as 01-02 (minutes and
-/// seconds; with hours 1-02-03). Anything else stays as written; characters
-/// Windows does not allow in a name become `_`. An empty result, or one of
-/// dots and spaces alone, is the default `<name>_cut`.
-pub fn render_name(template: &str, source: &Path, start: f64, end: f64, now: &Stamp) -> String {
-    let stem = source_stem(source);
+/// The Russian names of the fields: {имя}, {номер}, {дата}, {время},
+/// {начало}, {конец}, {длит}.
+pub const NAME_ALIASES: [(&str, &str); 7] = [
+    ("{\u{438}\u{43c}\u{44f}}", "{name}"),
+    ("{\u{43d}\u{43e}\u{43c}\u{435}\u{440}}", "{n}"),
+    ("{\u{434}\u{430}\u{442}\u{430}}", "{date}"),
+    ("{\u{432}\u{440}\u{435}\u{43c}\u{44f}}", "{time}"),
+    ("{\u{43d}\u{430}\u{447}\u{430}\u{43b}\u{43e}}", "{start}"),
+    ("{\u{43a}\u{43e}\u{43d}\u{435}\u{446}}", "{end}"),
+    ("{\u{434}\u{43b}\u{438}\u{442}}", "{dur}"),
+];
+
+/// The fields as a list for a hint: in Russian {имя}, {номер}…, else
+/// {name}, {n}…; `other` the other way round.
+pub fn field_list(other: bool) -> String {
+    let russian = (crate::i18n::current() == crate::i18n::Lang::Ru) != other;
+    NAME_ALIASES
+        .iter()
+        .map(|(ru, en)| if russian { *ru } else { *en })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A full path of a finished file stays within this many characters: older
+/// programs and Explorer's copy do not take longer ones.
+pub const MAX_PATH_CHARS: usize = 240;
+
+/// Room kept in a name for the number a taken name gets (`_2`, `_10`…).
+const NUMBER_ROOM: usize = 4;
+
+/// Names Windows keeps for devices: a file cannot be called so, with any
+/// extension.
+const RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// A name made fit for a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanName {
+    pub name: String,
+    /// Characters Windows does not allow were replaced with `_`, or the name
+    /// was one Windows keeps for a device.
+    pub changed: bool,
+}
+
+/// `raw` as a file name without its extension: characters Windows does not
+/// allow (`\ / : * ? " < > |` and control characters) become `_`, a typed
+/// video extension is dropped (the format gives it), spaces and dots at the
+/// end go (Windows drops them), and a device name (CON, PRN, AUX, NUL,
+/// COM1…, LPT1…) gets a `_`. `None`: nothing is left.
+pub fn clean_name(raw: &str) -> Option<CleanName> {
+    let mut changed = false;
+    let replaced: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                changed = true;
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut name = replaced.trim().to_string();
+    // «clip.mp4» typed: the extension comes from the format.
+    let lower = name.to_lowercase();
+    if let Some(ext) = crate::browse::VIDEO_EXTENSIONS
+        .iter()
+        .chain(&["gif"])
+        .find(|e| lower.ends_with(&format!(".{e}")))
+    {
+        name.truncate(name.len() - ext.len() - 1);
+    }
+    // Windows drops dots and spaces at the end of a name.
+    let name = name.trim_end_matches(['.', ' ']).trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    // «CON», and also «con.part 2»: what comes before the first dot counts.
+    let head_len = name.find('.').unwrap_or(name.len());
+    let (head, tail) = name.split_at(head_len);
+    if RESERVED_NAMES.contains(&head.trim_end().to_uppercase().as_str()) {
+        return Some(CleanName {
+            name: format!("{head}_{tail}"),
+            changed: true,
+        });
+    }
+    Some(CleanName { name, changed })
+}
+
+/// `name` shortened so that `dir\name_NN.ext` stays within
+/// [`MAX_PATH_CHARS`]; at least one character is kept.
+pub fn fit_length(name: &str, dir: &Path, container: Container) -> String {
+    let dir_chars = dir.as_os_str().to_string_lossy().chars().count();
+    let room = MAX_PATH_CHARS
+        .saturating_sub(dir_chars + 1 + 1 + container.extension().len() + NUMBER_ROOM)
+        .max(1);
+    if name.chars().count() <= room {
+        return name.to_string();
+    }
+    let short: String = name.chars().take(room).collect();
+    let short = short.trim_end_matches(['.', ' ']).to_string();
+    if short.is_empty() {
+        name.chars().take(1).collect()
+    } else {
+        short
+    }
+}
+
+/// Whether `template` numbers the fragments itself ({n} or {номер}).
+pub fn has_number_field(template: &str) -> bool {
+    template.contains("{n}") || template.contains(NAME_ALIASES[1].0)
+}
+
+/// The template with every field filled in, not yet made fit for a file.
+fn fill(
+    template: &str,
+    source: &Path,
+    (start, end): (f64, f64),
+    number: usize,
+    now: &Stamp,
+) -> String {
     let clock = |t: f64| crate::timefmt::tick_label(t.max(0.0), 1.0).replace([':', '.'], "-");
-    let filled = template
-        .replace("{name}", &stem)
+    let mut text = template.to_string();
+    for (alias, field) in NAME_ALIASES {
+        text = text.replace(alias, field);
+    }
+    text.replace("{name}", &source_stem(source))
+        .replace("{n}", &number.to_string())
         .replace(
             "{date}",
             &format!("{:04}-{:02}-{:02}", now.year, now.month, now.day),
@@ -935,24 +1057,39 @@ pub fn render_name(template: &str, source: &Path, start: f64, end: f64, now: &St
             &format!("{:02}-{:02}-{:02}", now.hour, now.minute, now.second),
         )
         .replace("{start}", &clock(start))
-        .replace("{end}", &clock(end));
-    let clean: String = filled
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    // Windows drops dots and spaces at the end of a name.
-    let clean = clean.trim().trim_end_matches('.').trim_end().to_string();
-    if clean.is_empty() {
-        format!("{stem}{CUT_SUFFIX}")
-    } else {
-        clean
+        .replace("{end}", &clock(end))
+        .replace("{dur}", &clock(end - start))
+}
+
+/// The name of a cut, without its extension, from `template`: `{name}` the
+/// source's name without its extension, `{date}` 2026-12-15, `{time}`
+/// 14-03-27, `{start}` and `{end}` the cut's ends and `{dur}` its length as
+/// 01-02 (minutes and seconds; with hours 1-02-03), `{n}` 1; the Russian
+/// names of [`NAME_ALIASES`] the same. Anything else stays as written; see
+/// [`clean_name`] for what a file name may not hold. A name of nothing is
+/// the default `<name>_cut`.
+pub fn render_name(template: &str, source: &Path, start: f64, end: f64, now: &Stamp) -> String {
+    render_fragment(template, source, (start, end), (1, 1), now).name
+}
+
+/// [`render_name`] for fragment `number` of `count`. With more than one and
+/// no `{n}` in the template, `_1`, `_2`… is added, so that they differ.
+pub fn render_fragment(
+    template: &str,
+    source: &Path,
+    range: (f64, f64),
+    (number, count): (usize, usize),
+    now: &Stamp,
+) -> CleanName {
+    let filled = fill(template, source, range, number, now);
+    let mut clean = clean_name(&filled).unwrap_or_else(|| CleanName {
+        name: format!("{}{CUT_SUFFIX}", source_stem(source)),
+        changed: false,
+    });
+    if count > 1 && !has_number_field(template) {
+        clean.name = format!("{}_{number}", clean.name);
     }
+    clean
 }
 
 /// Unfinished files start with this, next to where the result goes: a crash
@@ -1209,6 +1346,9 @@ pub struct Job {
     /// More folders to put a copy of the finished file in. The file is made
     /// once, in `dir`, and copied; a folder that fails does not stop the others.
     pub copy_to: Vec<PathBuf>,
+    /// A file of the same name in `dir` is replaced instead of the new one
+    /// getting `_2`: only when chosen in the name window and confirmed.
+    pub overwrite: bool,
 }
 
 impl Job {
@@ -1312,6 +1452,8 @@ pub struct Oversized {
     order: Vec<PathBuf>,
     /// MP4, WebM or GIF: the name it gets ends so.
     container: Container,
+    /// A file of that name in `dir` is replaced (see [`Job::overwrite`]).
+    overwrite: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1582,7 +1724,17 @@ fn finish_file(
     dir: &Path,
     base: &str,
     container: Container,
+    overwrite: bool,
 ) -> Result<PathBuf, String> {
+    if overwrite {
+        // Chosen and confirmed in the name window: the file of that name goes.
+        let target = dir.join(format!("{base}.{}", container.extension()));
+        return match process::retry_while_busy(RELEASE_PATIENCE, || std::fs::rename(tmp, &target)) {
+            Ok(()) => Ok(target),
+            Err(e) if process::is_busy(&e) => Err(crate::i18n::t("export.file_busy").to_string()),
+            Err(e) => Err(crate::tr!("export.save_failed", error = e)),
+        };
+    }
     let mut target = output_path_base(dir, base, container, Path::exists);
     loop {
         match process::retry_while_busy(RELEASE_PATIENCE, || {
@@ -1603,7 +1755,7 @@ fn finish_file(
 /// Keeps a result that is over the limit: gives it its final name and copies
 /// it to the other folders.
 pub fn keep_oversized(o: &Oversized) -> Result<(PathBuf, Vec<Copied>), String> {
-    let path = finish_file(&o.tmp, &o.dir, &o.base, o.container)?;
+    let path = finish_file(&o.tmp, &o.dir, &o.base, o.container, o.overwrite)?;
     let mut copies = o.failed.clone();
     copies.extend(copy_out(
         &path,
@@ -1707,7 +1859,7 @@ fn copy_out(
             let guess = output_path_base(dir, base, container, Path::exists);
             let tmp = temp_path(&guess);
             let result = match std::fs::copy(file, &tmp) {
-                Ok(_) => finish_file(&tmp, dir, base, container),
+                Ok(_) => finish_file(&tmp, dir, base, container, false),
                 Err(e) => Err(io_reason(&e)),
             };
             if result.is_err() {
@@ -1748,7 +1900,7 @@ fn deliver(
         }
     });
     let base = job.base_name();
-    let path = finish_file(tmp, main, &base, container)?;
+    let path = finish_file(tmp, main, &base, container, job.overwrite)?;
     let mut copies = failed;
     copies.extend(copy_out(
         &path,
@@ -2487,6 +2639,7 @@ impl Fit<'_> {
                     failed: self.dest.failed.clone(),
                     order: order(job),
                     container: self.container,
+                    overwrite: job.overwrite,
                 }));
                 return Err(FitError::Other(failure));
             }
@@ -2761,6 +2914,7 @@ mod tests {
             failed: Vec::new(),
             order: vec![dir.path().to_path_buf(), other.path().to_path_buf()],
             container: Container::Mp4,
+            overwrite: false,
         };
         let (kept, copies) = keep_oversized(&o).unwrap();
         assert_eq!(kept, dir.path().join("клип с пробелом_cut.mp4"));
@@ -2789,6 +2943,7 @@ mod tests {
             suffix: CUT_SUFFIX.into(),
             name: None,
             copy_to,
+            overwrite: false,
         }
     }
 
@@ -3152,6 +3307,181 @@ mod tests {
                 .any(|t| t == p)),
             PathBuf::from(r"D:\out\x_2.mp4")
         );
+    }
+
+    fn stamp() -> Stamp {
+        Stamp {
+            year: 2026,
+            month: 12,
+            day: 19,
+            hour: 21,
+            minute: 4,
+            second: 9,
+        }
+    }
+
+    #[test]
+    fn every_field_is_filled_in_english_and_russian() {
+        let now = stamp();
+        let src = Path::new(r"D:\Игры\Lethal Company 2026-12-19.mkv");
+        let name = |t: &str| render_name(t, src, 62.0, 75.5, &now);
+        assert_eq!(name("{name}_cut"), "Lethal Company 2026-12-19_cut");
+        assert_eq!(name("{имя}_cut"), "Lethal Company 2026-12-19_cut");
+        assert_eq!(name("{name} {n}"), "Lethal Company 2026-12-19 1");
+        assert_eq!(name("{номер}"), "1");
+        assert_eq!(name("{date} {time}"), "2026-12-19 21-04-09");
+        assert_eq!(name("{дата} {время}"), "2026-12-19 21-04-09");
+        assert_eq!(name("{start}-{end}"), "01-02-01-15");
+        assert_eq!(name("{начало}_{конец}"), "01-02_01-15");
+        assert_eq!(name("{dur}"), "00-13");
+        assert_eq!(name("{длит}"), "00-13");
+        // A name typed without fields stays as typed.
+        assert_eq!(name("Финал"), "Финал");
+    }
+
+    #[test]
+    fn the_field_list_follows_the_language() {
+        crate::i18n::scoped(crate::i18n::Lang::Ru, || {
+            assert!(field_list(false).starts_with("{имя}, {номер}"));
+            assert!(field_list(true).starts_with("{name}, {n}"));
+        });
+        crate::i18n::scoped(crate::i18n::Lang::En, || {
+            assert_eq!(
+                field_list(false),
+                "{name}, {n}, {date}, {time}, {start}, {end}, {dur}"
+            );
+        });
+    }
+
+    #[test]
+    fn names_lose_what_windows_does_not_allow() {
+        let c = clean_name(r#"a\b/c:d*e?f"g<h>i|j"#).unwrap();
+        assert_eq!(c.name, "a_b_c_d_e_f_g_h_i_j");
+        assert!(c.changed);
+        let plain = clean_name("клип").unwrap();
+        assert!(!plain.changed);
+        // Spaces and dots at the end go; one of nothing is no name.
+        assert_eq!(clean_name("клип. . ").unwrap().name, "клип");
+        assert_eq!(clean_name("  ...  "), None);
+        assert_eq!(clean_name(""), None);
+        assert_eq!(clean_name("\u{7}").unwrap().name, "_");
+    }
+
+    #[test]
+    fn device_names_are_changed() {
+        for raw in ["CON", "con", "Nul", "COM1", "lpt9", "aux"] {
+            let c = clean_name(raw).unwrap();
+            assert_eq!(c.name, format!("{raw}_"), "{raw}");
+            assert!(c.changed);
+        }
+        assert_eq!(clean_name("con.part 2").unwrap().name, "con_.part 2");
+        // Only the whole word: these are ordinary names.
+        assert_eq!(clean_name("CONSOLE").unwrap().name, "CONSOLE");
+        assert_eq!(clean_name("COM10").unwrap().name, "COM10");
+        assert_eq!(clean_name("my con").unwrap().name, "my con");
+    }
+
+    #[test]
+    fn a_typed_extension_is_dropped() {
+        assert_eq!(clean_name("clip.mp4").unwrap().name, "clip");
+        assert_eq!(clean_name("clip.MKV").unwrap().name, "clip");
+        assert_eq!(clean_name("clip.webm").unwrap().name, "clip");
+        assert_eq!(clean_name("clip.gif").unwrap().name, "clip");
+        // Not every dot is an extension.
+        assert_eq!(clean_name("v1.2 final").unwrap().name, "v1.2 final");
+        assert_eq!(clean_name("clip.txt").unwrap().name, "clip.txt");
+        assert_eq!(clean_name(".mp4"), None);
+        let now = stamp();
+        let src = Path::new(r"D:\a.mkv");
+        assert_eq!(render_name("{name}.mp4", src, 0.0, 1.0, &now), "a");
+        assert_eq!(render_name(".mp4", src, 0.0, 1.0, &now), "a_cut");
+    }
+
+    #[test]
+    fn long_names_are_cut_to_fit_the_path() {
+        let dir = Path::new(r"D:\Нарезки\Игры");
+        let long = "я".repeat(400);
+        let short = fit_length(&long, dir, Container::Mp4);
+        let path = output_path_base(dir, &short, Container::Mp4, |_| false);
+        assert!(path.as_os_str().to_string_lossy().chars().count() <= MAX_PATH_CHARS);
+        // Room is left for a number.
+        let numbered = dir.join(format!("{short}_99.mp4"));
+        assert!(numbered.as_os_str().to_string_lossy().chars().count() <= MAX_PATH_CHARS);
+        assert_eq!(fit_length("клип", dir, Container::Mp4), "клип");
+        // A cut that ends in a space or a dot loses it.
+        let spaced = format!("{} b", "a".repeat(220));
+        let cut = fit_length(&spaced, dir, Container::Mp4);
+        assert!(!cut.ends_with([' ', '.']), "{cut:?}");
+        // A folder that leaves no room still gives a name.
+        let deep = PathBuf::from(format!(r"D:\{}", "п".repeat(300)));
+        assert_eq!(fit_length("клип", &deep, Container::Mp4), "к");
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        let dir = Path::new(r"D:\out");
+        let taken = [dir.join("клип.mp4"), dir.join("клип_2.mp4")];
+        let path = output_path_base(dir, "клип", Container::Mp4, |p| {
+            taken.contains(&p.to_path_buf())
+        });
+        assert_eq!(path, dir.join("клип_3.mp4"));
+        let path = output_path_base(dir, "клип", Container::WebM, |p| {
+            taken.contains(&p.to_path_buf())
+        });
+        assert_eq!(path, dir.join("клип.webm"), "another format, another file");
+    }
+
+    #[test]
+    fn several_fragments_are_numbered() {
+        let now = stamp();
+        let src = Path::new(r"D:\матч.mkv");
+        let names: Vec<String> = (1..=3)
+            .map(|n| render_fragment("{name}_cut", src, (0.0, 1.0), (n, 3), &now).name)
+            .collect();
+        assert_eq!(names, ["матч_cut_1", "матч_cut_2", "матч_cut_3"]);
+        // With {n} in the template it numbers them itself.
+        let names: Vec<String> = (1..=2)
+            .map(|n| render_fragment("{номер} {name}", src, (0.0, 1.0), (n, 2), &now).name)
+            .collect();
+        assert_eq!(names, ["1 матч", "2 матч"]);
+        // One fragment: no number.
+        assert_eq!(
+            render_fragment("{name}_cut", src, (0.0, 1.0), (1, 1), &now).name,
+            "матч_cut"
+        );
+        assert!(has_number_field("{n}") && has_number_field("{номер}"));
+        assert!(!has_number_field("{name}"));
+    }
+
+    #[test]
+    fn the_old_default_template_reads_the_same() {
+        let now = stamp();
+        let src = Path::new(r"D:\Lethal Company 2026-12-19.mp4");
+        assert_eq!(
+            render_name(crate::config::DEFAULT_NAME_TEMPLATE, src, 0.0, 1.0, &now),
+            "Lethal Company 2026-12-19_cut"
+        );
+        assert_eq!(
+            render_name("{имя}_cut", src, 0.0, 1.0, &now),
+            "Lethal Company 2026-12-19_cut"
+        );
+    }
+
+    #[test]
+    fn overwriting_replaces_the_file_of_that_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("клип.mp4"), b"old").unwrap();
+        let tmp = dir.path().join(".framecut-a.tmp");
+        std::fs::write(&tmp, b"new").unwrap();
+        let path = finish_file(&tmp, dir.path(), "клип", Container::Mp4, true).unwrap();
+        assert_eq!(path, dir.path().join("клип.mp4"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        // Without it the new file gets a number and the old one stays.
+        let tmp = dir.path().join(".framecut-b.tmp");
+        std::fs::write(&tmp, b"newer").unwrap();
+        let path = finish_file(&tmp, dir.path(), "клип", Container::Mp4, false).unwrap();
+        assert_eq!(path, dir.path().join("клип_2.mp4"));
+        assert_eq!(std::fs::read(dir.path().join("клип.mp4")).unwrap(), b"new");
     }
 
     #[test]

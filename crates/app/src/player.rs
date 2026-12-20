@@ -28,7 +28,7 @@ use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use framecut_core::config::HwDecode;
-use framecut_core::decode::{AudioPipe, Picture, VideoPipe};
+use framecut_core::decode::{AudioPipe, Out, Picture, VideoPipe};
 use framecut_core::i18n::t;
 use framecut_core::process::lock;
 use framecut_core::{CancelToken, FfTools, MediaInfo, mix, tr};
@@ -80,10 +80,41 @@ const REUSE_AHEAD: f64 = 1.0;
 const TRACE_GIVE_UP: Duration = Duration::from_secs(5);
 /// With «Цикл», the next round starts decoding this long before the end.
 const LOOP_AHEAD: f64 = 1.0;
-/// Above this speed playback is silent: the sound would only be chopped up.
-pub const MAX_SOUNDING_SPEED: f64 = framecut_core::speed::MAX;
-/// The most pictures a second shown, whatever the speed.
+/// The most pictures a second shown up to [`framecut_core::speed::MAX_SOUNDING`];
+/// above it half as many, so that decoding the whole file ten times as fast
+/// does not also carry sixty large pictures a second.
 const SHOWN_FPS: f64 = 60.0;
+const SHOWN_FPS_FAST: f64 = 30.0;
+/// The picture on screen is this far (in seconds of playback) behind the
+/// clock: playback is late. Pictures that come late are dropped (only the
+/// newest is shown), so nothing piles up; see also [`CATCH_UP_AFTER`].
+const LATE: f64 = 0.15;
+/// Late this long in a row, the picture decoder starts again ahead of the
+/// clock instead of decoding its way there: frames are skipped and the
+/// picture stays with the clock (and the sound).
+const CATCH_UP_AFTER: Duration = Duration::from_millis(600);
+/// A new decoder takes about this long (in seconds of playback) to its
+/// first picture: it starts that far ahead.
+const CATCH_UP_LEAD: f64 = 0.3;
+/// No more often than this.
+const CATCH_UP_EVERY: Duration = Duration::from_secs(1);
+
+/// Pictures a second of the file decoded for playback at `speed`: no more
+/// than the screen shows (at 2× every other one).
+fn decoded_fps(file_fps: f64, speed: f64) -> f64 {
+    let shown = if framecut_core::speed::sounds_at(speed) {
+        SHOWN_FPS
+    } else {
+        SHOWN_FPS_FAST
+    };
+    file_fps.min(shown / speed.max(1.0))
+}
+
+/// Whether the picture shown at `shown_at` (time in the file) is late at
+/// `position`, played `speed` times as fast.
+fn is_late(position: f64, shown_at: f64, speed: f64) -> bool {
+    (position - shown_at) / speed.max(1e-6) > LATE
+}
 
 /// Where playback stops, and where it goes on from with «Цикл».
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,9 +144,9 @@ fn device_frames(from: f64, until: f64, rate: u32, speed: f64) -> u64 {
     frames_between(from / speed, until / speed, rate)
 }
 
-/// Whether playback at `speed` has sound.
+/// Whether playback at `speed` has sound: up to 4×, the pitch kept.
 pub fn sounds_at(speed: f64) -> bool {
-    speed <= MAX_SOUNDING_SPEED + 1e-9
+    framecut_core::speed::sounds_at(speed)
 }
 
 #[derive(Default)]
@@ -533,10 +564,14 @@ struct Stamps {
 struct Session {
     id: u64,
     cancel: CancelToken,
+    /// The picture decoder's own: it is started again to catch up.
+    video_cancel: CancelToken,
     start: f64,
     /// How many seconds of the file a second of playback is.
     speed: f64,
-    size: (u32, u32),
+    out: Out,
+    /// Pictures a second of the file decoded.
+    fps: f64,
     frames: Arc<FrameQueue>,
     next: Option<(f64, Picture)>,
     video_done: bool,
@@ -552,11 +587,18 @@ struct Session {
     silent_played: f64,
     silent_since: Option<Instant>,
     stamps: Arc<Mutex<Stamps>>,
+    /// Time in the file of the picture shown last.
+    shown_at: f64,
+    /// Late since then (see [`LATE`]).
+    late_since: Option<Instant>,
+    /// When the decoder was last started again to catch up.
+    caught_up: Option<Instant>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.video_cancel.cancel();
         self.frames.close();
     }
 }
@@ -643,13 +685,16 @@ pub struct Tick {
     pub ended: bool,
     /// «Цикл» went round: playback carries on from [`Bounds::again`].
     pub wrapped: bool,
+    /// The picture is behind the clock (see [`LATE`]): decoding does not
+    /// keep up at this size and speed.
+    pub late: bool,
 }
 
 /// What the next round is decoded from.
 struct Source {
     tools: FfTools,
     info: Arc<MediaInfo>,
-    size: (u32, u32),
+    out: Out,
 }
 
 pub struct Player {
@@ -726,14 +771,14 @@ impl Player {
         tools: &FfTools,
         info: &Arc<MediaInfo>,
         t: f64,
-        size: (u32, u32),
+        out: Out,
         gains: &[f32],
     ) -> bool {
         let speed = self.speed;
         if let Some(session) = self
             .session
             .as_mut()
-            .filter(|s| !s.playing && s.size == size && s.speed == speed)
+            .filter(|s| !s.playing && s.out == out && s.speed == speed)
         {
             let ahead = t - session.paused_at;
             if ahead.abs() < 1e-6 {
@@ -748,7 +793,7 @@ impl Player {
         self.stop();
         self.went_round = false;
         trace!("player: preparing at {t:.3}");
-        let session = self.open_session(tools, info, t, size, gains, false);
+        let session = self.open_session(tools, info, t, out, gains, false);
         self.session = Some(session);
         false
     }
@@ -776,6 +821,8 @@ impl Player {
             None => session.silent_played += (t - from) / session.speed,
         }
         session.paused_at = t;
+        session.shown_at = t;
+        session.late_since = None;
     }
 
     /// Starts decoding at `t`, paused. `standby`: as the next round of
@@ -785,7 +832,7 @@ impl Player {
         tools: &FfTools,
         info: &Arc<MediaInfo>,
         t: f64,
-        size: (u32, u32),
+        out: Out,
         gains: &[f32],
         standby: bool,
     ) -> Session {
@@ -832,30 +879,29 @@ impl Player {
             });
         }
 
-        // No more pictures than the screen shows: at 2× every other one.
-        let fps = info.video.fps().min(SHOWN_FPS / speed.max(1.0));
-        let frames = FrameQueue::new(video_queue(size), fps);
-        {
-            let video = VideoJob {
-                tools: tools.clone(),
-                info: info.clone(),
+        let fps = decoded_fps(info.video.fps(), speed);
+        let video_cancel = CancelToken::new();
+        let frames = start_video(
+            VideoStart {
+                tools,
+                info,
                 start: t,
-                size,
+                out,
                 fps,
                 mode: self.hw_decode,
-                cancel: cancel.clone(),
-                frames: frames.clone(),
-                stamps: stamps.clone(),
-            };
-            std::thread::spawn(move || video.run());
-        }
+            },
+            &video_cancel,
+            &stamps,
+        );
 
         Session {
             id,
             cancel,
+            video_cancel,
             start: t,
             speed,
-            size,
+            out,
+            fps,
             frames,
             next: None,
             video_done: false,
@@ -866,6 +912,9 @@ impl Player {
             silent_played: 0.0,
             silent_since: None,
             stamps,
+            shown_at: t,
+            late_since: None,
+            caught_up: None,
         }
     }
 
@@ -877,18 +926,18 @@ impl Player {
         tools: &FfTools,
         info: &Arc<MediaInfo>,
         t: f64,
-        size: (u32, u32),
+        out: Out,
         gains: &[f32],
         bounds: Option<Bounds>,
     ) {
         let clicked = Instant::now();
         trace!("player: play at {t:.3}");
         self.flush_trace();
-        let reused = self.prepare(tools, info, t, size, gains);
+        let reused = self.prepare(tools, info, t, out, gains);
         self.source = Some(Source {
             tools: tools.clone(),
             info: info.clone(),
-            size,
+            out,
         });
         self.set_bounds(bounds);
         self.apply_limits();
@@ -964,6 +1013,8 @@ impl Player {
         session.playing = false;
         session.waiting = None;
         session.paused_at = position;
+        session.shown_at = position;
+        session.late_since = None;
         if let Some(since) = session.silent_since.take() {
             session.silent_played += since.elapsed().as_secs_f64();
         }
@@ -1038,6 +1089,7 @@ impl Player {
             return;
         };
         standby.cancel.cancel();
+        standby.video_cancel.cancel();
         if let Some(audio) = &self.audio {
             let mut st = lock(&audio.state);
             if st.next.as_ref().is_some_and(|n| n.session == standby.id) {
@@ -1068,6 +1120,7 @@ impl Player {
         trace!("player: again from {:.3}", next.start);
         if let Some(old) = self.session.take() {
             old.cancel.cancel();
+            old.video_cancel.cancel();
         }
         next.playing = true;
         self.session = Some(next);
@@ -1086,7 +1139,7 @@ impl Player {
             return;
         };
         trace!("player: next round ready at {again:.3}");
-        let standby = self.open_session(&source.tools, &source.info, again, source.size, &[], true);
+        let standby = self.open_session(&source.tools, &source.info, again, source.out, &[], true);
         self.standby = Some(standby);
         self.source = Some(source);
         self.apply_limits();
@@ -1178,6 +1231,7 @@ impl Player {
                     picture_at: session.paused_at,
                     ended: false,
                     wrapped,
+                    late: false,
                 });
             }
             session.waiting = None;
@@ -1196,6 +1250,7 @@ impl Player {
                     picture_at: session.paused_at,
                     ended: false,
                     wrapped,
+                    late: false,
                 });
             }
             session.silent_since = Some(Instant::now());
@@ -1215,6 +1270,7 @@ impl Player {
                 picture_at: start,
                 ended: false,
                 wrapped: true,
+                late: false,
             });
         }
         self.keep_standby(position, until);
@@ -1236,6 +1292,55 @@ impl Player {
                 p
             });
             Self::pull(session);
+        }
+        if picture.is_some() {
+            session.shown_at = picture_at;
+        }
+        let late = !session.video_done
+            && position < until - 0.0005
+            && is_late(position, session.shown_at, session.speed);
+        let now = Instant::now();
+        session.late_since = if late {
+            Some(session.late_since.unwrap_or(now))
+        } else {
+            None
+        };
+        let catch_up = session
+            .late_since
+            .is_some_and(|since| now.duration_since(since) >= CATCH_UP_AFTER)
+            && session
+                .caught_up
+                .is_none_or(|at| now.duration_since(at) >= CATCH_UP_EVERY);
+        if catch_up && let Some(source) = &self.source {
+            let at = (position + CATCH_UP_LEAD * session.speed).min(until);
+            trace!(
+                "player: {:.2} s behind, the picture goes on from {at:.3}",
+                position - session.shown_at
+            );
+            crate::perf::log(format_args!(
+                "playback late by {:.0} ms at {:.1}x: frames skipped, decoding again from {at:.3}",
+                (position - session.shown_at) / session.speed * 1000.0,
+                session.speed
+            ));
+            session.video_cancel.cancel();
+            session.frames.close();
+            session.video_cancel = CancelToken::new();
+            session.frames = start_video(
+                VideoStart {
+                    tools: &source.tools,
+                    info: &source.info,
+                    start: at,
+                    out: session.out,
+                    fps: session.fps,
+                    mode: self.hw_decode,
+                },
+                &session.video_cancel,
+                &session.stamps,
+            );
+            session.next = None;
+            session.video_done = false;
+            session.caught_up = Some(now);
+            session.late_since = None;
         }
 
         let (audio_done, cut_heard) = match (session.has_audio, audio) {
@@ -1260,16 +1365,50 @@ impl Player {
             picture_at,
             ended,
             wrapped,
+            late,
         })
     }
 }
 
 /// A session's pictures: one ffmpeg from `start` on, into `frames`.
+/// What a picture decoder is started with.
+struct VideoStart<'a> {
+    tools: &'a FfTools,
+    info: &'a Arc<MediaInfo>,
+    start: f64,
+    out: Out,
+    fps: f64,
+    mode: HwDecode,
+}
+
+/// Starts decoding pictures from `job.start` on, in the background; returns
+/// the queue they come into.
+fn start_video(
+    job: VideoStart,
+    cancel: &CancelToken,
+    stamps: &Arc<Mutex<Stamps>>,
+) -> Arc<FrameQueue> {
+    let frames = FrameQueue::new(video_queue(job.out.size), job.fps);
+    let video = VideoJob {
+        tools: job.tools.clone(),
+        info: job.info.clone(),
+        start: job.start,
+        out: job.out,
+        fps: job.fps,
+        mode: job.mode,
+        cancel: cancel.clone(),
+        frames: frames.clone(),
+        stamps: stamps.clone(),
+    };
+    std::thread::spawn(move || video.run());
+    frames
+}
+
 struct VideoJob {
     tools: FfTools,
     info: Arc<MediaInfo>,
     start: f64,
-    size: (u32, u32),
+    out: Out,
     fps: f64,
     mode: HwDecode,
     cancel: CancelToken,
@@ -1292,7 +1431,7 @@ impl VideoJob {
             &self.tools,
             &self.info,
             self.start,
-            self.size,
+            self.out,
             self.fps,
             card,
             &self.cancel,
@@ -1346,7 +1485,7 @@ impl VideoJob {
                 &self.tools,
                 &self.info,
                 self.start,
-                self.size,
+                self.out,
                 self.fps,
             );
         }
@@ -1590,6 +1729,27 @@ mod tests {
             "4× sounds: a chain of atempo keeps the pitch"
         );
         assert!(!sounds_at(8.0));
+        assert!(!sounds_at(10.0), "silent above 4×");
+    }
+
+    #[test]
+    fn fast_playback_decodes_no_more_than_the_screen_shows() {
+        assert_eq!(decoded_fps(30.0, 1.0), 30.0);
+        assert_eq!(decoded_fps(60.0, 2.0), 30.0);
+        assert_eq!(decoded_fps(60.0, 4.0), 15.0);
+        // Silent above 4×: thirty pictures a second of playback.
+        assert_eq!(decoded_fps(60.0, 10.0), 3.0);
+        assert_eq!(decoded_fps(24.0, 0.25), 24.0);
+    }
+
+    #[test]
+    fn a_picture_far_behind_the_clock_is_late() {
+        assert!(!is_late(10.0, 10.0, 1.0));
+        assert!(!is_late(10.1, 10.0, 1.0));
+        assert!(is_late(10.2, 10.0, 1.0));
+        // At 10× the same seconds of the file are a tenth of the wait.
+        assert!(!is_late(11.0, 10.0, 10.0));
+        assert!(is_late(12.0, 10.0, 10.0));
     }
 
     fn picture() -> Picture {

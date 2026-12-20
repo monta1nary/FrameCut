@@ -61,6 +61,31 @@ pub(super) struct TrashAsk {
     pub from: TrashFrom,
 }
 
+/// «Спрашивать имя перед экспортом»: the name typed, «Перезаписать», and
+/// whether «Перезаписать» was pressed once already (the second press replaces).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct NameAsk {
+    pub text: String,
+    /// The name it opened with: typing nothing else keeps the template.
+    pub offered: String,
+    pub overwrite: bool,
+    pub sure: bool,
+    /// Just opened: the field takes the keyboard with its text selected.
+    pub fresh: bool,
+}
+
+impl NameAsk {
+    pub fn new(name: String) -> Self {
+        Self {
+            text: name.clone(),
+            offered: name,
+            overwrite: false,
+            sure: false,
+            fresh: true,
+        }
+    }
+}
+
 /// The widest card; a narrower window gets 90 % of its width.
 const CARD_W: f32 = 440.0;
 const CARD_PAD: f32 = 24.0;
@@ -262,6 +287,7 @@ impl App {
             || self.copy_report.is_some()
             || self.done_notice.is_some()
             || !self.trash_asks.is_empty()
+            || self.name_ask.is_some()
             || self.info_open
             || self.updater.wants_card()
             || self.updater.notes_up
@@ -330,6 +356,154 @@ impl App {
         }
     }
 
+    /// «Имя файла» before the export: the name (its text selected), the
+    /// extension and the folder, what it will be saved as, «Перезаписать»
+    /// when a file of that name exists (pressed twice to replace it),
+    /// «Экспортировать» (Enter) and «Отмена» (Esc).
+    pub(super) fn name_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut ask) = self.name_ask.take() else {
+            return;
+        };
+        let Some(doc) = &self.doc else { return };
+        let settings = self.export_settings(doc);
+        let container = export::container_for(&doc.media.info, &settings);
+        let ext = format!(".{}", container.extension());
+        let dir = self.config.usable_export_dir().map(Path::to_path_buf);
+        let typed = (!ask.text.trim().is_empty()).then_some(ask.text.as_str());
+        let plan = self.planned_name(doc, typed, dir.as_deref(), container);
+        let plain = dir.as_ref().map(|d| d.join(format!("{}{ext}", plan.name)));
+        let exists = plain.as_ref().is_some_and(|p| p.exists());
+        let target = match (&dir, exists && ask.overwrite) {
+            (Some(_), true) => plain.clone().unwrap_or_default(),
+            (Some(d), false) => export::output_path_base(d, &plan.name, container, Path::exists),
+            (None, _) => PathBuf::from(format!("{}{ext}", plan.name)),
+        };
+        let target_name = file_name(&target);
+        let field_id = egui::Id::unique("export-name-ask");
+        let mut answer = None;
+        card_sized(ctx, "name-ask", CARD_W + 40.0, |ui, w| {
+            title(ui, t("name_ask.title"));
+            let field = widgets::text_field(
+                ui,
+                &mut ask.text,
+                w,
+                widgets::Field {
+                    suffix: &ext,
+                    focus: ask.fresh,
+                    id: Some(field_id),
+                    hint: &ask.offered,
+                    error: plan.changed,
+                    ..widgets::Field::default()
+                },
+            );
+            if ask.fresh {
+                // All of the name selected: typing replaces it.
+                let mut state =
+                    egui::text_edit::TextEditState::load(ui.ctx(), field.id).unwrap_or_default();
+                let end = egui::text::CCursor::new(ask.text.chars().count());
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        end,
+                    )));
+                state.store(ui.ctx(), field.id);
+                ask.fresh = false;
+            }
+            if field.changed() {
+                ask.sure = false;
+            }
+            if let Some(d) = &dir {
+                let folder = d.display().to_string();
+                file_line(ui, &tr!("name_ask.folder", dir = folder), &folder, w);
+            }
+            if plan.changed {
+                widgets::hint(ui, t("panels.bad_chars"));
+            }
+            widgets::hint(
+                ui,
+                &tr!("panels.name_fields", fields = export::field_list(false)),
+            );
+            widgets::text(
+                ui,
+                tr!("panels.saved_as", file = target_name),
+                theme::font(theme::SIZE_CAPTION),
+                MUTED,
+            );
+            if exists {
+                ui.add_space(2.0);
+                widgets::text(
+                    ui,
+                    t("name_ask.exists"),
+                    theme::font(theme::SIZE_CAPTION),
+                    theme::ACC,
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if widgets::toggle(ui, &mut ask.overwrite, t("name_ask.overwrite")).changed() {
+                        ask.sure = false;
+                    }
+                    widgets::text(
+                        ui,
+                        t("name_ask.overwrite"),
+                        theme::font(theme::SIZE_BODY),
+                        TEXT,
+                    );
+                })
+                .response
+                .on_hover_text(t("name_ask.overwrite_hint"));
+                if ask.overwrite && ask.sure {
+                    widgets::text(
+                        ui,
+                        tr!("name_ask.sure", file = target_name),
+                        theme::font(theme::SIZE_CAPTION),
+                        theme::ACC,
+                    );
+                }
+            }
+            let replace = exists && ask.overwrite;
+            buttons(ui, w, |ui| {
+                let label = if replace {
+                    t("name_ask.replace")
+                } else {
+                    t("name_ask.export")
+                };
+                let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                if main_button(ui, label).on_hover_text("Enter").clicked() || enter {
+                    answer = Some(true);
+                }
+                if widgets::secondary_button(ui, t("common.cancel"))
+                    .on_hover_text("Esc")
+                    .clicked()
+                {
+                    answer = Some(false);
+                }
+            });
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                answer = Some(false);
+            }
+        });
+        match answer {
+            None => self.name_ask = Some(ask),
+            Some(false) => {}
+            // Replacing a file is asked twice: the first press only warns.
+            Some(true) if exists && ask.overwrite && !ask.sure => {
+                ask.sure = true;
+                self.name_ask = Some(ask);
+            }
+            Some(true) => {
+                let text = ask.text.trim().to_string();
+                // A name of its own is kept for the next exports, as the
+                // panel's field does; the one offered leaves the template.
+                if !text.is_empty() && text != ask.offered {
+                    self.config.export_name = Some(text.clone());
+                }
+                let name = if text.is_empty() { ask.offered } else { text };
+                self.export_named(ctx, Some((name, exists && ask.overwrite)));
+            }
+        }
+    }
+
     /// What became of the source, under a result.
     fn trash_line(ui: &mut Ui, note: Option<&String>) {
         if let Some(note) = note {
@@ -353,6 +527,10 @@ impl App {
         let mut keep_oversized = None;
         let mut confirm = self.cancel_confirm;
         match &self.export {
+            ExportState::Idle if self.name_ask.is_some() => {
+                self.name_dialog(ctx);
+                return;
+            }
             ExportState::Idle => {
                 confirm = false;
                 // The question about the source first; the result after it.

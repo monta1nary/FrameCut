@@ -37,7 +37,7 @@ use framecut_core::timefmt::{tick_label, timecode};
 use framecut_core::{
     CancelToken, FfTools, MediaInfo, browse, clipboard, probe, sizefit, timing, tr, trash, trn,
 };
-use framecut_core::{applog, cache, shellmenu, update};
+use framecut_core::{applog, cache, preview, shellmenu, update};
 
 use crate::jobs::{self, Jobs};
 use crate::keys;
@@ -46,8 +46,9 @@ use crate::{APP_NAME, JOBS_SIZE, Mode};
 use crate::anim;
 use crate::browser::{self, Browser, DraggedVideo};
 use crate::listthumbs::ListThumbs;
-use crate::media::{FrameRequest, Media};
+use crate::media::{self, FrameRequest, Media};
 use crate::player::{self, Bounds, Player};
+use crate::probecache;
 use crate::taskbar::Taskbar;
 use crate::theme::{self, MUTED, TEXT};
 use crate::timeline::{self, Timeline};
@@ -55,13 +56,6 @@ use crate::trace::trace;
 use crate::watch::Watch;
 use crate::widgets;
 
-/// Largest preview picture for stills, and for playback (decoding must keep up).
-/// Below that the picture is decoded as large as the preview shows it, in
-/// the screen's pixels.
-const STILL_BOX: (u32, u32) = (3840, 3840);
-/// Pictures while playing: as large as shown, at most this many pixels
-/// (1920×1080, either way round), so that decoding keeps up.
-const PLAY_PIXELS: u64 = 1920 * 1080;
 /// How long the playhead must rest while the mouse still holds it before
 /// the exact frame is decoded instead of the nearest keyframe.
 const SCRUB_REST: std::time::Duration = std::time::Duration::from_millis(200);
@@ -162,6 +156,10 @@ struct Doc {
     /// Where the playhead last stopped while dragged, and since when: after
     /// [`SCRUB_REST`] there the exact frame is decoded.
     rest: (i64, Instant),
+    /// «Качество предпросмотра» the pictures kept were decoded with.
+    quality: config::PreviewQuality,
+    /// Where «Авто» stands while playing.
+    auto: preview::AutoQuality,
 }
 
 /// What is kept of a file left for another one in this run.
@@ -206,8 +204,6 @@ impl Kept {
 /// holding ← or dragging only shows pictures, without sound.
 const RESUME_AFTER: std::time::Duration = std::time::Duration::from_millis(120);
 
-/// L and J go faster with every press up to this.
-const SHUTTLE_MAX: f64 = 4.0;
 /// Backward at 1× the stills are this far apart (beyond that, keyframes).
 const REVERSE_GRID: f64 = 0.25;
 
@@ -219,9 +215,10 @@ struct Shuttle {
     last: Instant,
 }
 
-/// The next speed of L or J: 1×, 2×, 4×, and 4× stays.
+/// The next speed of L or J: the next step of the speed scale
+/// (1×, 1,5×, 2×, 4×, 10×), and 10× stays.
 fn faster(speed: f64) -> f64 {
-    (speed * 2.0).min(SHUTTLE_MAX)
+    framecut_core::speed::step_up(speed)
 }
 
 /// Where playback stops (or goes round with «Цикл»).
@@ -265,22 +262,6 @@ fn play_start(
         PlayStart::Playhead if cursor < duration - frame - 1e-6 => (cursor, PlayTo::FileEnd),
         PlayStart::Playhead => (sel.0, PlayTo::CutEnd),
     }
-}
-
-/// The playback size for a preview of `shown` pixels: the same, brought
-/// down to at most [`PLAY_PIXELS`] with its proportions.
-fn play_size_in(info: &MediaInfo, shown: (u32, u32)) -> (u32, u32) {
-    let (w, h) = decode::fit_size(info, shown.0.max(2), shown.1.max(2));
-    let pixels = u64::from(w) * u64::from(h);
-    if pixels <= PLAY_PIXELS {
-        return (w, h);
-    }
-    let k = (PLAY_PIXELS as f64 / pixels as f64).sqrt();
-    decode::fit_size(
-        info,
-        (f64::from(w) * k).floor() as u32,
-        (f64::from(h) * k).floor() as u32,
-    )
 }
 
 /// Where playback stops when it goes on from `t` after the playhead was
@@ -333,15 +314,23 @@ impl Doc {
         }
     }
 
-    /// The size pictures are decoded at while playing: as the preview shows
-    /// them, no more than [`PLAY_PIXELS`] (decoding must keep up).
-    fn play_size(&self) -> (u32, u32) {
-        let (w, h) = if self.still_size == (0, 0) {
+    /// The preview area in the screen's pixels, as far as it is known.
+    fn area(&self) -> (u32, u32) {
+        if self.still_size == (0, 0) {
             (1920, 1920)
         } else {
             self.still_size
-        };
-        play_size_in(&self.media.info, (w, h))
+        }
+    }
+
+    /// How pictures are decoded while playing: see [`preview::play_out`].
+    fn play_out(&self) -> decode::Out {
+        preview::play_out(self.quality, self.auto.step, &self.media.info, self.area())
+    }
+
+    /// How the picture on pause is decoded: see [`preview::still_out`].
+    fn still_out(&self) -> decode::Out {
+        preview::still_out(self.quality, &self.media.info, self.area())
     }
 
     /// Where the playback under way stops, and with «Цикл» where it goes on
@@ -373,6 +362,18 @@ impl Doc {
             None => self.texture = Some(ctx.load_texture("preview", image, TextureOptions::LINEAR)),
         }
     }
+}
+
+/// A file chosen and being probed.
+struct Opening {
+    path: PathBuf,
+    /// The answer with the number of the file it is about (see
+    /// [`probecache::Openings`]): one about another file is dropped.
+    rx: mpsc::Receiver<(u64, anyhow::Result<MediaInfo>)>,
+    /// When it was chosen: the performance log counts from here.
+    requested: Instant,
+    /// Its version on disk, to keep ffprobe's answer for this run.
+    key: Option<probecache::FileKey>,
 }
 
 enum ExportState {
@@ -710,7 +711,12 @@ pub struct App {
     encoder_override: Option<EncoderChoice>,
     /// «Подробнее» about video card encoding is open in the settings.
     encoder_info_open: bool,
-    opening: Option<(PathBuf, mpsc::Receiver<anyhow::Result<MediaInfo>>)>,
+    /// The file being probed; see [`Opening`].
+    opening: Option<Opening>,
+    /// The files chosen, numbered: another choice cancels the one before.
+    openings: probecache::Openings,
+    /// ffprobe's answers of this run.
+    probed: probecache::ProbeCache,
     error: Option<String>,
     doc: Option<Doc>,
     player: Player,
@@ -766,6 +772,9 @@ pub struct App {
     siblings: Vec<framecut_core::siblings::Sibling>,
     /// The order they were read in: read again when the setting changes.
     siblings_order: framecut_core::siblings::Order,
+    /// The folder being read for them in the background (see
+    /// [`App::read_siblings_later`]).
+    siblings_rx: Option<mpsc::Receiver<Vec<framecut_core::siblings::Sibling>>>,
     /// What was chosen in each file opened in this run (the cut, the
     /// playhead, the tracks): coming back to a file finds it as it was left.
     kept: std::collections::HashMap<PathBuf, Kept>,
@@ -810,6 +819,10 @@ pub struct App {
     trash_asks: VecDeque<dialog::TrashAsk>,
     /// «Больше не спрашивать» is ticked in the question shown.
     trash_dont_ask: bool,
+    /// «Спрашивать имя перед экспортом»: the window asking for the name.
+    name_ask: Option<dialog::NameAsk>,
+    /// The export panel's «Имя файла» as shown or being typed.
+    name_edit: String,
     /// What became of the last export's source, for its result card.
     trash_note: Option<String>,
     /// The compact window's next step waits for the trash question: the saved file.
@@ -943,9 +956,16 @@ impl App {
         migrated: bool,
     ) -> Self {
         trace!("ui: window created");
-        crate::perf::log("window created");
+        crate::perf::log(format_args!(
+            "startup: window_created at {:.0} ms",
+            crate::perf::since_start() * 1000.0
+        ));
         let ctx = cc.egui_ctx.clone();
         theme::apply(&ctx);
+        crate::perf::log(format_args!(
+            "startup: fonts_loaded at {:.0} ms (Onest, 3 weights, once)",
+            crate::perf::since_start() * 1000.0
+        ));
         export::set_load(config.export_low_priority, config.export_threads);
         let config_path = config::default_path();
         let tools = FfTools::locate();
@@ -1006,6 +1026,8 @@ impl App {
             log_open: false,
             trash_asks: VecDeque::new(),
             trash_dont_ask: false,
+            name_ask: None,
+            name_edit: String::new(),
             trash_note: None,
             after_trash: None,
             speed: 1.0,
@@ -1053,6 +1075,7 @@ impl App {
             recording_held: None,
             time_entry: None,
             siblings: Vec::new(),
+            siblings_rx: None,
             siblings_order: Default::default(),
             kept: std::collections::HashMap::new(),
             bind_conflict: None,
@@ -1080,6 +1103,8 @@ impl App {
             encoder_override: None,
             encoder_info_open: false,
             opening: None,
+            openings: probecache::Openings::default(),
+            probed: probecache::ProbeCache::default(),
             error: None,
             doc: None,
             player: Player::new(),
@@ -1335,6 +1360,8 @@ impl App {
                 self.player.stop();
                 self.doc = None;
                 self.opening = None;
+                // A file still being probed is given up.
+                let _ = self.openings.next();
                 self.queue.clear();
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
                 self.send_min_size(ctx);
@@ -1354,16 +1381,51 @@ impl App {
         }
     }
 
+    /// Opens `path`: ffprobe in the background (or its answer from earlier
+    /// in this run), the window goes on. A file chosen before that is still
+    /// being probed is given up, its ffprobe ended.
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
         let Ok(tools) = &self.tools else { return };
+        let requested = Instant::now();
+        crate::perf::log(format_args!("open: open_requested {}", path.display()));
         self.error = None;
+        let (generation, cancel) = self.openings.next();
         let (tx, rx) = mpsc::channel();
-        let (tools, p, ctx2) = (tools.clone(), path.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(probe::probe(&tools, &p, &CancelToken::new()));
-            ctx2.request_repaint();
+        let key = probecache::FileKey::of(&path);
+        if let Some(info) = key.as_ref().and_then(|k| self.probed.get(k)) {
+            crate::perf::log("open: probe_done in 0 ms (mode: memory, cache_hits 1)");
+            let _ = tx.send((generation, Ok(info.clone())));
+            ctx.request_repaint();
+        } else {
+            let (tools, p, ctx2) = (tools.clone(), path.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                crate::perf::log("open: probe_started");
+                let started = Instant::now();
+                let result = probe::probe(&tools, &p, &cancel);
+                if cancel.is_cancelled() {
+                    crate::perf::log("open: probe cancelled, another file was chosen");
+                    return;
+                }
+                crate::perf::log(format_args!(
+                    "open: probe_done in {:.0} ms (mode: {}, cache_misses 1)",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    match &result {
+                        Ok(info) if info.duration_from_packets =>
+                            "streams+format, length from packets",
+                        Ok(_) => "streams+format",
+                        Err(_) => "failed",
+                    }
+                ));
+                let _ = tx.send((generation, result));
+                ctx2.request_repaint();
+            });
+        }
+        self.opening = Some(Opening {
+            path,
+            rx,
+            requested,
+            key,
         });
-        self.opening = Some((path, rx));
     }
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
@@ -1385,12 +1447,33 @@ impl App {
     }
 
     fn poll_opening(&mut self, ctx: &egui::Context) {
-        let Some((path, rx)) = &self.opening else {
+        let Some(opening) = &self.opening else {
             return;
         };
-        let Ok(result) = rx.try_recv() else { return };
-        let path = path.clone();
-        self.opening = None;
+        let (generation, result) = match opening.rx.try_recv() {
+            Ok(answer) => answer,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.opening = None;
+                return;
+            }
+        };
+        let Some(Opening {
+            path,
+            requested,
+            key,
+            ..
+        }) = self.opening.take()
+        else {
+            return;
+        };
+        if !self.openings.is_current(generation) {
+            return;
+        }
+        self.openings.settle();
+        if let (Some(key), Ok(info)) = (key, &result) {
+            self.probed.insert(key, info.clone());
+        }
         let result = result.map_err(|e| e.to_string());
         let (Ok(tools), Ok(info)) = (&self.tools, &result) else {
             // ffprobe's own words say the most: an unfinished MP4, a codec it
@@ -1432,7 +1515,7 @@ impl App {
         // A file is open: the first-start hint has done its job for this run.
         self.onboarding_hidden = true;
         self.doc = Some(Doc {
-            media: Media::new(tools, info, ctx, cache_limit(&self.config)),
+            media: Media::new(tools, info, ctx, cache_limit(&self.config), requested),
             tracks,
             cursor: 0.0,
             sel: (0.0, duration),
@@ -1450,6 +1533,8 @@ impl App {
             reverse: None,
             resume: None,
             rest: (-1, Instant::now()),
+            quality: self.config.preview_quality,
+            auto: preview::AutoQuality::default(),
         });
         // Opened before in this run: the cut, the playhead and the tracks as
         // they were left.
@@ -1464,7 +1549,7 @@ impl App {
             doc.tracks = kept.tracks;
             doc.timeline.follow(doc.cursor);
         }
-        self.read_siblings();
+        self.read_siblings_later(ctx);
         // Every file starts at 1×.
         self.speed = 1.0;
         self.shuttle = None;
@@ -1480,6 +1565,43 @@ impl App {
             .and_then(|d| d.media.info.path.parent().map(Path::to_path_buf))
             .map(|dir| framecut_core::siblings::list(&dir, self.config.file_order))
             .unwrap_or_default();
+    }
+
+    /// [`Self::read_siblings`] in the background: opening a file does not
+    /// wait for its folder to be read.
+    fn read_siblings_later(&mut self, ctx: &egui::Context) {
+        self.siblings_order = self.config.file_order;
+        let Some(dir) = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.media.info.path.parent().map(Path::to_path_buf))
+        else {
+            self.siblings.clear();
+            self.siblings_rx = None;
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let (order, ctx) = (self.config.file_order, ctx.clone());
+        let _ = std::thread::Builder::new()
+            .name("siblings".into())
+            .spawn(move || {
+                let _ = tx.send(framecut_core::siblings::list(&dir, order));
+                ctx.request_repaint();
+            });
+        self.siblings_rx = Some(rx);
+    }
+
+    /// Takes the folder read by [`Self::read_siblings_later`] once it is there.
+    fn poll_siblings(&mut self) {
+        let Some(rx) = &self.siblings_rx else { return };
+        match rx.try_recv() {
+            Ok(list) => {
+                self.siblings = list;
+                self.siblings_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.siblings_rx = None,
+        }
     }
 
     /// The videos before and after the open one in its folder, as last read.
@@ -1498,6 +1620,7 @@ impl App {
         if self.opening.is_some() {
             return;
         }
+        self.siblings_rx = None;
         self.read_siblings();
         let (before, after) = self.neighbours();
         if let Some(path) = if forward { after } else { before } {
@@ -1600,7 +1723,7 @@ impl App {
         self.shuttle.filter(|s| !s.forward).map(|s| s.speed)
     }
 
-    /// The slider or the field: 0.1×–4×. Playing goes on at once at the new speed.
+    /// The slider or the field: 0.1×–10×. Playing goes on at once at the new speed.
     pub(super) fn set_speed(&mut self, speed: f64) {
         self.speed = framecut_core::speed::fit(speed);
         self.stop_shuttle();
@@ -1623,6 +1746,12 @@ impl App {
             return;
         }
         self.player.set_speed(speed);
+        self.replay();
+    }
+
+    /// Playback under way goes on where it stands with a new decoder: at
+    /// the player's speed and the preview's size and quality as they are now.
+    fn replay(&mut self) {
         if !self.player.is_playing() {
             return;
         }
@@ -1632,13 +1761,36 @@ impl App {
             doc.cursor = t.min(doc.media.info.duration);
         }
         let info = doc.media.info.clone();
-        let size = doc.play_size();
+        let out = doc.play_out();
         let bounds = doc.bounds(self.config.loop_playback, self.config.play_selection);
         self.player
-            .play(tools, &info, doc.cursor, size, &doc.gains(), Some(bounds));
+            .play(tools, &info, doc.cursor, out, &doc.gains(), Some(bounds));
     }
 
-    /// L: forward, faster with each press while it plays (1×, 2×, 4×).
+    /// «Качество предпросмотра» changed, or «Авто» stepped: the pictures
+    /// kept are of the old size and go; the one at the cursor is decoded
+    /// again, and playback under way goes on there at the new size.
+    fn follow_preview_quality(&mut self) {
+        let quality = self.config.preview_quality;
+        let playing = self.player.is_playing();
+        let Some(doc) = &mut self.doc else { return };
+        if doc.quality == quality {
+            return;
+        }
+        trace!("ui: preview quality {:?} -> {quality:?}", doc.quality);
+        doc.quality = quality;
+        doc.auto = preview::AutoQuality::default();
+        doc.pictures.clear();
+        if !playing {
+            doc.requested = None;
+            doc.shown = None;
+        }
+        self.replay();
+    }
+
+    /// L: forward, one step of the speed scale faster with each press while
+    /// it plays (1×, 1,5×, 2×, 4×, 10×); playing at the slider's speed, the
+    /// step above it.
     fn shuttle_forward(&mut self) {
         if let Some(doc) = &mut self.doc
             && doc.resume.take().is_some()
@@ -1649,6 +1801,7 @@ impl App {
         }
         let speed = match self.shuttle {
             Some(s) if s.forward && self.player.is_playing() => faster(s.speed),
+            None if self.player.is_playing() => faster(self.speed),
             _ => 1.0,
         };
         if let Some(doc) = &mut self.doc {
@@ -1745,9 +1898,10 @@ impl App {
             let key = lock(&doc.media.index)
                 .frame_at(doc.cursor)
                 .map_or(ms(doc.cursor), ms);
+            let still = doc.still_out().size;
             let full = doc.texture.as_ref().is_some_and(|t| {
                 let [w, h] = t.resolution();
-                (w as u32, h as u32) == doc.still_size
+                (w as u32, h as u32) == still
             });
             doc.shown = full.then_some((key, Seek::Exact));
             doc.requested = doc.shown;
@@ -1768,10 +1922,10 @@ impl App {
         doc.play_to = to;
         doc.override_time = None;
         doc.timeline.follow(from);
-        let size = doc.play_size();
+        let out = doc.play_out();
         let bounds = doc.bounds(self.config.loop_playback, self.config.play_selection);
         self.player
-            .play(tools, &info, from, size, &doc.gains(), Some(bounds));
+            .play(tools, &info, from, out, &doc.gains(), Some(bounds));
     }
 
     /// Playback from `t`, where the playhead was moved to while playing: it
@@ -1790,11 +1944,11 @@ impl App {
         );
         doc.override_time = None;
         doc.timeline.follow(t);
-        let size = doc.play_size();
+        let out = doc.play_out();
         let bounds = doc.bounds(self.config.loop_playback, self.config.play_selection);
         self.player.stop();
         self.player
-            .play(tools, &info, t, size, &doc.gains(), Some(bounds));
+            .play(tools, &info, t, out, &doc.gains(), Some(bounds));
     }
 
     /// Playback that was under way when the playhead moved goes on from
@@ -1852,8 +2006,15 @@ impl App {
             ctx.request_repaint_after(left);
             return;
         }
-        let size = doc.play_size();
-        let _kept = self.player.prepare(tools, info, from, size, &doc.gains());
+        // The decoder kept warm for Play starts after the first picture, so
+        // as not to hold it up (at most [`media::AFTER_FIRST_FRAME`] later).
+        let waited = doc.media.opened.elapsed();
+        if !doc.media.first_frame.is_open() && waited < media::AFTER_FIRST_FRAME {
+            ctx.request_repaint_after(media::AFTER_FIRST_FRAME - waited);
+            return;
+        }
+        let out = doc.play_out();
+        let _kept = self.player.prepare(tools, info, from, out, &doc.gains());
     }
 
     fn set_in(&mut self) {
@@ -2067,6 +2228,7 @@ impl App {
                 trace!("ui: still frame shown ({:?})", r.seek);
                 doc.show_picture(ctx, &result.picture);
                 doc.shown = Some((r.key, r.seek));
+                doc.media.first_frame_shown();
             }
             doc.pictures.retain(|(k, s, _)| (*k, *s) != (r.key, r.seek));
             doc.pictures.push_back((r.key, r.seek, result.picture));
@@ -2142,11 +2304,21 @@ impl App {
         }
         if doc.requested != Some((key, seek)) {
             doc.requested = Some((key, seek));
+            let out = doc.still_out();
+            if !doc.media.first_frame.is_open() && doc.requested.is_none() {
+                crate::perf::log(format_args!(
+                    "open: first_frame_requested at {:.0} ms, {}x{} ({:?})",
+                    doc.media.opened.elapsed().as_secs_f64() * 1000.0,
+                    out.size.0,
+                    out.size.1,
+                    seek
+                ));
+            }
             doc.media.frames.request(FrameRequest {
                 key,
                 t: at,
                 seek,
-                size: doc.still_size,
+                out,
             });
         }
     }
@@ -2160,8 +2332,30 @@ impl App {
             ));
         }
         let Some(tick) = self.player.tick(doc.media.info.duration) else {
+            doc.auto.pause();
             return;
         };
+        if doc.quality == config::PreviewQuality::Auto
+            && !tick.ended
+            && doc.auto.update(tick.late, Instant::now())
+        {
+            let out = doc.play_out();
+            framecut_core::applog::info(format_args!(
+                "preview: frames {}, playback now at {}x{} ({:?})",
+                if tick.late { "late" } else { "keep up" },
+                out.size.0,
+                out.size.1,
+                doc.auto.step
+            ));
+            crate::perf::log(format_args!(
+                "preview quality auto: {:?}, {}x{}",
+                doc.auto.step, out.size.0, out.size.1
+            ));
+            doc.pictures.clear();
+            self.replay();
+            ctx.request_repaint();
+            return;
+        }
         if tick.wrapped {
             // «Цикл» went round to the cut's start: from now on the cut's end
             // stops it (the file's, when the whole file plays).
@@ -2175,6 +2369,7 @@ impl App {
         doc.timeline.follow(doc.cursor);
         if let Some(picture) = tick.picture {
             doc.show_picture(ctx, &picture);
+            doc.media.first_frame_shown();
         }
         let (start, end) = doc.sel;
         if !tick.ended {
@@ -2469,7 +2664,47 @@ impl App {
         self.config.export_dirs.is_empty() || !self.ticked_dirs().is_empty()
     }
 
+    /// The template the next export is named with: the name typed into the
+    /// export panel, else the setting's.
+    fn name_template(&self) -> &str {
+        self.config
+            .export_name
+            .as_deref()
+            .unwrap_or(&self.config.name_template)
+    }
+
+    /// What the next export's file is called, without its extension and
+    /// the number a taken name gets: `typed` (the name window) or the
+    /// template filled in, made fit for a file and, in `dir`, for its path.
+    fn planned_name(
+        &self,
+        doc: &Doc,
+        typed: Option<&str>,
+        dir: Option<&Path>,
+        container: export::Container,
+    ) -> export::CleanName {
+        let template = typed.unwrap_or(self.name_template());
+        let mut clean = export::render_fragment(
+            template,
+            &doc.media.info.path,
+            doc.sel,
+            (1, 1),
+            &export::Stamp::now(),
+        );
+        if let Some(dir) = dir {
+            clean.name = export::fit_length(&clean.name, dir, container);
+        }
+        clean
+    }
+
     fn start_export(&mut self, ctx: &egui::Context) {
+        self.export_named(ctx, None);
+    }
+
+    /// Exports the cut. `named`: the name from the name window and whether a
+    /// file of that name is to be replaced; `None` asks for it first when
+    /// «Спрашивать имя перед экспортом» is on, else takes the template.
+    pub(super) fn export_named(&mut self, ctx: &egui::Context, named: Option<(String, bool)>) {
         if !matches!(self.export, ExportState::Idle) || self.doc.is_none() {
             return;
         }
@@ -2494,9 +2729,21 @@ impl App {
             return;
         };
         let copy_to: Vec<PathBuf> = dirs.collect();
-        self.player.stop();
         let Some(doc) = &self.doc else { return };
         let settings = self.export_settings(doc);
+        let container = export::container_for(&doc.media.info, &settings);
+        if named.is_none() && self.config.ask_name_before_export {
+            let name = self.planned_name(doc, None, Some(&dir), container).name;
+            self.name_ask = Some(dialog::NameAsk::new(name));
+            return;
+        }
+        let (typed, overwrite) = match &named {
+            Some((text, overwrite)) => (Some(text.as_str()), *overwrite),
+            None => (None, false),
+        };
+        let base = self.planned_name(doc, typed, Some(&dir), container).name;
+        self.player.stop();
+        let Some(doc) = &self.doc else { return };
         // For «Скопировать отчёт»: what the export encodes with.
         framecut_core::report::set_encoder(&match settings.format {
             config::OutputFormat::Mp4 if settings.mode == ExportMode::Fast => "copy".to_string(),
@@ -2513,14 +2760,9 @@ impl App {
             log_dir: config::log_dir(),
             work_dir: std::env::temp_dir(),
             suffix: export::CUT_SUFFIX.into(),
-            name: Some(export::render_name(
-                &self.config.name_template,
-                &doc.media.info.path,
-                doc.sel.0,
-                doc.sel.1,
-                &export::Stamp::now(),
-            )),
+            name: Some(base),
             copy_to,
+            overwrite,
         };
         let file = doc
             .media
@@ -3573,7 +3815,10 @@ impl eframe::App for App {
         if !self.first_frame_traced {
             self.first_frame_traced = true;
             trace!("ui: first frame");
-            crate::perf::log("first frame built (the window shows it next)");
+            crate::perf::log(format_args!(
+                "startup: first_frame_painted at {:.0} ms (built; the window shows it next)",
+                crate::perf::since_start() * 1000.0
+            ));
             // The next frame opens the sound device, with the window up.
             ctx.request_repaint();
         } else {
@@ -3589,7 +3834,7 @@ impl eframe::App for App {
         // Positions are written in the open file's frames, or milliseconds.
         framecut_core::timefmt::set_clock(self.clock());
         if self.doc.is_some() && self.siblings_order != self.config.file_order {
-            self.read_siblings();
+            self.read_siblings_later(&ctx);
         }
         // Before anything is drawn, so no widget sees the keys being recorded.
         self.record_keybind(&ctx);
@@ -3602,6 +3847,8 @@ impl eframe::App for App {
         let frame_started = Instant::now();
         self.list_thumbs.poll(&ctx);
         self.poll_opening(&ctx);
+        self.poll_siblings();
+        self.follow_preview_quality();
         self.poll_export(&ctx);
         self.poll_clipboard();
         self.poll_jobs(&ctx);
@@ -3778,25 +4025,13 @@ mod tests {
     }
 
     #[test]
-    fn playback_pictures_are_as_large_as_shown_up_to_full_hd() {
-        let info = |w: u32, h: u32| {
-            let json = format!(
-                r#"{{"streams":[{{"index":0,"codec_type":"video","codec_name":"h264","width":{w},"height":{h},
-                "avg_frame_rate":"60/1","r_frame_rate":"60/1"}}],"format":{{"duration":"10"}}}}"#
-            );
-            framecut_core::probe::parse(json.as_bytes(), Path::new("a.mp4")).unwrap()
-        };
-        // Shown smaller than 1080p: as shown.
-        assert_eq!(play_size_in(&info(1920, 1080), (1280, 720)), (1280, 720));
-        // A 4K file on a large screen: no more pixels than 1920×1080.
-        let (w, h) = play_size_in(&info(3840, 2160), (3000, 1688));
-        assert!(u64::from(w) * u64::from(h) <= PLAY_PIXELS, "{w}x{h}");
-        assert!(w >= 1900, "{w}x{h}");
-        // Upright the same.
-        let (w, h) = play_size_in(&info(1080, 1920), (1080, 1920));
-        assert_eq!((w, h), (1080, 1920));
-        // Never larger than the file.
-        assert_eq!(play_size_in(&info(854, 480), (3000, 2000)), (854, 480));
+    fn j_and_l_go_up_the_speed_scale() {
+        assert_eq!(faster(1.0), 1.5);
+        assert_eq!(faster(1.5), 2.0);
+        assert_eq!(faster(2.0), 4.0);
+        assert_eq!(faster(4.0), 10.0);
+        assert_eq!(faster(10.0), 10.0, "10× stays");
+        assert_eq!(faster(3.0), 4.0, "a typed speed goes to the next step");
     }
 
     #[test]

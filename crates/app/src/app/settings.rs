@@ -10,8 +10,8 @@ use eframe::egui::{
     UiBuilder, pos2, vec2,
 };
 use framecut_core::config::{
-    CACHE_LIMITS, ExportThreads, FRAME_STEPS, HwDecode, JUMP_STEPS, ListDensity, UI_SCALES,
-    WaveMode,
+    CACHE_LIMITS, ExportThreads, FRAME_STEPS, HwDecode, JUMP_STEPS, ListDensity, PreviewQuality,
+    UI_SCALES, WaveMode,
 };
 use framecut_core::i18n::Lang;
 
@@ -366,6 +366,30 @@ fn index_of<T: PartialEq>(list: &[T], value: &T) -> usize {
 }
 
 /// The choices of «Аппаратное декодирование превью» and their labels.
+/// «Качество предпросмотра»: the level, its name and what it does.
+const PREVIEW_QUALITY: [(PreviewQuality, &str, &str); 4] = [
+    (
+        PreviewQuality::Auto,
+        "set.preview_auto",
+        "set.preview_auto_note",
+    ),
+    (
+        PreviewQuality::High,
+        "set.preview_high",
+        "set.preview_high_note",
+    ),
+    (
+        PreviewQuality::Medium,
+        "set.preview_medium",
+        "set.preview_medium_note",
+    ),
+    (
+        PreviewQuality::Low,
+        "set.preview_low",
+        "set.preview_low_note",
+    ),
+];
+
 const HW_DECODE: [(HwDecode, &str); 3] = [
     (HwDecode::Auto, "set.hw_auto"),
     (HwDecode::On, "set.hw_on"),
@@ -443,6 +467,26 @@ pub(super) fn rows() -> Vec<Row> {
             |c, k| c.hw_preview_decode = HW_DECODE[k.min(HW_DECODE.len() - 1)].0,
         )
         .group("settings.group.performance"),
+        choice(
+            General,
+            "set.preview_quality",
+            "set.preview_quality_desc",
+            || {
+                PREVIEW_QUALITY
+                    .iter()
+                    .map(|(_, key, _)| t(key).to_string())
+                    .collect()
+            },
+            false,
+            |c| {
+                PREVIEW_QUALITY
+                    .iter()
+                    .position(|(v, _, _)| *v == c.preview_quality)
+                    .unwrap_or(0)
+            },
+            |c, k| c.preview_quality = PREVIEW_QUALITY[k.min(PREVIEW_QUALITY.len() - 1)].0,
+        )
+        .extra(App::preview_quality_notes),
         toggle(
             General,
             "set.low_priority",
@@ -530,6 +574,13 @@ pub(super) fn rows() -> Vec<Row> {
             }),
         )
         .extra(App::template_notes),
+        toggle(
+            Export,
+            "set.ask_name",
+            "set.ask_name_desc",
+            |c| c.ask_name_before_export,
+            |c, v| c.ask_name_before_export = v,
+        ),
         custom(
             Export,
             "set.limit",
@@ -1791,6 +1842,15 @@ impl App {
         );
     }
 
+    /// What the chosen «Качество предпросмотра» does.
+    fn preview_quality_notes(&mut self, ui: &mut Ui, _width: f32) {
+        let key = PREVIEW_QUALITY
+            .iter()
+            .find(|(q, _, _)| *q == self.config.preview_quality)
+            .map_or(PREVIEW_QUALITY[0].2, |(_, _, note)| note);
+        note(ui, t(key), MUTED);
+    }
+
     fn template_notes(&mut self, ui: &mut Ui, _width: f32) {
         let (source, start, end) = match &self.doc {
             Some(doc) => (doc.media.info.path.clone(), doc.sel.0, doc.sel.1),
@@ -1808,7 +1868,15 @@ impl App {
             tr!("set.template_example", file = format!("{name}.mp4")),
             TEXT,
         );
-        note(ui, t("set.template_fields"), MUTED);
+        note(
+            ui,
+            tr!(
+                "set.template_fields",
+                fields = export::field_list(false),
+                other = export::field_list(true)
+            ),
+            MUTED,
+        );
     }
 
     fn limit_control(&mut self, ui: &mut Ui) {
@@ -2438,6 +2506,8 @@ mod tests {
             trash_source_after_remux: true,
             hw_preview_decode: HwDecode::Off,
             perf_log: true,
+            preview_quality: PreviewQuality::Low,
+            ask_name_before_export: true,
             export_low_priority: false,
             export_threads: ExportThreads::Half,
             check_updates: false,

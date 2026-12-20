@@ -202,7 +202,7 @@ question, unblock the zip before unpacking (file properties → "Unblock", or
 administrator rights are needed. Check the file against `checksums.txt`:
 
 ```powershell
-Get-FileHash .\FrameCut-0.6.0.zip -Algorithm SHA256
+Get-FileHash .\FrameCut-0.6.1.zip -Algorithm SHA256
 ```
 
 ### Installing with a script (for development)
@@ -279,7 +279,15 @@ The taskbar button shows the progress of the whole list.
 4. Press "Export" (Ctrl+E). The first time, FrameCut asks for a folder.
 
 The file is named `<source>_cut.mp4`, then `_cut_2`, `_cut_3` and so on.
-Existing files and the source are never overwritten. Codecs that MP4 cannot
+The "File name" field of the export panel shows the name the file will get and
+can be typed over; the typed name stays for later exports until "Back to the
+template". Fields: `{name}`, `{n}`, `{date}`, `{time}`, `{start}`, `{end}`,
+`{dur}` (in Russian `{имя}`, `{номер}`, `{дата}`, `{время}`, `{начало}`,
+`{конец}`, `{длит}`). Characters Windows does not allow, trailing dots and
+spaces and device names (CON, NUL, COM1…) are changed; a typed extension is
+dropped, the format sets it. "Ask for the name before exporting" (Settings,
+off by default) shows the name, the folder and an "Overwrite" switch before
+each export. Otherwise existing files and the source are never overwritten. Codecs that MP4 cannot
 hold (PCM audio, for example) give an MKV.
 
 With no file open, the window shows a drop zone with "Open file…" and up to
@@ -479,8 +487,14 @@ A mono track (usually the microphone) goes to both channels at full volume.
   "Selected" gives seconds and the number of frames. A click on the time under
   the player lets you type one: `01:23:12`, `01:23.500`, `83` (seconds) or
   `2218f` (a frame number).
-- **Speed**: a slider and a field, 0.1× to 4× in steps of 0.05×; the 0.5×, 1×
-  and 2× marks attract the slider. The sound follows the speed (`atempo`).
+- **Speed**: a slider of fixed steps (0.1×, 0.25×, 0.5×, 1×, 1.5×, 2×, 4×,
+  10×, evenly apart) and a field for any speed from 0.1× to 10×. Up to 4× the
+  sound keeps its pitch (`atempo`); above 4× playback is silent. J and L go a
+  step of the scale at a time. When decoding falls behind, frames are skipped
+  so the picture stays with the clock.
+- **Preview quality** (Settings → General → Performance): Auto (default; as
+  large as the preview, a step down to 720p or 480p while frames come late),
+  High, Medium (720p, bicubic) or Low (480p). The export is not affected.
 - **Previous / next file** buttons by the player (Ctrl+← / Ctrl+→) go through
   the videos of the same folder by name, as Explorer sorts them, or by date
   (Settings → Playback → "File switching order"). Each file's selection,
@@ -633,7 +647,7 @@ this workflow may write (`contents: write`), with the token GitHub gives the
 run; no secrets are stored. To release:
 
 ```powershell
-git tag v0.6.0
+git tag v0.6.1
 git push --tags
 ```
 

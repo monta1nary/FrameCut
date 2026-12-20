@@ -105,7 +105,7 @@ pub fn measure_once(
     tools: &FfTools,
     info: &std::sync::Arc<MediaInfo>,
     t: f64,
-    size: (u32, u32),
+    out: framecut_core::decode::Out,
     fps: f64,
 ) {
     if mode == HwDecode::Off {
@@ -124,7 +124,7 @@ pub fn measure_once(
         let first_picture = |card: bool| {
             let started = Instant::now();
             let cancel = CancelToken::new();
-            let mut pipe = VideoPipe::spawn(&tools, &info, t, size, fps, card, &cancel).ok()?;
+            let mut pipe = VideoPipe::spawn(&tools, &info, t, out, fps, card, &cancel).ok()?;
             pipe.next_frame()?;
             Some(started.elapsed().as_secs_f64() * 1000.0)
         };

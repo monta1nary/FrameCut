@@ -6,14 +6,17 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 
-use crate::decode::merge_tracks_graph;
 use crate::probe::MediaInfo;
 use crate::process::{self, CancelToken, Priority, Proc};
 use crate::tools::FfTools;
 
-/// Sample rate the tracks are decoded at for peaks.
-pub const RATE: u32 = 16_000;
-/// Samples per bucket at the finest level: 250 buckets per second.
+/// Sample rate the tracks are decoded at for peaks: enough for their
+/// outline, a quarter of the data of 16 kHz stereo through the pipe.
+pub const RATE: u32 = 8_000;
+/// The disk cache's file: its buckets are of [`RATE`], so a cache made at
+/// another rate (the `waveform.bin` of before) is not read.
+pub const CACHE_FILE: &str = "waveform-8k.bin";
+/// Samples per bucket at the finest level: 125 buckets per second.
 pub const BASE: usize = 64;
 /// Each level merges this many buckets of the previous one.
 pub const FACTOR: usize = 4;
@@ -185,6 +188,19 @@ impl Waveform {
         }
     }
 
+    /// One sample per track per frame, in track order, as [`decode`] gives them.
+    pub fn push_mono(&mut self, samples: &[i16]) {
+        let n = self.tracks.len();
+        if n == 0 {
+            return;
+        }
+        for frame in samples.chunks_exact(n) {
+            for (track, &s) in self.tracks.iter_mut().zip(frame) {
+                track.push_sample(s, s);
+            }
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&(self.tracks.len() as u32).to_le_bytes());
@@ -219,15 +235,47 @@ impl Waveform {
     }
 }
 
-/// Decodes every audio track at [`RATE`] in stereo, handing over interleaved chunks
-/// for [`Waveform::push_interleaved`].
+/// The filter graph for peaks: every track brought to one channel at
+/// [`RATE`], merged into one stream with a channel per track, in track order.
+pub fn mono_graph(info: &MediaInfo) -> Option<String> {
+    let n = info.audio.len();
+    if n == 0 {
+        return None;
+    }
+    let mut graph: Vec<String> = info
+        .audio
+        .iter()
+        .enumerate()
+        .map(|(k, track)| {
+            let label = if n == 1 {
+                "aout".to_string()
+            } else {
+                format!("t{k}")
+            };
+            format!(
+                "[0:{}]aresample=async=1:first_pts=0,\
+                 aformat=sample_fmts=s16:sample_rates={RATE}:channel_layouts=mono,apad[{label}]",
+                track.index
+            )
+        })
+        .collect();
+    if n > 1 {
+        let inputs: String = (0..n).map(|k| format!("[t{k}]")).collect();
+        graph.push(format!("{inputs}amerge=inputs={n}[aout]"));
+    }
+    Some(graph.join(";"))
+}
+
+/// Decodes every audio track at [`RATE`] in one channel, handing over chunks
+/// of whole frames (a sample per track) for [`Waveform::push_mono`]. They come
+/// in order from the start, so the waveform is drawn as far as it goes.
 pub fn decode(
     tools: &FfTools,
     info: &MediaInfo,
     cancel: &CancelToken,
     mut on_chunk: impl FnMut(&[i16]),
 ) -> Result<()> {
-    let Some(graph) = merge_tracks_graph(info, RATE, "s16") else {
+    let Some(graph) = mono_graph(info) else {
         return Ok(());
     };
     let mut command = process::command(&tools.ffmpeg, Priority::Background);
@@ -246,7 +294,7 @@ pub fn decode(
     let stderr = proc.stderr.take().map(process::drain_tail);
     let mut stdout = proc.stdout.take().context("no stdout")?;
 
-    let frame_bytes = info.audio.len() * 2 * 2;
+    let frame_bytes = info.audio.len() * 2;
     let mut buf = vec![0u8; 256 * 1024];
     let mut filled = 0;
     let mut samples = Vec::with_capacity(buf.len() / 2);

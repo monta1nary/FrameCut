@@ -2,8 +2,9 @@
 //! frames, the frame index, waveforms and thumbnails.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use framecut_core::cache::{self, MediaCache};
@@ -17,6 +18,43 @@ use framecut_core::waveform::{self, Waveform};
 use framecut_core::{CancelToken, FfTools, MediaInfo, config, thumbs};
 
 use crate::trace::trace;
+
+/// Work about a file waits for its first picture this long at most: the
+/// first picture comes first, the waveform and the frame index after it.
+pub const AFTER_FIRST_FRAME: Duration = Duration::from_secs(2);
+
+/// Opens once and stays open: what waits on it goes on.
+#[derive(Default)]
+pub struct Gate {
+    open: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Gate {
+    pub fn open(&self) {
+        *lock(&self.open) = true;
+        self.wake.notify_all();
+    }
+
+    pub fn is_open(&self) -> bool {
+        *lock(&self.open)
+    }
+
+    /// Waits until it opens, `at_most` this long. Returns whether it opened.
+    pub fn wait(&self, at_most: Duration) -> bool {
+        let guard = lock(&self.open);
+        let (guard, _) = self
+            .wake
+            .wait_timeout_while(guard, at_most, |open| !*open)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard
+    }
+}
+
+/// Milliseconds since `since`, for the performance log.
+fn ms_since(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
+}
 
 /// Requests that wait for the newest one only.
 struct Latest<T> {
@@ -104,7 +142,8 @@ pub struct FrameRequest {
     pub key: i64,
     pub t: f64,
     pub seek: Seek,
-    pub size: (u32, u32),
+    /// The size and scaling (see [`framecut_core::preview::still_out`]).
+    pub out: decode::Out,
 }
 
 pub struct FrameResult {
@@ -129,6 +168,7 @@ const JUMP: f64 = 2.0;
 /// ones (see [`decode::FramePipe`]), and the time of the frame it gave last.
 struct Stepper {
     pipe: decode::FramePipe,
+    out: decode::Out,
     at: f64,
 }
 
@@ -150,7 +190,7 @@ fn exact_frame(
     // Requests aim half a millisecond before the frame's time.
     let target = request.t + 0.0005;
     if let Some(s) = stepper.as_mut()
-        && s.pipe.size == request.size
+        && s.out == request.out
     {
         let ahead = {
             let index = lock(index);
@@ -169,11 +209,15 @@ fn exact_frame(
         }
     }
     *stepper = None;
-    if let Ok(mut pipe) = decode::FramePipe::spawn(tools, info, request.t, request.size, cancel)
+    if let Ok(mut pipe) = decode::FramePipe::spawn(tools, info, request.t, request.out, cancel)
         && let Some(picture) = pipe.next_picture()
     {
         let at = lock(index).frame_at(target).unwrap_or(target);
-        *stepper = Some(Stepper { pipe, at });
+        *stepper = Some(Stepper {
+            pipe,
+            out: request.out,
+            at,
+        });
         return Some(picture);
     }
     // Past the last frame: the single decode looks a little earlier.
@@ -182,7 +226,7 @@ fn exact_frame(
         info,
         request.t,
         Seek::Exact,
-        request.size,
+        request.out,
         false,
         cancel,
     )
@@ -229,7 +273,7 @@ impl FrameService {
                             &info,
                             request.t,
                             request.seek,
-                            request.size,
+                            request.out,
                             false,
                             &token,
                         )
@@ -287,6 +331,13 @@ struct ThumbQueue {
 
 pub struct ThumbStore {
     queue: Arc<(Mutex<ThumbQueue>, Condvar)>,
+    /// Thumbnails read from the disk cache and made anew, for the log.
+    hits: Arc<AtomicU64>,
+    misses: Arc<AtomicU64>,
+    /// When the file was chosen, and the steps logged so far: asked, first
+    /// one there, all of the first screen there.
+    opened: Instant,
+    marks: u8,
     results: mpsc::Receiver<(ThumbKey, Option<egui::ColorImage>)>,
     textures: HashMap<ThumbKey, (egui::TextureHandle, u64)>,
     failed: HashSet<ThumbKey>,
@@ -296,7 +347,38 @@ pub struct ThumbStore {
     cancel: CancelToken,
 }
 
+/// However many thumbnails are wanted, no more ffmpegs than this make them.
 const THUMB_WORKERS: usize = 2;
+
+/// The thumbnails a worker makes next: the first one wanted (the most
+/// important) and after it more of the same kind (exact pictures or
+/// keyframes), up to [`thumbs::BATCH`], none that another worker has.
+fn take_batch(q: &mut ThumbQueue) -> Vec<ThumbKey> {
+    let mut batch: Vec<ThumbKey> = Vec::new();
+    while batch.len() < thumbs::BATCH {
+        let Some(&key) = q.wanted.front() else { break };
+        if batch.first().is_some_and(|first| first.1 != key.1) {
+            break;
+        }
+        q.wanted.pop_front();
+        if q.in_flight.insert(key) {
+            batch.push(key);
+        }
+    }
+    batch
+}
+
+/// What of `keys` (most important first) is still to be made, in that order.
+fn still_wanted(
+    keys: &[ThumbKey],
+    have: impl Fn(&ThumbKey) -> bool,
+    failed: &HashSet<ThumbKey>,
+) -> VecDeque<ThumbKey> {
+    keys.iter()
+        .filter(|k| !have(k) && !failed.contains(k))
+        .copied()
+        .collect()
+}
 const MAX_THUMB_TEXTURES: usize = 600;
 
 impl ThumbStore {
@@ -305,7 +387,10 @@ impl ThumbStore {
         info: Arc<MediaInfo>,
         cache: Option<MediaCache>,
         ctx: egui::Context,
+        opened: Instant,
     ) -> Self {
+        let hits = Arc::new(AtomicU64::new(0));
+        let misses = Arc::new(AtomicU64::new(0));
         let queue = Arc::new((
             Mutex::new(ThumbQueue {
                 wanted: VecDeque::new(),
@@ -327,53 +412,74 @@ impl ThumbStore {
                 ctx.clone(),
                 cancel.clone(),
             );
+            let (hits, misses) = (hits.clone(), misses.clone());
             std::thread::spawn(move || {
                 loop {
-                    let key = {
+                    let batch = {
                         let (state, wake) = &*queue;
                         let mut q = lock(state);
                         loop {
                             if q.quit {
                                 return;
                             }
-                            if let Some(key) = q.wanted.pop_front() {
-                                if q.in_flight.insert(key) {
-                                    break key;
-                                }
-                                continue;
+                            let batch = take_batch(&mut q);
+                            if !batch.is_empty() {
+                                break batch;
                             }
                             q = wake
                                 .wait(q)
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                     };
-                    let (frame, exact) = key;
-                    let name = thumbs::cache_name(frame, exact);
-                    let jpeg = cache.as_ref().and_then(|c| c.read(&name)).or_else(|| {
+                    // From the disk cache what is there; the rest with one ffmpeg.
+                    let mut jpegs: Vec<Option<Vec<u8>>> = batch
+                        .iter()
+                        .map(|&(frame, exact)| {
+                            cache
+                                .as_ref()
+                                .and_then(|c| c.read(&thumbs::cache_name(frame, exact)))
+                        })
+                        .collect();
+                    let missing: Vec<usize> =
+                        (0..batch.len()).filter(|&i| jpegs[i].is_none()).collect();
+                    hits.fetch_add((batch.len() - missing.len()) as u64, Ordering::Relaxed);
+                    misses.fetch_add(missing.len() as u64, Ordering::Relaxed);
+                    if !missing.is_empty() {
+                        let exact = batch[0].1;
+                        let times: Vec<f64> =
+                            missing.iter().map(|&i| batch[i].0 as f64 / fps).collect();
                         let _span = crate::perf::Span::start(|| {
-                            format!("timeline thumbnail {frame} (exact: {exact})")
+                            format!(
+                                "timeline thumbnails {:?} (exact: {exact}), one ffmpeg",
+                                missing.iter().map(|&i| batch[i].0).collect::<Vec<_>>()
+                            )
                         });
-                        let jpeg = thumbs::grab(&tools, &info, frame as f64 / fps, exact, &cancel)
-                            .ok()
-                            .flatten()?;
-                        if let Some(c) = &cache {
-                            let _ = c.write(&name, &jpeg);
+                        let made = thumbs::grab_many(&tools, &info, &times, exact, &cancel)
+                            .unwrap_or_default();
+                        for (&i, jpeg) in missing.iter().zip(made) {
+                            if let (Some(c), Some(bytes)) = (&cache, &jpeg) {
+                                let _ = c.write(&thumbs::cache_name(batch[i].0, exact), bytes);
+                            }
+                            jpegs[i] = jpeg;
                         }
-                        Some(jpeg)
-                    });
-                    let image = jpeg.and_then(|bytes| {
-                        let img =
-                            image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
-                                .ok()?
-                                .to_rgba8();
-                        Some(egui::ColorImage::from_rgba_unmultiplied(
-                            [img.width() as usize, img.height() as usize],
-                            img.as_raw(),
-                        ))
-                    });
-                    lock(&queue.0).in_flight.remove(&key);
-                    if cancel.is_cancelled() || tx.send((key, image)).is_err() {
-                        return;
+                    }
+                    for (key, jpeg) in batch.into_iter().zip(jpegs) {
+                        let image = jpeg.and_then(|bytes| {
+                            let img = image::load_from_memory_with_format(
+                                &bytes,
+                                image::ImageFormat::Jpeg,
+                            )
+                            .ok()?
+                            .to_rgba8();
+                            Some(egui::ColorImage::from_rgba_unmultiplied(
+                                [img.width() as usize, img.height() as usize],
+                                img.as_raw(),
+                            ))
+                        });
+                        lock(&queue.0).in_flight.remove(&key);
+                        if cancel.is_cancelled() || tx.send((key, image)).is_err() {
+                            return;
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -381,6 +487,10 @@ impl ThumbStore {
         }
         Self {
             queue,
+            hits,
+            misses,
+            opened,
+            marks: 0,
             results,
             textures: HashMap::new(),
             failed: HashSet::new(),
@@ -394,7 +504,9 @@ impl ThumbStore {
     /// Takes finished thumbnails. Call once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.clock += 1;
+        let mut came = false;
         while let Ok((key, image)) = self.results.try_recv() {
+            came = true;
             match image {
                 Some(image) => {
                     let texture = ctx.load_texture(
@@ -408,6 +520,26 @@ impl ThumbStore {
                     self.failed.insert(key);
                 }
             }
+        }
+        if came && self.marks == 1 {
+            self.marks = 2;
+            crate::perf::log(format_args!(
+                "open: thumbs_first_ready at {:.0} ms",
+                ms_since(self.opened)
+            ));
+        }
+        if self.marks == 2 && {
+            let q = lock(&self.queue.0);
+            q.wanted.is_empty() && q.in_flight.is_empty()
+        } {
+            self.marks = 3;
+            crate::perf::log(format_args!(
+                "open: thumbs_all_ready at {:.0} ms, {} pictures; cache_hits {}, cache_misses {}",
+                ms_since(self.opened),
+                self.textures.len(),
+                self.hits.load(Ordering::Relaxed),
+                self.misses.load(Ordering::Relaxed)
+            ));
         }
         if self.textures.len() > MAX_THUMB_TEXTURES {
             let mut by_age: Vec<(u64, ThumbKey)> = self
@@ -427,12 +559,16 @@ impl ThumbStore {
         if keys == self.last_wanted {
             return;
         }
-        let missing: VecDeque<ThumbKey> = keys
-            .iter()
-            .filter(|k| !self.textures.contains_key(k) && !self.failed.contains(k))
-            .copied()
-            .collect();
+        let missing = still_wanted(&keys, |k| self.textures.contains_key(k), &self.failed);
         self.last_wanted = keys;
+        if self.marks == 0 && !missing.is_empty() {
+            self.marks = 1;
+            crate::perf::log(format_args!(
+                "open: thumbs_started at {:.0} ms, {} wanted",
+                ms_since(self.opened),
+                missing.len()
+            ));
+        }
         let (state, wake) = &*self.queue;
         lock(state).wanted = missing;
         wake.notify_all();
@@ -480,12 +616,25 @@ pub struct Media {
     pub thumbs: ThumbStore,
     windows: Arc<Latest<(f64, f64)>>,
     cancel: CancelToken,
+    /// Opens with the first picture shown: the waveform, the frame index and
+    /// the frame pacing wait for it (at most [`AFTER_FIRST_FRAME`]).
+    pub first_frame: Arc<Gate>,
+    /// When the file was chosen, for the performance log.
+    pub opened: Instant,
 }
 
 impl Media {
-    /// `cache_limit`: bytes the whole disk cache may take.
-    pub fn new(tools: &FfTools, info: MediaInfo, ctx: &egui::Context, cache_limit: u64) -> Self {
+    /// `cache_limit`: bytes the whole disk cache may take; `opened`: when
+    /// the file was chosen.
+    pub fn new(
+        tools: &FfTools,
+        info: MediaInfo,
+        ctx: &egui::Context,
+        cache_limit: u64,
+        opened: Instant,
+    ) -> Self {
         let info = Arc::new(info);
+        let first_frame = Arc::new(Gate::default());
         let root = config::cache_root();
         let cache = root
             .as_ref()
@@ -508,8 +657,11 @@ impl Media {
         let status = Arc::new(Mutex::new(String::new()));
         let cancel = CancelToken::new();
 
-        // Whole-file analysis: waveforms first (visible), then the frame index.
+        // Whole-file analysis: waveforms first (visible), then the frame
+        // index; after the first picture, which needs the disk and the
+        // processor more.
         {
+            let gate = first_frame.clone();
             let (tools, info, cache, index, sizes, sizes_failed, waveform, status, cancel, ctx) = (
                 tools.clone(),
                 info.clone(),
@@ -523,6 +675,10 @@ impl Media {
                 ctx.clone(),
             );
             std::thread::spawn(move || {
+                gate.wait(AFTER_FIRST_FRAME);
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let indexes = Indexes {
                     frames: &index,
                     sizes: &sizes,
@@ -537,6 +693,7 @@ impl Media {
                     &status,
                     &cancel,
                     &ctx,
+                    opened,
                 );
             });
         }
@@ -545,6 +702,7 @@ impl Media {
         // they disagree; otherwise a sample of the first packets, once per file.
         let pacing = Arc::new(OnceLock::new());
         {
+            let gate = first_frame.clone();
             let (tools, info, cache, pacing, cancel, ctx) = (
                 tools.clone(),
                 info.clone(),
@@ -554,6 +712,7 @@ impl Media {
                 ctx.clone(),
             );
             process::spawn_background("frame pacing", move || {
+                gate.wait(AFTER_FIRST_FRAME);
                 let found = find_pacing(&tools, &info, cache.as_ref(), &cancel);
                 if !cancel.is_cancelled() {
                     let _ = pacing.set(found);
@@ -593,7 +752,7 @@ impl Media {
             // process). Measured: 4K HEVC 671 ms with it, 382 ms without; 720p
             // H.264 368 ms against 90 ms.
             frames: FrameService::new(tools.clone(), info.clone(), index.clone(), ctx.clone()),
-            thumbs: ThumbStore::new(tools.clone(), info.clone(), cache, ctx.clone()),
+            thumbs: ThumbStore::new(tools.clone(), info.clone(), cache, ctx.clone(), opened),
             cache_dir,
             pacing,
             info,
@@ -604,7 +763,21 @@ impl Media {
             status,
             windows,
             cancel,
+            first_frame,
+            opened,
         }
+    }
+
+    /// The file's first picture is on screen: what waited for it starts.
+    pub fn first_frame_shown(&self) {
+        if self.first_frame.is_open() {
+            return;
+        }
+        crate::perf::log(format_args!(
+            "open: first_frame_shown at {:.0} ms",
+            ms_since(self.opened)
+        ));
+        self.first_frame.open();
     }
 
     /// Makes sure the frame index covers `[from, to]` soon.
@@ -642,6 +815,7 @@ fn analyse(
     status: &Mutex<String>,
     cancel: &CancelToken,
     ctx: &egui::Context,
+    opened: Instant,
 ) {
     let set_status = |text: &str| {
         *lock(status) = text.to_string();
@@ -650,13 +824,22 @@ fn analyse(
 
     if !info.audio.is_empty() {
         let cached = cache
-            .and_then(|c| c.read("waveform.bin"))
+            .and_then(|c| c.read(waveform::CACHE_FILE))
             .and_then(|b| Waveform::from_bytes(&b))
             .filter(|w| w.tracks.len() == info.audio.len());
         if let Some(w) = cached {
             *lock(waveform) = w;
+            crate::perf::log(format_args!(
+                "open: waveform_ready at {:.0} ms (cache_hits 1)",
+                ms_since(opened)
+            ));
         } else {
-            set_status(t("media.building_waves"));
+            crate::perf::log(format_args!(
+                "open: waveform_started at {:.0} ms (cache_misses 1), {} tracks",
+                ms_since(opened),
+                info.audio.len()
+            ));
+            set_status(&framecut_core::tr!("media.building_waves_pct", pct = 0));
             let _span = crate::perf::Span::start(|| {
                 format!(
                     "waveform of {} tracks, {:.0} s",
@@ -665,10 +848,29 @@ fn analyse(
                 )
             });
             let mut last_repaint = std::time::Instant::now();
+            let mut first_chunk = true;
+            // Samples of the whole file, every track: for «Загрузка волны 40%».
+            let total =
+                (info.duration * f64::from(waveform::RATE)) as u64 * info.audio.len() as u64;
+            let mut seen = 0u64;
+            let mut shown_pct = 0;
             let result = waveform::decode(tools, info, cancel, |chunk| {
-                lock(waveform).push_interleaved(chunk);
+                if first_chunk {
+                    first_chunk = false;
+                    crate::perf::log(format_args!(
+                        "open: waveform_first_chunk at {:.0} ms",
+                        ms_since(opened)
+                    ));
+                }
+                lock(waveform).push_mono(chunk);
+                seen += chunk.len() as u64;
                 if last_repaint.elapsed().as_millis() > 200 {
                     last_repaint = std::time::Instant::now();
+                    let pct = (seen * 100).checked_div(total).unwrap_or(0).min(99);
+                    if pct != shown_pct {
+                        shown_pct = pct;
+                        *lock(status) = framecut_core::tr!("media.building_waves_pct", pct = pct);
+                    }
                     ctx.request_repaint();
                 }
             });
@@ -682,8 +884,12 @@ fn analyse(
                     w.to_bytes()
                 };
                 if let Some(c) = cache {
-                    let _ = c.write("waveform.bin", &bytes);
+                    let _ = c.write(waveform::CACHE_FILE, &bytes);
                 }
+                crate::perf::log(format_args!(
+                    "open: waveform_ready at {:.0} ms",
+                    ms_since(opened)
+                ));
             }
         }
     }
@@ -794,4 +1000,71 @@ fn find_pacing(
         let _ = c.write(PACING_FILE, &[pacing_byte(found)]);
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(keys: &[ThumbKey]) -> ThumbQueue {
+        ThumbQueue {
+            wanted: keys.iter().copied().collect(),
+            in_flight: HashSet::new(),
+            quit: false,
+        }
+    }
+
+    #[test]
+    fn the_visible_thumbnails_go_first_and_in_batches() {
+        // The order asked for is kept: what is on screen first.
+        let keys: Vec<ThumbKey> = (0..7).map(|f| (f * 60, false)).collect();
+        let mut q = queue(&keys);
+        assert_eq!(take_batch(&mut q), keys[..thumbs::BATCH]);
+        assert_eq!(take_batch(&mut q), keys[thumbs::BATCH..]);
+        assert!(take_batch(&mut q).is_empty());
+    }
+
+    #[test]
+    fn a_batch_is_of_one_kind_and_skips_what_another_worker_makes() {
+        let mut q = queue(&[(0, false), (60, false), (120, true), (180, true)]);
+        q.in_flight.insert((60, false));
+        assert_eq!(take_batch(&mut q), [(0, false)]);
+        assert_eq!(take_batch(&mut q), [(120, true), (180, true)]);
+        assert!(q.in_flight.len() == 4, "all taken");
+    }
+
+    #[test]
+    fn only_what_is_missing_is_asked_for_in_order() {
+        let keys: Vec<ThumbKey> = vec![(30, true), (0, false), (60, false), (90, false)];
+        let failed: HashSet<ThumbKey> = [(60, false)].into();
+        let have = |k: &ThumbKey| *k == (0, false);
+        assert_eq!(
+            still_wanted(&keys, have, &failed),
+            VecDeque::from([(30, true), (90, false)])
+        );
+    }
+
+    #[test]
+    fn no_more_ffmpegs_than_the_pool_holds() {
+        const { assert!(THUMB_WORKERS >= 1 && THUMB_WORKERS <= 3) };
+        const { assert!(thumbs::BATCH <= 8) };
+    }
+
+    #[test]
+    fn work_waits_for_the_first_picture_but_not_for_ever() {
+        let gate = Arc::new(Gate::default());
+        let started = Instant::now();
+        assert!(!gate.wait(Duration::from_millis(30)), "gave up waiting");
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        let opener = gate.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            opener.open();
+        });
+        assert!(gate.wait(Duration::from_secs(5)));
+        t.join().unwrap();
+        assert!(gate.is_open());
+        // Open stays open.
+        assert!(gate.wait(Duration::ZERO));
+    }
 }

@@ -65,7 +65,7 @@ pub(super) const WEBM_MODES: [(ExportMode, &str, &str); 3] = [
         "mode.precise",
         "mode.webm_precise_hint",
     ),
-    (ExportMode::FitSize, "mode.fit", "mode.fit_hint"),
+    (ExportMode::FitSize, "mode.fit", "mode.webm_fit_hint"),
 ];
 
 /// A GIF is made at its own width and rate, or made to fit a size.

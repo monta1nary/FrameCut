@@ -238,7 +238,7 @@ question, unblock the zip before unpacking (file properties → "Unblock", or
 administrator rights are needed. Check the file against `checksums.txt`:
 
 ```powershell
-Get-FileHash .\FrameCut-0.6.2.zip -Algorithm SHA256
+Get-FileHash .\FrameCut-0.6.3.zip -Algorithm SHA256
 ```
 
 ### Installing with a script (for development)
@@ -399,7 +399,7 @@ The "Format" card in the "Export" panel: **MP4** (default), **WebM (VP9)** or
 **GIF**; the last choice is remembered (`output_format`). The file gets `.mp4`,
 `.webm` or `.gif` and the usual name template; the clipboard, "Show in folder"
 and the trash work the same. WebM and GIF are always encoded by the processor
-("Encoded by the processor" under the switch).
+(the hints of the switch say so).
 
 - **WebM**: libvpx-vp9 (`-row-mt 1 -deadline good -cpu-used 2`), Opus sound for
   the tracks that are on. "As the source" is constant quality CRF 32;
@@ -708,7 +708,7 @@ this workflow may write (`contents: write`), with the token GitHub gives the
 run; no secrets are stored. To release:
 
 ```powershell
-git tag v0.6.2
+git tag v0.6.3
 git push --tags
 ```
 

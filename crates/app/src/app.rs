@@ -9,6 +9,8 @@ mod info;
 mod minimums;
 mod panels;
 mod settings;
+#[cfg(test)]
+mod uitest;
 pub(crate) mod updater;
 mod view;
 
@@ -741,6 +743,10 @@ pub struct App {
     onboarding_hidden: bool,
     /// Slow frames turn the transitions off until the next start.
     anim_watch: anim::Watch,
+    /// Whether Windows shows animations: asked each time the window comes to
+    /// the front (`anim_front`: it was there on the frame before).
+    system_anim: bool,
+    anim_front: bool,
     /// Whether egui's own fades are on, as last set.
     egui_anim: Option<bool>,
     /// Where the file panel was drawn; a row dropped elsewhere is opened.
@@ -1093,6 +1099,8 @@ impl App {
             recent_missing: None,
             onboarding_hidden: false,
             anim_watch: anim::Watch::default(),
+            system_anim: true,
+            anim_front: false,
             egui_anim: None,
             browser_rect: None,
             tools,
@@ -3729,7 +3737,12 @@ impl App {
             )
         });
         let mut enabled = self.config.animations && !self.anim_watch.tripped;
-        let gate = anim::Gate::of(enabled, focused && !minimized, busy);
+        if focused && !self.anim_front {
+            self.system_anim = anim::system_allows();
+        }
+        self.anim_front = focused;
+        let mut gate = anim::Gate::of(enabled, focused && !minimized, busy);
+        gate.cards &= self.system_anim;
         if gate.ui && self.anim_watch.frame(cpu, ctx.input(|i| i.time)) {
             enabled = false;
             // Seconds since 1970, as the export logs name themselves.

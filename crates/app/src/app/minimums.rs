@@ -164,6 +164,15 @@ impl Minimums {
             format_tabs,
             gif_widths,
             14.0 + 8.0 + m.plain(tl("set.auto_copy"), theme::font(theme::SIZE_BODY)),
+            // The video card's title (its letters 0.6 apart) and «Как у исходника».
+            widgets::FOLD_W
+                + m.plain(
+                    &tl("panels.video").to_uppercase(),
+                    theme::semibold(theme::MIN_TEXT),
+                )
+                + 0.6 * tl("panels.video").chars().count() as f32
+                + 12.0
+                + m.plain(tl("precise.reset"), theme::font(theme::SIZE_CAPTION)),
             // A track: its name, a slider of at least 60 and the value.
             80.0 + 8.0 + 60.0 + 36.0,
         ];

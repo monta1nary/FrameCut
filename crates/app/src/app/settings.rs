@@ -76,6 +76,17 @@ fn text_room(width: f32, control: f32, indent: f32) -> f32 {
     (width - indent - control - RESET_GAP - RESET_SLOT_W - TEXT_GAP).max(120.0)
 }
 
+/// «Сбросить»'s slot: left of `control`, on the same middle line. `control`
+/// is what the row's layout reports, which is as tall as the row (egui counts
+/// the whole height a widget is centred in), so its top says nothing.
+fn reset_slot(control: Rect) -> Rect {
+    let right = control.left() - RESET_GAP;
+    Rect::from_center_size(
+        pos2(right - RESET_SLOT_W / 2.0, control.center().y),
+        vec2(RESET_SLOT_W, CONTROL_H),
+    )
+}
+
 /// `h` up to a whole number of [`ROW_GRID`].
 fn on_grid(h: f32) -> f32 {
     (h / ROW_GRID).ceil() * ROW_GRID
@@ -1321,8 +1332,8 @@ impl App {
 
     /// One setting: its name and description on the left; its control
     /// against the rows' right edge, centred on the row; «Сбросить» in its
-    /// slot left of the control, centred on the control's (first) line, when
-    /// the setting differs from its default; notes under the description.
+    /// slot left of the control, on the control's middle line, when the
+    /// setting differs from its default; notes under the description.
     /// A thin line above all but the first. A row that depends on the one
     /// above is moved in, with a line on its left.
     fn setting_row(&mut self, ui: &mut Ui, row: &Row, width: f32, first: bool) {
@@ -1384,18 +1395,8 @@ impl App {
             c.min_rect()
         };
         let mut h = on_grid(base_h.max(control.bottom() - top + ROW_PAD));
-        // «Сбросить»: its slot is kept whether it shows or not, level with
-        // the control's first line.
-        let line_h = if control.height() > CONTROL_H + 4.0 {
-            CONTROL_H
-        } else {
-            control.height()
-        };
-        let line = control.top()..=control.top() + line_h;
-        let slot = Rect::from_x_y_ranges(
-            control.left() - RESET_GAP - RESET_SLOT_W..=control.left() - RESET_GAP,
-            line,
-        );
+        // «Сбросить»: its slot is kept whether it shows or not.
+        let slot = reset_slot(control);
         let mut reset = false;
         if changed {
             let mut s = ui.new_child(
@@ -2536,6 +2537,40 @@ mod tests {
         assert_eq!(on_grid(60.0), 60.0);
         assert_eq!(on_grid(61.0), 64.0);
         assert_eq!(on_grid(ROW_H) % ROW_GRID, 0.0);
+    }
+
+    /// «Сбросить» is on the middle line of its control, at one distance from
+    /// it, however long the description on the left is.
+    #[test]
+    fn reset_is_level_with_its_control() {
+        use eframe::egui::Role;
+        i18n::scoped(Lang::Ru, || {
+            let config = Config {
+                wave_mode: WaveMode::Normal,
+                encoder: framecut_core::config::EncoderChoice::Cpu,
+                hw_fallback: false,
+                ..Config::default()
+            };
+            let mut screen = super::uitest::Screen::new(vec2(1280.0, 2400.0), config);
+            screen.app.settings_open = true;
+            for (section, least) in [(Section::Export, 2), (Section::Appearance, 1)] {
+                screen.app.config.settings_section = section.id().into();
+                screen.draw();
+                let resets = screen.all(Role::Link, t("common.reset"));
+                assert!(resets.len() >= least, "{section:?}\n{}", screen.dump());
+                let mut controls = screen.controls();
+                controls.retain(|c| c.width() > 1.0);
+                for r in resets {
+                    // A switch's cells begin 4 inside its edge.
+                    let near = controls
+                        .iter()
+                        .filter(|c| (c.left() - r.rect.right() - RESET_GAP).abs() <= 5.0)
+                        .map(|c| (c.center().y - r.rect.center().y).abs())
+                        .fold(f32::MAX, f32::min);
+                    assert!(near <= 1.0, "{section:?}: {near} off, {r:?}\n{controls:?}");
+                }
+            }
+        });
     }
 
     #[test]

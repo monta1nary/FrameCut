@@ -284,6 +284,9 @@ pub struct Config {
     pub language: Option<Lang>,
     /// The section of the settings window shown when it opens again.
     pub settings_section: String,
+    /// The cards of the export panel folded to their titles, by name; the
+    /// others are open.
+    pub folded_cards: Vec<String>,
     /// The file panel and «Open» start in the folder used last; off: in the
     /// system's Videos folder.
     pub open_last_folder: bool,
@@ -915,6 +918,7 @@ impl Default for Config {
             recent: Vec::new(),
             language: None,
             settings_section: String::new(),
+            folded_cards: Vec::new(),
             open_last_folder: true,
             name_template: DEFAULT_NAME_TEMPLATE.into(),
             notify_on_export: true,
@@ -1121,6 +1125,20 @@ impl Config {
                     selected,
                 },
             );
+        }
+    }
+
+    /// Whether the card `id` of the export panel is open.
+    pub fn card_open(&self, id: &str) -> bool {
+        !self.folded_cards.iter().any(|c| c == id)
+    }
+
+    /// Opens or folds a card of the export panel.
+    pub fn set_card_open(&mut self, id: &str, open: bool) {
+        if open {
+            self.folded_cards.retain(|c| c != id);
+        } else if self.card_open(id) {
+            self.folded_cards.push(id.to_string());
         }
     }
 
@@ -1629,12 +1647,26 @@ mod tests {
             panel_right_w: 410.0,
             bottom_h: 96.0,
             timeline_h: Some(260.0),
+            folded_cards: vec!["video".into(), "result".into()],
             ..Config::default()
         };
         let mut config = config;
         config.keybinds.set(crate::keybinds::Action::Loop, None);
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path), config);
+    }
+
+    #[test]
+    fn cards_of_the_export_panel_are_open_until_folded() {
+        // A file from before the cards could fold: all open.
+        let mut c: Config = toml::from_str("size_limit_mb = 8.0\n").unwrap();
+        assert!(c.card_open("video") && c.card_open("result"));
+        c.set_card_open("video", false);
+        c.set_card_open("video", false);
+        assert!(!c.card_open("video") && c.card_open("result"));
+        assert_eq!(c.folded_cards, ["video"]);
+        c.set_card_open("video", true);
+        assert_eq!(c, toml::from_str("size_limit_mb = 8.0\n").unwrap());
     }
 
     #[test]

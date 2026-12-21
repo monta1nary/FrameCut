@@ -16,12 +16,18 @@ const SUMMARY_H: f32 = 226.0;
 /// «Экспорт» at the bottom of the export panel.
 const EXPORT_H: f32 = 44.0;
 
-/// «H.264», «H.265», «AV1»; AV1 greyed out when nothing here encodes it,
-/// and with a word on where it plays when chosen.
+/// «H.264», «H.265», «AV1»; AV1 greyed out when nothing here encodes it.
+/// Where the chosen one plays is said on hover.
 fn codec_combo(ui: &mut Ui, id: &str, codec: &mut VideoCodec, width: f32, known: Option<&Known>) {
+    let about = match codec {
+        VideoCodec::H264 => t("codec.h264"),
+        VideoCodec::H265 => t("codec.h265"),
+        VideoCodec::Av1 => t("codec.av1_hint"),
+    };
     egui::ComboBox::from_id_salt(id)
         .icon(widgets::combo_icon)
         .width(width)
+        .truncate()
         .selected_text(match codec {
             VideoCodec::H264 => "H.264",
             VideoCodec::H265 => "H.265",
@@ -41,10 +47,9 @@ fn codec_combo(ui: &mut Ui, id: &str, codec: &mut VideoCodec, width: f32, known:
             if r.clicked() {
                 *codec = VideoCodec::Av1;
             }
-        });
-    if *codec == VideoCodec::Av1 {
-        widgets::hint(ui, t("codec.av1_hint"));
-    }
+        })
+        .response
+        .on_hover_text(about);
 }
 
 /// «Авто (NVIDIA NVENC)», «Процессор (CPU)», «NVIDIA NVENC»; a video card
@@ -117,6 +122,27 @@ fn column<R>(ui: &mut Ui, width: f32, label: &str, add: impl FnOnce(&mut Ui) -> 
         add(ui)
     })
     .inner
+}
+
+/// Whether the file `file` («имя (2).mp4») is called otherwise than the name
+/// field says: fields filled in, characters replaced, a number added.
+fn name_differs(field: &str, file: &str, ext: &str) -> bool {
+    file.strip_suffix(ext).and_then(|f| f.strip_suffix('.')) != Some(field.trim())
+}
+
+/// Between «Пресет», «Кодек» and «+».
+const PRESET_GAP: f32 = 8.0;
+
+/// Widths of «Пресет» and «Кодек» in a line `width` wide that ends with
+/// «+»: 55 to 45; without a codec the preset takes it all.
+fn preset_widths(width: f32, codec: bool) -> (f32, f32) {
+    let rest = (width - PLUS_W - PRESET_GAP).max(0.0);
+    if !codec {
+        return (rest, 0.0);
+    }
+    let both = (rest - PRESET_GAP).max(0.0);
+    let preset = (both * 0.55).round();
+    (preset, both - preset)
 }
 
 /// Width of each of two columns sharing `width`.
@@ -353,68 +379,71 @@ impl App {
         shown.response.rect
     }
 
-    /// «Пресет [Свои настройки ▾] [+]»: saved precise settings, and saving
-    /// the current ones under a name.
-    fn precise_presets_ui(&mut self, ui: &mut Ui, width: f32) {
+    /// «Пресет [Свои настройки ▾] Кодек [H.264 ▾] [+]» in one line, the
+    /// names over the fields: saved precise settings, the codec (MP4 only:
+    /// `codec` is `None` for WebM), and saving the current ones under a name.
+    fn preset_row_ui(&mut self, ui: &mut Ui, width: f32, codec: Option<Option<&Known>>) {
         let current = self.config.current_precise_preset();
         let mut apply = None;
         let mut remove = None;
-        let (head, _) = ui.allocate_exact_size(vec2(width, LABEL_H), Sense::hover());
-        widgets::field_label(
-            &mut ui.new_child(
-                UiBuilder::new()
-                    .max_rect(head)
-                    .layout(Layout::left_to_right(Align::Center)),
-            ),
-            t("presets.label"),
-        );
-        ui.horizontal(|ui| {
-            const ROW_GAP: f32 = 8.0;
-            ui.spacing_mut().item_spacing.x = ROW_GAP;
+        let (preset_w, codec_w) = preset_widths(width, codec.is_some());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = PRESET_GAP;
             let selected = current.map_or(t("presets.custom").to_string(), |k| {
                 self.config.precise_presets[k].name.clone()
             });
-            egui::ComboBox::from_id_salt("precise-preset")
-                .icon(widgets::combo_icon)
-                .width(width - PLUS_W - ROW_GAP)
-                .truncate()
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    ui.set_min_width(220.0);
-                    if self.config.precise_presets.is_empty() {
-                        widgets::text(
-                            ui,
-                            t("presets.none"),
-                            theme::font(theme::SIZE_CAPTION),
-                            MUTED,
-                        );
-                    }
-                    for (k, p) in self.config.precise_presets.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(current == Some(k), &p.name).clicked() {
-                                apply = Some(k);
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if widgets::icon_button(
-                                    ui,
-                                    Icon::Close,
-                                    icons::HIT,
-                                    t("presets.delete"),
-                                )
-                                .clicked()
-                                {
-                                    remove = Some(k);
+            column(ui, preset_w, t("presets.label"), |ui| {
+                egui::ComboBox::from_id_salt("precise-preset")
+                    .icon(widgets::combo_icon)
+                    .width(preset_w)
+                    .truncate()
+                    .selected_text(&selected)
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(220.0);
+                        if self.config.precise_presets.is_empty() {
+                            widgets::text(
+                                ui,
+                                t("presets.none"),
+                                theme::font(theme::SIZE_CAPTION),
+                                MUTED,
+                            );
+                        }
+                        for (k, p) in self.config.precise_presets.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(current == Some(k), &p.name).clicked() {
+                                    apply = Some(k);
                                 }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::icon_button(
+                                        ui,
+                                        Icon::Close,
+                                        icons::HIT,
+                                        t("presets.delete"),
+                                    )
+                                    .clicked()
+                                    {
+                                        remove = Some(k);
+                                    }
+                                });
                             });
-                        });
-                    }
+                        }
+                    })
+                    .response
+                    .on_hover_text(&selected);
+            });
+            if let Some(known) = codec {
+                column(ui, codec_w, t("panels.codec"), |ui| {
+                    codec_combo(ui, "codec", &mut self.config.codec, codec_w, known)
                 });
-            let plus = widgets::icon_box_button(
-                ui,
-                Icon::Plus,
-                vec2(PLUS_W, theme::FIELD_H),
-                t("presets.save_hint"),
-            );
+            }
+            let plus = column(ui, PLUS_W, "", |ui| {
+                widgets::icon_box_button(
+                    ui,
+                    Icon::Plus,
+                    vec2(PLUS_W, theme::FIELD_H),
+                    t("presets.save_hint"),
+                )
+            });
             if plus.clicked() {
                 self.preset_name = current
                     .map(|k| self.config.precise_presets[k].name.clone())
@@ -475,8 +504,35 @@ impl App {
         }
     }
 
-    /// Size, frame rate, bitrates and sound of the precise mode, and going
-    /// back to the source's.
+    /// «Как у исходника» in the title of the video card: whether anything
+    /// differs from the source, and what it goes back to.
+    fn as_source(&self, info: &MediaInfo) -> (bool, String) {
+        let Some(doc) = &self.doc else {
+            return (false, String::new());
+        };
+        let source = export::precise_out(
+            info,
+            &Settings {
+                precise: PreciseSettings::default(),
+                ..self.export_settings(doc)
+            },
+        );
+        let hint = tr!(
+            "precise.reset_hint",
+            width = source.width,
+            height = source.height,
+            fps = fps_text(source.fps),
+            mbps = fps_text(source.video_kbps as f64 / 1000.0),
+            audio = if info.audio.is_empty() {
+                String::new()
+            } else {
+                tr!("precise.reset_audio", kbps = source.audio_kbps)
+            }
+        );
+        (self.config.precise != PreciseSettings::default(), hint)
+    }
+
+    /// Size, frame rate, bitrates and sound of the precise mode.
     fn precise_ui(&mut self, ui: &mut Ui, info: &MediaInfo, width: f32) {
         let Some(doc) = &self.doc else { return };
         let settings = self.export_settings(doc);
@@ -616,9 +672,6 @@ impl App {
                         p.video_mbps = Some(mbps);
                     }
                     r.on_hover_text(t("precise.video_hint"));
-                    if p.video_mbps.is_none() {
-                        widgets::hint(ui, t("precise.as_source"));
-                    }
                 });
             },
             |ui, col, (_, p)| {
@@ -663,36 +716,28 @@ impl App {
                 });
             },
         );
-        let (custom_fps, p) = state;
-        let reset = ui
-            .add_enabled_ui(*p != PreciseSettings::default(), |ui| {
-                widgets::action_link(ui, t("precise.reset"))
-            })
-            .inner
-            .on_hover_text(tr!(
-                "precise.reset_hint",
-                width = source.width,
-                height = source.height,
-                fps = fps_text(source.fps),
-                mbps = fps_text(source.video_kbps as f64 / 1000.0),
-                audio = if info.audio.is_empty() {
-                    String::new()
-                } else {
-                    tr!("precise.reset_audio", kbps = source.audio_kbps)
-                }
-            ));
-        if reset.clicked() {
-            *p = PreciseSettings::default();
-            *custom_fps = false;
-        }
     }
 
     /// «Кодировщик»: the default of the settings, or another one for this
-    /// export only, with what happens if it is not there.
-    fn encoder_ui(&mut self, ui: &mut Ui, w: f32, known: Option<&Known>) {
+    /// export only, with what happens if it is not there. `how` it encodes
+    /// is said on hover.
+    fn encoder_ui(&mut self, ui: &mut Ui, w: f32, known: Option<&Known>, how: Option<&str>) {
         let codec = self.config.codec;
         let chosen = self.encoder_choice();
         let mut picked = chosen;
+        let mut about: Vec<String> = how.map(String::from).into_iter().collect();
+        // «Авто» on the processor: why no video card.
+        if chosen == EncoderChoice::Auto
+            && self.resolved_encoder().encoder == Encoder::Cpu
+            && let Some(k) = known
+        {
+            if k.detection.notes.is_empty() {
+                about.push(t("panels.no_hw").into());
+            } else {
+                about.push(t("panels.hw_broken").into());
+                about.extend(k.detection.notes.iter().cloned());
+            }
+        }
         column(ui, w, t("panels.encoder"), |ui| {
             egui::ComboBox::from_id_salt("encoder")
                 .icon(widgets::combo_icon)
@@ -720,6 +765,14 @@ impl App {
                         if r.clicked() {
                             picked = choice;
                         }
+                    }
+                })
+                .response
+                .on_hover_ui(|ui| {
+                    // The choice itself too: a narrow panel may cut it.
+                    ui.label(encoder_label(chosen, codec, known));
+                    for line in &about {
+                        ui.label(line);
                     }
                 });
         });
@@ -790,27 +843,16 @@ impl App {
                 theme::font(theme::SIZE_CAPTION),
                 TEXT,
             );
-        } else if chosen == EncoderChoice::Auto
-            && resolved.encoder == Encoder::Cpu
-            && let Some(k) = known
-        {
-            let why = if k.detection.notes.is_empty() {
-                t("panels.no_hw").to_string()
-            } else {
-                format!(
-                    "{}\n{}",
-                    t("panels.hw_broken"),
-                    k.detection.notes.join("\n")
-                )
-            };
-            widgets::hint(ui, t("panels.cpu_encodes")).on_hover_text(why);
         }
         if self.encoder_override.is_some() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                widgets::hint(ui, t("panels.encoder_once"));
                 if widgets::link_sized(ui, t("common.reset"), false, theme::SIZE_CAPTION)
-                    .on_hover_text(t("panels.encoder_reset_hint"))
+                    .on_hover_text(format!(
+                        "{}\n{}",
+                        t("panels.encoder_once"),
+                        t("panels.encoder_reset_hint")
+                    ))
                     .clicked()
                 {
                     self.encoder_override = None;
@@ -826,8 +868,8 @@ impl App {
         }
     }
 
-    /// A GIF's frame rate and width. «Под размер» may lower both.
-    fn gif_ui(&mut self, ui: &mut Ui, w: f32, fit: bool) {
+    /// A GIF's frame rate and width. «Под размер» may lower both (its hint says so).
+    fn gif_ui(&mut self, ui: &mut Ui, w: f32) {
         let rates: Vec<String> = config::GIF_FPS.iter().map(u32::to_string).collect();
         let tabs: Vec<widgets::Tab> = rates
             .iter()
@@ -863,10 +905,6 @@ impl App {
         if widgets::segmented_tabs(ui, &mut k, &tabs, Some(w)).changed() {
             self.config.gif_width = config::GIF_WIDTHS[k];
         }
-        if fit {
-            widgets::hint(ui, t("gif.fit_hint"));
-        }
-        widgets::hint(ui, t("gif.no_sound"));
     }
 
     /// «Имя файла»: the name the next export gets, without its extension
@@ -897,12 +935,33 @@ impl App {
                 ..widgets::Field::default()
             },
         )
-        .on_hover_text(t("panels.name_hint"));
+        .on_hover_text(format!(
+            "{}\n{}\n{}",
+            t("panels.name_hint"),
+            tr!("panels.name_fields", fields = export::field_list(false)),
+            t("panels.name_rule")
+        ));
         if field.changed() {
             let text = self.name_edit.trim();
             self.config.export_name =
                 (!text.is_empty() && text != rendered).then(|| text.to_string());
         }
+    }
+
+    /// A card of the export panel that folds; the settings remember which are
+    /// folded by `id`. Returns how far it is open.
+    fn card(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        title: &str,
+        side: impl FnOnce(&mut Ui),
+        add: impl FnOnce(&mut Self, &mut Ui, f32),
+    ) -> anim::Fold {
+        let mut open = self.config.card_open(id);
+        let fold = widgets::section(ui, id, title, &mut open, side, |ui, w| add(self, ui, w));
+        self.config.set_card_open(id, open);
+        fold
     }
 
     fn export_settings_ui(&mut self, ui: &mut Ui, status: &SizeStatus) {
@@ -933,13 +992,15 @@ impl App {
         });
         // MP4, WebM or GIF: the last one chosen.
         let format = self.config.output_format;
-        widgets::section(ui, t("panels.format"), |ui, w| {
-            format_tabs(ui, &mut self.config.output_format, Some(w));
-            if format != OutputFormat::Mp4 {
-                // Neither has a video card encoder ffmpeg drives here.
-                widgets::hint(ui, t("format.cpu_only")).on_hover_text(t("format.cpu_only_hint"));
-            }
-        });
+        self.card(
+            ui,
+            "format",
+            t("panels.format"),
+            |_| {},
+            |app, ui, w| {
+                format_tabs(ui, &mut app.config.output_format, Some(w));
+            },
+        );
         // Only what the chosen mode uses: no greyed-out leftovers.
         let mut mode = self.config.mode;
         let modes = modes_for(format);
@@ -948,72 +1009,101 @@ impl App {
         } else {
             t("panels.mode_format")
         };
-        widgets::section(ui, title, |ui, w| {
-            mode_tabs(ui, &mut mode, modes, Some(w));
-            match (format, mode) {
-                (OutputFormat::Gif, _) => {
-                    self.gif_ui(ui, w, mode == ExportMode::FitSize);
-                }
-                (OutputFormat::WebM, ExportMode::Precise) => self.precise_presets_ui(ui, w),
-                (OutputFormat::WebM, ExportMode::FitSize) => {
-                    widgets::hint(ui, t("panels.webm_two_pass"));
-                }
-                (OutputFormat::WebM, ExportMode::Fast) => {
-                    widgets::hint(ui, t("panels.webm_quality"));
-                }
-                (_, ExportMode::Precise) => {
-                    self.precise_presets_ui(ui, w);
-                    column(ui, w, t("panels.codec"), |ui| {
-                        codec_combo(ui, "codec", &mut self.config.codec, w, detection.as_ref())
-                    });
-                    self.encoder_ui(ui, w, detection.as_ref());
-                }
-                (_, ExportMode::FitSize) => {
-                    column(ui, w, t("panels.codec"), |ui| {
-                        codec_combo(
-                            ui,
-                            "fit-codec",
-                            &mut self.config.codec,
-                            w,
-                            detection.as_ref(),
-                        )
-                    });
-                    self.encoder_ui(ui, w, detection.as_ref());
-                    let how = if self.av1_on_cpu().is_some() {
-                        t("panels.cpu_av1_one_pass")
-                    } else if self.resolved_encoder().encoder == Encoder::Cpu {
-                        t("panels.cpu_two_pass")
-                    } else {
-                        t("panels.gpu_one_pass")
-                    };
-                    widgets::hint(ui, how);
-                }
-                (_, ExportMode::Fast) => {}
-            }
+        let warn = |ui: &mut Ui| {
             if let Some(warning) = &status.warning {
                 widgets::text(ui, warning, theme::font(theme::SIZE_CAPTION), TEXT);
             }
-        });
+        };
+        let fold = self.card(
+            ui,
+            "mode",
+            title,
+            |_| {},
+            |app, ui, w| {
+                mode_tabs(ui, &mut mode, modes, Some(w));
+                match (format, mode) {
+                    (OutputFormat::Gif, _) => app.gif_ui(ui, w),
+                    (OutputFormat::WebM, ExportMode::Precise) => app.preset_row_ui(ui, w, None),
+                    (OutputFormat::WebM, _) => {}
+                    (_, ExportMode::Precise) => {
+                        app.preset_row_ui(ui, w, Some(detection.as_ref()));
+                        app.encoder_ui(ui, w, detection.as_ref(), None);
+                    }
+                    (_, ExportMode::FitSize) => {
+                        column(ui, w, t("panels.codec"), |ui| {
+                            codec_combo(
+                                ui,
+                                "fit-codec",
+                                &mut app.config.codec,
+                                w,
+                                detection.as_ref(),
+                            )
+                        });
+                        let how = if app.av1_on_cpu().is_some() {
+                            t("panels.cpu_av1_one_pass")
+                        } else if app.resolved_encoder().encoder == Encoder::Cpu {
+                            t("panels.cpu_two_pass")
+                        } else {
+                            t("panels.gpu_one_pass")
+                        };
+                        app.encoder_ui(ui, w, detection.as_ref(), Some(how));
+                    }
+                    (_, ExportMode::Fast) => {}
+                }
+                warn(ui);
+            },
+        );
+        // A warning is not folded away with its card.
+        if status.warning.is_some() {
+            anim::unfold(ui, "mode-warning", fold.back(), 0.0, warn);
+        }
         // A GIF has no precise settings: its width and rate are above.
         match mode {
             ExportMode::Precise if format != OutputFormat::Gif => {
-                widgets::section(ui, t("panels.video"), |ui, w| self.precise_ui(ui, &info, w));
+                let (differs, hint) = self.as_source(&info);
+                let mut reset = false;
+                self.card(
+                    ui,
+                    "video",
+                    t("panels.video"),
+                    |ui| {
+                        reset = ui
+                            .add_enabled_ui(differs, |ui| {
+                                widgets::action_link(ui, t("precise.reset"))
+                            })
+                            .inner
+                            .on_hover_text(&hint)
+                            .on_disabled_hover_text(&hint)
+                            .clicked();
+                    },
+                    |app, ui, w| app.precise_ui(ui, &info, w),
+                );
+                if reset {
+                    self.config.precise = PreciseSettings::default();
+                    self.custom_fps = false;
+                }
             }
             ExportMode::Precise => {}
             ExportMode::FitSize => {
-                widgets::section(ui, t("panels.file_size"), |ui, w| {
-                    widgets::field_label(ui, t("panels.limit_mb"));
-                    limit_switch(
-                        ui,
-                        &mut self.config,
-                        &mut self.custom_limit,
-                        w,
-                        widgets::TABS_H,
-                    );
-                    if let Some(plan) = &status.plan {
-                        widgets::text(ui, plan, theme::font(theme::SIZE_CAPTION), MUTED);
-                    }
-                });
+                self.card(
+                    ui,
+                    "size",
+                    t("panels.file_size"),
+                    |_| {},
+                    |app, ui, w| {
+                        widgets::field_label(ui, t("panels.limit_mb"));
+                        limit_switch(
+                            ui,
+                            &mut app.config,
+                            &mut app.custom_limit,
+                            w,
+                            widgets::TABS_H,
+                        );
+                        if let Some(plan) = &status.plan {
+                            widgets::text(ui, plan, theme::font(theme::SIZE_CAPTION), MUTED);
+                        }
+                    },
+                );
             }
             ExportMode::Fast => {}
         }
@@ -1029,6 +1119,7 @@ impl App {
                 .collect();
             let mut gains = false;
             let unit = self.config.volume_unit;
+            let mut open = self.config.card_open("audio");
             let audio_mode = &mut self.config.audio_mode;
             let Some(doc) = &mut self.doc else { return };
             let peaks: Vec<Option<f32>> = {
@@ -1043,143 +1134,182 @@ impl App {
                     })
                     .collect()
             };
-            widgets::section(ui, t("panels.audio"), |ui, _| {
-                if info.audio.len() >= 2 {
-                    widgets::radio_value(ui, audio_mode, AudioMode::Mix, t("panels.mix"))
-                        .on_hover_text(t("panels.mix_hint"));
-                    widgets::radio_value(ui, audio_mode, AudioMode::Separate, t("panels.separate"))
-                        .on_hover_text(t("panels.separate_hint"));
-                }
-                // Name 80 wide, the slider in between, the value in its own column.
-                for (k, stream) in info.audio.iter().enumerate() {
-                    let Some(setting) = doc.tracks.get_mut(k) else {
-                        continue;
-                    };
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let (name_rect, _) =
-                            ui.allocate_exact_size(vec2(TRACK_NAME_W, 22.0), Sense::hover());
-                        let mut name = ui.new_child(
-                            UiBuilder::new()
-                                .max_rect(name_rect)
-                                .layout(Layout::left_to_right(Align::Center)),
-                        );
-                        let color = if setting.enabled { TEXT } else { DIM };
-                        if widgets::text_truncated(
-                            &mut name,
-                            stream.label(k),
-                            theme::font(theme::SIZE_BODY),
-                            color,
-                        )
-                        .interact(Sense::click())
-                        .on_hover_text(&track_hints[k])
-                        .clicked()
-                        {
-                            setting.enabled = !setting.enabled;
-                            gains = true;
-                        }
-                        let mut gain = setting.volume;
-                        if widgets::volume(
+            widgets::section(
+                ui,
+                "audio",
+                t("panels.audio"),
+                &mut open,
+                |_| {},
+                |ui, _| {
+                    if info.audio.len() >= 2 {
+                        widgets::radio_value(ui, audio_mode, AudioMode::Mix, t("panels.mix"))
+                            .on_hover_text(t("panels.mix_hint"));
+                        widgets::radio_value(
                             ui,
-                            ("panel-volume", k),
-                            &mut gain,
-                            ui.available_width(),
-                            !setting.enabled,
-                            unit,
-                            peaks[k],
-                            true,
+                            audio_mode,
+                            AudioMode::Separate,
+                            t("panels.separate"),
                         )
-                        .changed()
-                        {
-                            setting.volume = gain.clamp(0.0, framecut_core::gain::max_gain());
-                            gains = true;
-                        }
-                    });
-                    // Louder than the source: the peaks would go past full
-                    // scale; the export's limiter holds them, at a cost.
-                    if setting.enabled && framecut_core::gain::may_clip(setting.volume, peaks[k]) {
-                        widgets::hint(ui, t("panels.volume_clips"));
+                        .on_hover_text(t("panels.separate_hint"));
                     }
-                }
-                let why = t("panels.audio_soon");
-                let mut off = false;
-                for label in [t("panels.level_mic"), t("panels.duck_game")] {
-                    ui.add_enabled_ui(false, |ui| widgets::checkbox(ui, &mut off, label, TEXT))
-                        .inner
-                        .on_disabled_hover_text(why);
-                }
-            });
+                    // Name 80 wide, the slider in between, the value in its own column.
+                    for (k, stream) in info.audio.iter().enumerate() {
+                        let Some(setting) = doc.tracks.get_mut(k) else {
+                            continue;
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (name_rect, _) =
+                                ui.allocate_exact_size(vec2(TRACK_NAME_W, 22.0), Sense::hover());
+                            let mut name = ui.new_child(
+                                UiBuilder::new()
+                                    .max_rect(name_rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                            );
+                            let color = if setting.enabled { TEXT } else { DIM };
+                            if widgets::text_truncated(
+                                &mut name,
+                                stream.label(k),
+                                theme::font(theme::SIZE_BODY),
+                                color,
+                            )
+                            .interact(Sense::click())
+                            .on_hover_text(&track_hints[k])
+                            .clicked()
+                            {
+                                setting.enabled = !setting.enabled;
+                                gains = true;
+                            }
+                            let mut gain = setting.volume;
+                            if widgets::volume(
+                                ui,
+                                ("panel-volume", k),
+                                &mut gain,
+                                ui.available_width(),
+                                !setting.enabled,
+                                unit,
+                                peaks[k],
+                                true,
+                            )
+                            .changed()
+                            {
+                                setting.volume = gain.clamp(0.0, framecut_core::gain::max_gain());
+                                gains = true;
+                            }
+                        });
+                        // Louder than the source: the peaks would go past full
+                        // scale; the export's limiter holds them, at a cost.
+                        if setting.enabled
+                            && framecut_core::gain::may_clip(setting.volume, peaks[k])
+                        {
+                            widgets::hint(ui, t("panels.volume_clips"));
+                        }
+                    }
+                    let why = t("panels.audio_soon");
+                    let mut off = false;
+                    for label in [t("panels.level_mic"), t("panels.duck_game")] {
+                        ui.add_enabled_ui(false, |ui| widgets::checkbox(ui, &mut off, label, TEXT))
+                            .inner
+                            .on_disabled_hover_text(why);
+                    }
+                },
+            );
             if gains {
                 self.player.set_gains(&doc.gains());
             }
+            self.config.set_card_open("audio", open);
         }
 
-        widgets::section(ui, t("panels.result"), |ui, w| {
-            self.folders_ui(ui, w);
-            ui.add_space(2.0);
-            widgets::field_label(ui, t("panels.file_name"));
-            self.name_field_ui(ui, w, &template_name, container);
-            if plan.changed {
-                widgets::hint(ui, t("panels.bad_chars"));
-            }
-            widgets::hint(
-                ui,
-                &tr!("panels.name_fields", fields = export::field_list(false)),
-            );
-            let font = theme::font(theme::SIZE_CAPTION);
-            let saved_as = tr!("panels.saved_as", file = file_name);
-            let shown = widgets::fit_end(ui, &saved_as, &font, w);
-            let full = match &dir {
-                Some(d) => d.join(&file_name).display().to_string(),
-                None => file_name.clone(),
-            };
-            widgets::text(ui, shown, font, MUTED).on_hover_text(full);
-            if taken {
-                widgets::hint(ui, t("panels.file_exists"));
-            }
-            if self.config.export_name.is_some() {
-                if widgets::action_link(ui, t("panels.back_to_template"))
-                    .on_hover_text(tr!(
-                        "panels.back_to_template_hint",
-                        template = self.config.name_template.as_str()
-                    ))
-                    .clicked()
-                {
-                    self.config.export_name = None;
-                    self.name_edit.clear();
+        // What the name field shows, as the names above were made from it.
+        let in_field = self
+            .config
+            .export_name
+            .clone()
+            .unwrap_or_else(|| template_name.clone());
+        let fold = self.card(
+            ui,
+            "result",
+            t("panels.result"),
+            |_| {},
+            |app, ui, w| {
+                widgets::field_label(ui, t("panels.file_name"));
+                app.name_field_ui(ui, w, &template_name, container);
+                // Only when the file is called something else than the field says.
+                if name_differs(&in_field, &file_name, container.extension()) {
+                    let font = theme::font(theme::SIZE_CAPTION);
+                    let saved_as = tr!("panels.saved_as", file = file_name);
+                    let shown = widgets::fit_end(ui, &saved_as, &font, w);
+                    let mut about = vec![match &dir {
+                        Some(d) => d.join(&file_name).display().to_string(),
+                        None => file_name.clone(),
+                    }];
+                    if plan.changed {
+                        about.push(t("panels.bad_chars").into());
+                    }
+                    if taken {
+                        about.push(t("panels.file_exists").into());
+                    }
+                    widgets::text(ui, shown, font, MUTED).on_hover_text(about.join("\n"));
                 }
-            } else {
-                widgets::hint(ui, t("panels.name_rule"));
-            }
-            ui.add_space(2.0);
-            widgets::checkbox(
-                ui,
-                &mut self.config.auto_copy_to_clipboard,
-                t("panels.auto_copy"),
-                TEXT,
-            )
-            .on_hover_text(t("panels.auto_copy_hint"));
-            widgets::checkbox(
-                ui,
-                &mut self.config.trash_source_after_export,
-                t("export.trash_source"),
-                TEXT,
-            )
-            .on_hover_text(t("set.trash_source_desc"));
-            widgets::hint(ui, t("export.trash_source_desc"));
-        });
-        if self.checks_hidden {
-            widgets::section(ui, t("panels.view"), |ui, _| {
-                widgets::checkbox(ui, &mut self.config.loop_playback, t("action.loop"), TEXT)
-                    .on_hover_text(t("view.loop_hint"));
+                if app.config.export_name.is_some()
+                    && widgets::action_link(ui, t("panels.back_to_template"))
+                        .on_hover_text(tr!(
+                            "panels.back_to_template_hint",
+                            template = app.config.name_template.as_str()
+                        ))
+                        .clicked()
+                {
+                    app.config.export_name = None;
+                    app.name_edit.clear();
+                }
+                ui.add_space(2.0);
+                app.folders_ui(ui, w);
+                ui.add_space(2.0);
                 widgets::checkbox(
                     ui,
-                    &mut self.config.show_keyframes,
-                    t("view.keyframes"),
+                    &mut app.config.auto_copy_to_clipboard,
+                    t("panels.auto_copy"),
                     TEXT,
                 )
-                .on_hover_text(t("view.keyframes_hint"));
+                .on_hover_text(t("panels.auto_copy_hint"));
+                widgets::checkbox(
+                    ui,
+                    &mut app.config.trash_source_after_export,
+                    t("export.trash_source"),
+                    TEXT,
+                )
+                .on_hover_text(t("set.trash_source_desc"));
+            },
+        );
+        // Why «Экспорт» waits is not folded away either.
+        if !self.folders_ready() {
+            anim::unfold(ui, "result-folders", fold.back(), 0.0, |ui| {
+                widgets::text(
+                    ui,
+                    t("folders.pick_one"),
+                    theme::font(theme::SIZE_CAPTION),
+                    TEXT,
+                );
             });
+        }
+        if self.checks_hidden {
+            self.card(
+                ui,
+                "view",
+                t("panels.view"),
+                |_| {},
+                |app, ui, _| {
+                    widgets::checkbox(ui, &mut app.config.loop_playback, t("action.loop"), TEXT)
+                        .on_hover_text(t("view.loop_hint"));
+                    widgets::checkbox(
+                        ui,
+                        &mut app.config.show_keyframes,
+                        t("view.keyframes"),
+                        TEXT,
+                    )
+                    .on_hover_text(t("view.keyframes_hint"));
+                },
+            );
         }
         self.set_export_mode(mode);
     }
@@ -1260,7 +1390,291 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::fps_text;
+    use eframe::egui::Role;
+    use framecut_core::config::Config;
+    use framecut_core::i18n::Lang;
+
+    use super::super::uitest::Screen;
+    use super::*;
+
+    /// The export panel of an open file, in the precise mode.
+    fn screen(width: f32) -> Screen {
+        let config = Config {
+            mode: ExportMode::Precise,
+            panel_right_w: width,
+            ..Config::default()
+        };
+        let mut s = Screen::new(vec2(1600.0, 2400.0), config);
+        s.open_video();
+        s.draw();
+        s
+    }
+
+    #[test]
+    fn preset_and_codec_share_a_line() {
+        for width in [200.0, 297.0, 460.0] {
+            let (preset, codec) = preset_widths(width, true);
+            assert!((preset + codec + PLUS_W + 2.0 * PRESET_GAP - width).abs() < 0.01);
+            assert!((preset / (preset + codec) - 0.55).abs() < 0.01);
+            assert_eq!(
+                preset_widths(width, false),
+                (width - PLUS_W - PRESET_GAP, 0.0)
+            );
+        }
+        for lang in Lang::ALL {
+            i18n::scoped(lang, || {
+                // The least width the panel goes to, and the most.
+                for width in [0.0, 520.0] {
+                    let mut s = screen(width);
+                    let long = "Очень длинное название пресета, которое никуда не поместится";
+                    s.app.config.precise.video_mbps = Some(3.0);
+                    s.app.config.save_precise_preset(long);
+                    s.draw();
+                    let preset = s.one(Role::ComboBox, long).rect;
+                    let codec = s.one(Role::ComboBox, "H.264").rect;
+                    let plus = s.one(Role::Button, t("presets.save_hint")).rect;
+                    // The frame rate is the list on the right of the first line.
+                    let fps = s
+                        .all(Role::ComboBox, t("precise.original_f"))
+                        .into_iter()
+                        .map(|c| c.rect)
+                        .max_by(|a, b| (a.right() - a.top()).total_cmp(&(b.right() - b.top())))
+                        .unwrap();
+                    let what = format!("{lang:?} {width}: {preset:?} {codec:?} {plus:?} {fps:?}");
+                    for r in [codec, plus] {
+                        assert!((r.top() - preset.top()).abs() < 0.6, "{what}");
+                        assert!((r.height() - preset.height()).abs() < 0.6, "{what}");
+                    }
+                    assert!(preset.right() < codec.left(), "{what}");
+                    assert!(codec.right() < plus.left(), "{what}");
+                    assert!((plus.right() - fps.right()).abs() <= 1.5, "{what}");
+                    // Room for the longest codec name beside its arrow.
+                    assert!(codec.width() >= 80.0, "{what}");
+                    // «Как у исходника»: in the title above, to the same edge.
+                    let source = s.one(Role::Link, t("precise.reset")).rect;
+                    assert!(
+                        (source.right() - fps.right()).abs() <= 1.5,
+                        "{source:?} {what}"
+                    );
+                    let title = s.one(Role::Button, t("panels.video")).rect;
+                    assert!(title.contains_rect(source), "{title:?} {source:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_card_folds_by_its_title_and_stays_folded() {
+        i18n::scoped(Lang::Ru, || {
+            let mut s = screen(400.0);
+            let title = |s: &Screen| s.one(Role::Button, t("panels.video")).rect;
+            let open_h = title(&s);
+            assert_eq!(s.all(Role::ComboBox, t("precise.original_f")).len(), 1);
+            // The far end of the line, left of «Как у исходника», will do.
+            let link = s.one(Role::Link, t("precise.reset"));
+            assert!(!link.enabled);
+            s.click(pos2(link.rect.left() - 20.0, open_h.center().y));
+            assert_eq!(s.app.config.folded_cards, ["video"]);
+            assert!(s.all(Role::ComboBox, t("precise.original_f")).is_empty());
+            s.click(title(&s).left_center() + vec2(18.0, 0.0));
+            assert!(s.app.config.folded_cards.is_empty());
+            // «Как у исходника» greyed out, then not: never folds.
+            s.click(s.one(Role::Link, t("precise.reset")).rect.center());
+            assert!(s.app.config.folded_cards.is_empty());
+            s.app.config.precise.video_mbps = Some(3.0);
+            s.draw();
+            s.click(s.one(Role::Link, t("precise.reset")).rect.center());
+            assert_eq!(s.app.config.precise, PreciseSettings::default());
+            assert!(s.app.config.folded_cards.is_empty());
+            // Every card of this mode folds to its title alone.
+            for (id, name) in [
+                ("format", "panels.format"),
+                ("mode", "panels.mode_format"),
+                ("audio", "panels.audio"),
+                ("result", "panels.result"),
+            ] {
+                let r = s.one(Role::Button, t(name)).rect;
+                s.click(r.center());
+                assert!(!s.app.config.card_open(id), "{id}");
+            }
+            assert!(s.all(Role::ComboBox, "H.264").is_empty());
+            assert!(s.all(Role::CheckBox, t("panels.auto_copy")).is_empty());
+        });
+    }
+
+    /// Everything below «Видео» goes with it, a little every frame, while
+    /// what is in it keeps its place and width.
+    #[test]
+    fn a_card_runs_open_and_shut() {
+        const FRAME: f64 = 0.016;
+        i18n::scoped(Lang::Ru, || {
+            let mut s = screen(400.0);
+            let video = |s: &Screen| s.one(Role::Button, t("panels.video")).rect;
+            let audio = |s: &Screen| s.one(Role::Button, t("panels.audio")).rect.top();
+            let export = |s: &Screen| s.one(Role::Button, t("export.button")).rect;
+            let lists = |s: &Screen| -> Vec<Rect> {
+                let all = s.all(Role::ComboBox, t("precise.original_f"));
+                all.into_iter().map(|c| c.rect).collect()
+            };
+            let head = video(&s).left_center() + vec2(18.0, 0.0);
+            // The summary at one height: its line about the time comes by the
+            // clock, and with «Подогнать под лимит» it is longer than its place.
+            s.app.config.size_limit_mb = 1000.0;
+            s.draw();
+            let (open, inside, button) = (audio(&s), lists(&s), export(&s));
+            s.click(head);
+            let shut = audio(&s);
+            assert!(open - shut > 100.0, "{open} {shut}");
+            assert!(lists(&s).is_empty());
+            s.click(head);
+            assert_eq!(audio(&s), open, "without motion: at once");
+
+            s.app.config.animations = true;
+            s.app.system_anim = true;
+            // Cubic ease-out over 160 ms: no frame goes further than this.
+            let most = (open - shut) * 3.0 * 0.016 / 0.16 + 1.0;
+            let run = |s: &mut Screen, to: f32, frames: usize| {
+                let mut at = audio(s);
+                let mut steps = Vec::new();
+                for _ in 0..frames {
+                    s.frame_after(FRAME, Vec::new());
+                    let next = audio(s);
+                    let step = next - at;
+                    assert!(step.abs() <= most, "{step} of {most}");
+                    assert!(step * (to - at) >= 0.0, "back by {step}");
+                    let now = lists(s);
+                    assert!(now.is_empty() || now == inside, "{now:?} {inside:?}");
+                    assert_eq!(export(s), button, "the button stays");
+                    steps.push(step.abs());
+                    at = next;
+                }
+                steps
+            };
+            // Shut: nothing moves on the click itself, the last steps are the least.
+            s.press(head);
+            assert_eq!(audio(&s), open);
+            let steps = run(&mut s, shut, 12);
+            assert_eq!(audio(&s), shut);
+            assert!(steps[0] > steps[5] && steps[9] < 2.0, "{steps:?}");
+            assert_eq!(steps[10..], [0.0, 0.0], "{steps:?}");
+            // Open again.
+            s.press(head);
+            assert_eq!(audio(&s), shut);
+            run(&mut s, open, 12);
+            assert_eq!(audio(&s), open);
+            // Turned round after four frames: from where it is.
+            s.frame_after(FRAME, vec![egui::Event::PointerMoved(head)]);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: head,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            s.frame_after(FRAME, vec![button(true), button(false)]);
+            run(&mut s, shut, 4);
+            let midway = audio(&s);
+            assert!(midway < open && midway > shut);
+            s.frame_after(FRAME, vec![button(true), button(false)]);
+            assert!(s.app.config.card_open("video"));
+            assert!((audio(&s) - midway).abs() <= most, "{midway} {}", audio(&s));
+            run(&mut s, open, 12);
+            assert_eq!(audio(&s), open);
+            // Windows' own animations are off: at once.
+            s.app.system_anim = false;
+            s.press(head);
+            assert_eq!(audio(&s), shut);
+        });
+    }
+
+    /// Folded since the start: folded on the first frame, and the first
+    /// opening runs like any other.
+    #[test]
+    fn a_card_folded_since_the_start_opens_smoothly() {
+        i18n::scoped(Lang::Ru, || {
+            let config = Config {
+                mode: ExportMode::Precise,
+                folded_cards: vec!["video".into()],
+                ..Config::default()
+            };
+            let mut s = Screen::new(vec2(1600.0, 2400.0), config);
+            s.app.config.animations = true;
+            s.open_video();
+            s.app.system_anim = true;
+            let audio = |s: &Screen| s.one(Role::Button, t("panels.audio")).rect.top();
+            let shut = audio(&s);
+            assert!(s.all(Role::ComboBox, t("precise.original_f")).is_empty());
+            s.press(s.one(Role::Button, t("panels.video")).rect.left_center() + vec2(18.0, 0.0));
+            assert_eq!(audio(&s), shut, "the click only measures");
+            s.frame_after(0.016, Vec::new());
+            let first = audio(&s) - shut;
+            s.frame_after(0.144, Vec::new());
+            let all = audio(&s) - shut;
+            assert!(
+                all > 100.0 && (first / all - 0.271).abs() < 0.02,
+                "{first} of {all}"
+            );
+        });
+    }
+
+    #[test]
+    fn tab_passes_folded_cards_by() {
+        i18n::scoped(Lang::Ru, || {
+            let mut s = screen(400.0);
+            s.app.config.animations = true;
+            // Tab hides the side panels until it is given another key.
+            s.app.config.keybinds.set(Action::TogglePanels, None);
+            let video = s.one(Role::Button, t("panels.video")).rect;
+            // How many stops are inside: whatever is in the panel between the
+            // two titles, or cut off already.
+            let round = |s: &mut Screen| {
+                let inside: Vec<Rect> = s
+                    .controls()
+                    .into_iter()
+                    .filter(|r| {
+                        let audio = s.one(Role::Button, t("panels.audio")).rect;
+                        r.left() > 1100.0 && r.top() > video.bottom() && r.top() < audio.top()
+                    })
+                    .collect();
+                let at: Vec<Rect> = (0..150).filter_map(|_| s.tab()).collect();
+                let title = |r: &&Rect| (r.top() - video.top()).abs() < 1.0;
+                assert!(at.iter().any(|r| title(&r)), "the title");
+                at.iter().filter(|r| inside.contains(r)).count()
+            };
+            assert!(round(&mut s) > 0, "open: Tab goes in");
+            s.app.system_anim = true;
+            s.press(video.left_center() + vec2(18.0, 0.0));
+            // While it folds as well (0.3 s, 2 ms a Tab).
+            assert_eq!(round(&mut s), 0);
+        });
+    }
+
+    #[test]
+    fn the_result_starts_with_the_name() {
+        i18n::scoped(Lang::Ru, || {
+            let mut s = screen(400.0);
+            let top = |s: &Screen, text: &str| s.one(Role::Label, text).rect.top();
+            let name = top(&s, t("panels.file_name"));
+            let folders = top(&s, t("folders.title"));
+            let add = s.one(Role::Link, t("folders.add")).rect.top();
+            let copy = s.one(Role::CheckBox, t("panels.auto_copy")).rect.top();
+            assert!(name < folders && folders < add && add < copy);
+            // Said again under the field only when it is another name.
+            let prefix = t("panels.saved_as").replace("{file}", "");
+            assert!(!s.dump().contains(prefix.trim()), "{}", s.dump());
+            s.app.config.export_name = Some("{имя} - 1".into());
+            s.draw();
+            assert!(s.dump().contains(prefix.trim()), "{}", s.dump());
+        });
+    }
+
+    #[test]
+    fn a_name_is_repeated_only_when_it_changes() {
+        assert!(!name_differs("clip", "clip.mp4", "mp4"));
+        assert!(!name_differs(" clip.v2 ", "clip.v2.mp4", "mp4"));
+        assert!(name_differs("clip", "clip (2).mp4", "mp4"), "a number");
+        assert!(name_differs("{name}", "clip.mp4", "mp4"), "a field");
+        assert!(name_differs("a:b", "a_b.mp4", "mp4"), "a character");
+    }
 
     #[test]
     fn frame_rates_as_people_write_them() {

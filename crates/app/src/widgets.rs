@@ -2048,9 +2048,22 @@ pub fn scroll_area<R>(
 }
 
 /// A card of settings: a slightly lighter surface with a thin edge, radius
-/// 8, 14 inside, a small capital title. `add` gets the width inside.
-pub fn section<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui, f32) -> R) -> R {
+/// 8, 14 inside, a small capital title with an arrow before it. A click
+/// anywhere on the title's line folds the card to that line and opens it
+/// again (`open`), running there ([`anim::fold`], kept by `id`). `side` draws
+/// against the line's right edge, and a click there does not fold. `add` gets
+/// the width inside; it is not called for a folded card. Returns how far the
+/// card is open.
+pub fn section(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    open: &mut bool,
+    side: impl FnOnce(&mut Ui),
+    add: impl FnOnce(&mut Ui, f32),
+) -> anim::Fold {
     const PAD: f32 = 14.0;
+    const HEAD_H: f32 = 20.0;
     let inner_w = (ui.available_width() - 2.0 * PAD - 2.0).max(1.0);
     egui::Frame::new()
         .fill(theme::CARD)
@@ -2060,12 +2073,70 @@ pub fn section<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui, f32) -> R)
         .show(ui, |ui| {
             ui.set_width(inner_w);
             ui.spacing_mut().item_spacing.y = 6.0;
-            section_title(ui, title);
-            ui.add_space(2.0);
-            add(ui, inner_w)
+            let (head, _) = ui.allocate_exact_size(vec2(inner_w, HEAD_H), Sense::hover());
+            // The whole line, up to the card's edges.
+            let key = egui::Id::unique(("card", id));
+            let below = if *open { 4.0 } else { PAD };
+            let line = Rect::from_min_max(
+                head.min - vec2(PAD, PAD),
+                pos2(head.right() + PAD, head.bottom() + below),
+            );
+            let resp = ui.interact(line, key, Sense::click());
+            // After the line, so it lies over it and takes its own clicks.
+            let mut right = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(head)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            side(&mut right);
+            let taken = right.min_rect();
+            let on_side = resp
+                .interact_pointer_pos()
+                .is_some_and(|p| taken.width() > 0.0 && taken.contains(p));
+            if resp.clicked() && !on_side {
+                *open = !*open;
+            }
+            let enabled = ui.is_enabled();
+            resp.widget_info(|| WidgetInfo::selected(Role::Button, enabled, *open, title));
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let fold = anim::fold(ui.ctx(), key, *open);
+            let color = if resp.hovered() { TEXT } else { DIM };
+            let at = pos2(head.left() + FOLD_W / 2.0 - 2.0, head.center().y);
+            icons::paint_fold(ui.painter(), at, FOLD_ICON, color, fold.t);
+            focus_ring(ui, &resp, line.shrink(4.0), theme::R_INNER);
+            let mut name = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(head.with_min_x(head.left() + FOLD_W))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            section_title(&mut name, title);
+            // Cut off at the card's edge, inside its line.
+            let shown = anim::unfold(ui, id, fold, PAD - 1.0, |ui| {
+                add(ui, inner_w);
+                ui.min_rect()
+            });
+            // Tab does not lead into a card that is folding.
+            if let Some(body) = shown
+                && !*open
+                && let Some(focused) = ui.memory(|m| m.focused())
+                && focused != resp.id
+                && ui
+                    .ctx()
+                    .read_response(focused)
+                    .is_some_and(|r| r.layer_id == ui.layer_id() && body.contains(r.rect.center()))
+            {
+                resp.request_focus();
+            }
+            fold
         })
         .inner
 }
+
+/// A card's arrow, and from the arrow's left edge to the title.
+const FOLD_ICON: f32 = 13.0;
+pub const FOLD_W: f32 = 18.0;
 
 /// Room around a [`section`] besides its content: 14 inside on each side and the edge.
 pub const SECTION_SIDES: f32 = 2.0 * 14.0 + 2.0;

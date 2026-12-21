@@ -472,7 +472,8 @@ pub const ANIM_DIALOG_MS: f32 = 150.0;
 pub const ANIM_CLOSE_MS: f32 = 120.0;
 /// How far a window or a notice rises while it comes in.
 pub const ANIM_RISE: f32 = 8.0;
-/// A block that opens («Подробности», the compressing list) grows to its height.
+/// A block that opens («Подробности», the compressing list, a card of the
+/// export panel) grows to its height.
 pub const ANIM_REVEAL_MS: f32 = 160.0;
 /// A progress bar follows the work this far behind, at most.
 pub const ANIM_PROGRESS_MS: f32 = 180.0;

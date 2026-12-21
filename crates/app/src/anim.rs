@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Color32, Context, Id, LayerId, Order, Rect, Sense, Ui, UiBuilder, epaint::ClippedShape,
-    layers::ShapeIdx, vec2,
+    layers::ShapeIdx, pos2, vec2,
 };
 use eframe::emath::TSTransform;
 
@@ -30,6 +30,9 @@ pub struct Gate {
     pub ui: bool,
     /// Windows, dialogs, notices and progress bars.
     pub windows: bool,
+    /// The cards of the export panel, also while playing or encoding: they
+    /// move once, on a click. Also off when Windows' own animations are.
+    pub cards: bool,
 }
 
 impl Gate {
@@ -41,6 +44,7 @@ impl Gate {
         Self {
             ui: windows && !busy,
             windows,
+            cards: windows,
         }
     }
 }
@@ -50,6 +54,7 @@ impl Gate {
 pub enum Kind {
     Ui,
     Window,
+    Card,
 }
 
 fn gate_id() -> Id {
@@ -72,6 +77,7 @@ pub fn secs(ctx: &Context, kind: Kind, ms: f32) -> f32 {
     let on = match kind {
         Kind::Ui => g.ui,
         Kind::Window => g.windows,
+        Kind::Card => g.cards,
     };
     if on { ms / 1000.0 } else { 0.0 }
 }
@@ -225,6 +231,96 @@ fn glide(
         }
     }
     here
+}
+
+/// How far a card is open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fold {
+    /// 0 folded, 1 open, already eased.
+    pub t: f32,
+    /// On its way, the frame of the click included.
+    pub moving: bool,
+}
+
+impl Fold {
+    /// What shows only while the card is folded.
+    pub fn back(self) -> Self {
+        Self {
+            t: 1.0 - self.t,
+            ..self
+        }
+    }
+}
+
+/// Where the card `id` is on its way to `open`. Turned round midway it goes
+/// back from where it is; the first time it is seen it is already there.
+pub fn fold(ctx: &Context, id: Id, open: bool) -> Fold {
+    let now = ctx.input(|i| i.time);
+    let id = id.with("fold");
+    let target = if open { 1.0 } else { 0.0 };
+    let secs = secs(ctx, Kind::Card, theme::ANIM_REVEAL_MS);
+    let (motion, was_moving) = ctx
+        .data(|d| d.get_temp::<(Motion, bool)>(id))
+        .unwrap_or((Motion::still(target, now), false));
+    let motion = motion.retarget(target, now, secs, false);
+    let (t, moving) = motion.at(now);
+    ctx.data_mut(|d| d.insert_temp(id, (motion, moving)));
+    // One frame more than the way takes: a scroll area fits its offset to
+    // the new height only on the frame after.
+    if moving || was_moving {
+        ctx.request_repaint();
+    }
+    Fold { t, moving }
+}
+
+/// The part of a card that folds, under what `ui` holds already: the spacing
+/// before it and its height grow with `fold`, it fades in, and what does not
+/// fit yet is cut off `bleed` under its end (the card's edge). `add` always
+/// lays out at the full size, so nothing in it changes place or width on the
+/// way; it is not called, and nothing in it takes the keyboard, once folded.
+pub fn unfold<R>(
+    ui: &mut Ui,
+    salt: &str,
+    fold: Fold,
+    bleed: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    // The widgets below keep their ids whether this shows or not.
+    if fold.t <= 0.0 && !fold.moving {
+        ui.skip_ahead_auto_ids(2);
+        return None;
+    }
+    let gap = ui.spacing().item_spacing.y;
+    let room = ui.max_rect();
+    let top = ui.min_rect().bottom();
+    let whole = Rect::from_min_max(
+        pos2(room.left(), top + gap),
+        pos2(room.right(), room.bottom().max(top + gap)),
+    );
+    let mut child = ui.new_child(UiBuilder::new().id_salt(salt).max_rect(whole));
+    let height_id = child.scope_id().with("height");
+    // On the way: as high as it was the frame before. The frame of the first
+    // click on a card folded since the start only measures.
+    let part = (fold.t < 1.0).then(|| {
+        let full: f32 = ui.data(|d| d.get_temp(height_id)).unwrap_or(0.0);
+        let ppp = ui.ctx().pixels_per_point();
+        ((gap + full) * fold.t * ppp).round() / ppp
+    });
+    if let Some(part) = part {
+        let mut clip = child.clip_rect();
+        clip.max.y = clip.max.y.min(top + part + bleed);
+        child.set_clip_rect(clip);
+        child.multiply_opacity(fold.t);
+    }
+    let inner = add(&mut child);
+    let full = child.min_rect().height();
+    ui.data_mut(|d| d.insert_temp(height_id, full));
+    let bottom = top + part.unwrap_or(gap + full);
+    ui.advance_cursor_after_rect(Rect::from_min_max(
+        pos2(room.left(), top),
+        pos2(room.right(), bottom),
+    ));
+    Some(inner)
 }
 
 /// Opens or closes a block: its height runs to the content's in
@@ -447,18 +543,89 @@ mod tests {
             Gate::of(true, true, false),
             Gate {
                 ui: true,
-                windows: true
+                windows: true,
+                cards: true
             }
         );
         assert_eq!(
             Gate::of(true, true, true),
             Gate {
                 ui: false,
-                windows: true
+                windows: true,
+                cards: true
             }
         );
         assert_eq!(Gate::of(true, false, false), Gate::default());
         assert_eq!(Gate::of(false, true, false), Gate::default());
+    }
+
+    #[test]
+    fn the_curve_starts_at_0_ends_at_1_and_only_grows() {
+        assert_eq!(theme::ease(0.0), 0.0);
+        assert_eq!(theme::ease(1.0), 1.0);
+        let at: Vec<f32> = (0..=100).map(|k| theme::ease(k as f32 / 100.0)).collect();
+        assert!(at.windows(2).all(|w| w[1] > w[0]), "{at:?}");
+        // Slowing down: each step is no longer than the one before.
+        assert!(at.windows(3).all(|w| w[2] - w[1] <= w[1] - w[0] + 1e-6));
+        // Out of range: the ends.
+        assert_eq!((theme::ease(-1.0), theme::ease(2.0)), (0.0, 1.0));
+    }
+
+    /// A card asks for frames only on its way, and is at its end at once
+    /// when nothing may move.
+    #[test]
+    fn a_card_asks_for_frames_only_while_it_runs() {
+        let run = |cards: bool| {
+            let ctx = Context::default();
+            let mut seen = Vec::new();
+            for k in 0..40 {
+                let input = egui::RawInput {
+                    time: Some(k as f64 * 0.016),
+                    ..Default::default()
+                };
+                let mut open = k < 10;
+                let mut fold = Fold {
+                    t: 0.0,
+                    moving: false,
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    set_gate(
+                        ui.ctx(),
+                        Gate {
+                            cards,
+                            ..Gate::default()
+                        },
+                    );
+                    let add = |ui: &mut Ui, w: f32| {
+                        ui.allocate_space(vec2(w, 200.0));
+                    };
+                    fold = crate::widgets::section(ui, "test", "Test", &mut open, |_| {}, add);
+                });
+                out.textures_delta.clear();
+                let asks = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                    < std::time::Duration::MAX;
+                seen.push((fold.t, asks));
+            }
+            seen
+        };
+        let moving = run(true);
+        // egui itself draws a few frames when it starts.
+        assert!(
+            moving[5..10].iter().all(|&f| f == (1.0, false)),
+            "{moving:?}"
+        );
+        assert_eq!(moving[10], (1.0, true), "the frame of the click");
+        assert!(
+            moving[11..20].iter().all(|f| f.0 > 0.0 && f.0 < 1.0 && f.1),
+            "{moving:?}"
+        );
+        // The end and one frame for the scroll area; egui may add one more.
+        assert!(
+            moving[24..].iter().all(|&f| f == (0.0, false)),
+            "{moving:?}"
+        );
+        let still = run(false);
+        assert!(still[10..].iter().all(|&f| f == (0.0, false)), "{still:?}");
     }
 
     #[test]

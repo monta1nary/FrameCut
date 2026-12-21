@@ -286,9 +286,14 @@ impl App {
                 },
             };
             let mut last = Instant::now();
+            // The program's folder: with the same ffmpeg in it, the small zip.
+            let app_dir = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(std::path::Path::to_path_buf));
             let result = selfupdate::download(
                 &release,
                 &agent,
+                app_dir.as_deref(),
                 &mut |p| {
                     if last.elapsed() >= Duration::from_millis(100) {
                         last = Instant::now();

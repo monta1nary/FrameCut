@@ -2422,6 +2422,43 @@ impl App {
         )
     }
 
+    /// Whether the next export encodes video with the codec of the settings:
+    /// not «Быстрый» (it copies), not WebM or GIF (their own codecs).
+    pub(super) fn uses_codec(&self) -> bool {
+        self.config.mode != ExportMode::Fast
+            && self.config.output_format == config::OutputFormat::Mp4
+    }
+
+    /// AV1 asked for, and neither the video card nor this ffmpeg encodes it.
+    pub(super) fn codec_missing(&self) -> bool {
+        self.uses_codec()
+            && !encoders::codec_available(self.config.codec, lock(&self.encoders).as_ref())
+    }
+
+    /// AV1 on the processor: slower (SVT-AV1) or very slow (libaom). `Some`
+    /// with whether it is libaom.
+    pub(super) fn av1_on_cpu(&self) -> Option<bool> {
+        if !self.uses_codec()
+            || self.config.codec != VideoCodec::Av1
+            || self.resolved_encoder().encoder != Encoder::Cpu
+            || self.codec_missing()
+        {
+            return None;
+        }
+        let known = lock(&self.encoders);
+        Some(known.as_ref().and_then(|k| k.cpu_av1()) == Some(encoders::CPU_AV1_FALLBACK))
+    }
+
+    /// The NVIDIA driver too old for NVENC, when that is why NVENC is not
+    /// used here: its version, to say so.
+    pub(super) fn nvidia_too_old(&self) -> Option<String> {
+        if !self.uses_codec() {
+            return None;
+        }
+        let known = lock(&self.encoders);
+        encoders::nvidia_driver_problem(known.as_ref()).map(framecut_core::nvidia::shown_version)
+    }
+
     /// Checks the encoders again (Settings → Export → «Определить заново»).
     pub(super) fn detect_encoders_again(&mut self, ctx: &egui::Context) {
         if let Ok(tools) = &self.tools {
@@ -2454,9 +2491,14 @@ impl App {
             codec: self.config.codec,
             precise: self.config.precise,
             encoder: self.resolved_encoder().encoder,
-            tuning: Tuning {
-                quality: self.config.gpu_quality,
-                fit: false,
+            tuning: {
+                let encoder = self.resolved_encoder().encoder;
+                Tuning::for_encoder(
+                    self.config.gpu_quality,
+                    lock(&self.encoders).as_ref(),
+                    self.config.codec,
+                    encoder,
+                )
             },
             fallback: self.config.hw_fallback,
             audio_mode: self.config.audio_mode,
@@ -2714,6 +2756,10 @@ impl App {
         // A key pressed with «Экспорт» greyed out: the reason, not a failure.
         if let Some(why) = self.range_problem() {
             self.notice = Some((why, false, Instant::now()));
+            return;
+        }
+        if self.codec_missing() {
+            self.notice = Some((t("av1.unavailable").into(), false, Instant::now()));
             return;
         }
         // The first export: ask where to.

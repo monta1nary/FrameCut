@@ -400,6 +400,15 @@ mod tests {
         assert!(p.converts_audio());
         let a = strings(&args(Path::new("in.mkv"), &p, Path::new("out.tmp")));
         assert!(has(&a, ["-c", "copy"]), "{a:?}");
+        // Copying the video: never a video encoder.
+        assert!(
+            !a.iter().any(|x| x.contains("264")
+                || x.contains("265")
+                || x.contains("nvenc")
+                || x.contains("av1")
+                || x == "-c:v"),
+            "{a:?}"
+        );
         assert!(
             has(&a, ["-c:a:1", "aac"]) && has(&a, ["-b:a:1", "192k"]),
             "{a:?}"

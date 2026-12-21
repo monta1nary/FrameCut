@@ -1,8 +1,12 @@
-# A tag v<version> builds the portable zip and publishes a GitHub Release with
-# it, its SHA-256 and the CHANGELOG.md section of that version.
+# A tag v<version> builds the portable zip (with the pinned ffmpeg 6.0, see
+# scripts/ffmpeg-pin.ps1, checked against its SHA-256) and publishes a GitHub
+# Release with it, its SHA-256, the small zip without ffmpeg for the
+# self-update (-app.zip and its SHA-256), release-manifest.json and the
+# release notes: the CHANGELOG.md section of that version, kept out of the
+# repository, travels in the annotated tag's message below its first line.
 #
-#   git tag v0.6.0
-#   git push --tags
+#   git tag -a v0.6.2 -F notes.txt --cleanup=verbatim
+#   git push origin v0.6.2
 name: Release
 
 on:
@@ -51,13 +55,19 @@ jobs:
           if ($tag -ne "v$version") { throw "The tag $tag does not match the version $version in Cargo.toml (expected v$version)." }
           "version=$version" >> $env:GITHUB_OUTPUT
 
-      # cargo build --release, ffmpeg from BtbN/FFmpeg-Builds checked against
-      # checksums.sha256 of the same release, the licenses, the zip and its SHA-256.
+      # cargo build --release, the pinned ffmpeg 6.0 (gyan.dev full build)
+      # checked by size and SHA-256 (the archive, ffmpeg.exe, ffprobe.exe),
+      # the licenses, both zips, their SHA-256 and release-manifest.json.
       - name: Build the release
         shell: pwsh
-        run: ./scripts/build-release.ps1 -Ffmpeg BtbN
+        run: ./scripts/build-release.ps1
 
-      - name: Release notes from CHANGELOG.md
+      # The checkout may leave the tag lightweight: its message is the notes.
+      - name: The annotated tag
+        shell: pwsh
+        run: git fetch --force --no-tags origin "+refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}"
+
+      - name: Release notes from the tag's message
         shell: pwsh
         run: ./scripts/release-notes.ps1 -Version "${{ steps.version.outputs.version }}" -OutFile "${{ runner.temp }}/notes.md"
 
@@ -68,7 +78,12 @@ jobs:
         run: |
           $version = "${{ steps.version.outputs.version }}"
           $zip = "dist/FrameCut-$version.zip"
-          gh release create "${{ github.ref_name }}" $zip "$zip.sha256" `
+          $app = "dist/FrameCut-$version-app.zip"
+          foreach ($f in $zip, "$zip.sha256", $app, "$app.sha256", "dist/release-manifest.json") {
+            if (-not (Test-Path $f)) { throw "$f was not built." }
+            if ((Get-Item $f).Length -ge 2GB) { throw "$f is 2 GiB or more: GitHub takes no such file." }
+          }
+          gh release create "${{ github.ref_name }}" $zip "$zip.sha256" $app "$app.sha256" "dist/release-manifest.json" `
             --repo "${{ github.repository }}" `
             --title "FrameCut $version" `
             --notes-file "${{ runner.temp }}/notes.md" `

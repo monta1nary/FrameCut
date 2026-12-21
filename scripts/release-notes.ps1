@@ -2,7 +2,9 @@
 .SYNOPSIS
   Prints the section of CHANGELOG.md for one version: what the GitHub Release
   of that version says (see .github\workflows\release.yml). Without
-  CHANGELOG.md, a short text of what the release is.
+  CHANGELOG.md (it is not in the repository): the message of the annotated
+  tag v<version> below its first line, else a short text of what the
+  release is.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\release-notes.ps1 -Version 0.6.0
@@ -11,15 +13,28 @@
 param(
     [Parameter(Mandatory)] [string]$Version,
     # Written as UTF-8 without BOM; without it the text goes to the output.
-    [string]$OutFile
+    [string]$OutFile,
+    # Another changelog; by default CHANGELOG.md at the top of the repository.
+    [string]$Changelog
 )
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot -Parent
-$changelogPath = Join-Path $root 'CHANGELOG.md'
+$changelogPath = if ($Changelog) { $Changelog } else { Join-Path $root 'CHANGELOG.md' }
 $plain = $Version.TrimStart('v')
-# Without CHANGELOG.md in the repository: a short text of what the release is.
 if (-not (Test-Path $changelogPath)) {
+    # The annotated tag's message below its subject: git writes it as UTF-8.
+    [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+    $fromTag = ''
+    try {
+        $fromTag = (& git -C $root tag -l --format='%(contents:body)' "v$plain" 2>$null) -join "`n"
+    } catch { $fromTag = '' }
+    $fromTag = "$fromTag".Trim()
+    if ($fromTag) {
+        if ($OutFile) { [IO.File]::WriteAllText($OutFile, $fromTag + "`n", (New-Object Text.UTF8Encoding $false)) } else { $fromTag }
+        return
+    }
+    # Neither: a short text of what the release is.
     $text = @"
 FrameCut $plain for Windows 10/11, portable.
 

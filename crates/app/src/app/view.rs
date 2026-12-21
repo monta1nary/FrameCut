@@ -1254,6 +1254,21 @@ impl App {
             return Some(s);
         }
         s.can_export = !matches!(fit, Some(Err(_))) && self.folders_ready();
+        // AV1 that nothing encodes here; AV1 on the processor, said before
+        // the start.
+        if self.codec_missing() {
+            s.warning = Some(t("av1.unavailable").into());
+            s.can_export = false;
+        } else if let Some(aom) = self.av1_on_cpu() {
+            s.warning = Some(
+                if aom {
+                    t("av1.very_slow")
+                } else {
+                    t("av1.longer")
+                }
+                .into(),
+            );
+        }
         let format = self.config.output_format;
         if format == OutputFormat::Gif && end - start > export::GIF_LONG_SECS {
             s.warning = Some(t("gif.long").into());

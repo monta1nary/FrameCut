@@ -251,20 +251,31 @@ fn rotated_phone_video() -> PathBuf {
     });
     fixture("телефон.mp4", |t, out| {
         let plain = plain.to_str().unwrap();
-        ffmpeg(
-            t,
-            &[
-                "-display_rotation:v:0",
-                "90",
-                "-i",
-                plain,
-                "-c",
-                "copy",
-                "-f",
-                "mp4",
-                out,
-            ],
-        )
+        // `-display_rotation` is ffmpeg 7.0's; the bundled 6.0 writes the
+        // same rotation from the old `rotate` tag.
+        let rotated = Command::new(&t.ffmpeg)
+            .args(["-hide_banner", "-v", "error", "-y"])
+            .args(["-display_rotation:v:0", "90", "-i", plain])
+            .args(["-c", "copy", "-f", "mp4", out])
+            .status()
+            .unwrap()
+            .success();
+        if !rotated {
+            ffmpeg(
+                t,
+                &[
+                    "-i",
+                    plain,
+                    "-c",
+                    "copy",
+                    "-metadata:s:v:0",
+                    "rotate=90",
+                    "-f",
+                    "mp4",
+                    out,
+                ],
+            )
+        }
     })
 }
 
@@ -843,14 +854,59 @@ fn hardware_encoders_that_pass_the_check_export() {
         let done = export(tools, &i, 1.0, 3.0, s, &dir);
         assert!(!done.fell_back, "{encoder:?} {codec:?} fell back to CPU");
         let st = streams(tools, &done.path);
-        let expected = if codec == VideoCodec::H264 {
-            "h264"
-        } else {
-            "hevc"
+        let expected = match codec {
+            VideoCodec::H264 => "h264",
+            VideoCodec::H265 => "hevc",
+            VideoCodec::Av1 => "av1",
         };
         assert_eq!(st.video_codec, expected);
         assert_eq!(st.video_frames, 120);
     }
+}
+
+/// AV1 on the processor (SVT-AV1, else libaom), precise and fit to size:
+/// an AV1 file, under the limit, in one pass.
+#[test]
+fn av1_exports_on_the_processor() {
+    let tools = require_ffmpeg!();
+    let found = encoders::detect(tools, &CancelToken::new());
+    let Some(name) = found.cpu_av1() else {
+        eprintln!("this ffmpeg has no AV1 encoder for the processor");
+        return;
+    };
+    let aom = name == encoders::CPU_AV1_FALLBACK;
+    let i = info(tools, &game_recording());
+    let dir = out_dir("AV1 на процессоре");
+    let mut s = settings(
+        ExportMode::Precise,
+        AudioMode::Mix,
+        &[(true, 1.0), (true, 1.0)],
+    );
+    s.codec = VideoCodec::Av1;
+    s.encoder = Encoder::Cpu;
+    s.tuning.aom = aom;
+    s.tuning.quality = framecut_core::config::GpuQuality::Faster;
+    let done = export(tools, &i, 1.0, 3.0, s, &dir);
+    let st = streams(tools, &done.path);
+    assert_eq!(st.video_codec, "av1");
+    assert_eq!(st.video_frames, 120);
+
+    let mut job = fit_job(&i, 2.0, &dir);
+    job.end = 5.0;
+    job.settings.codec = VideoCodec::Av1;
+    job.settings.encoder = Encoder::Cpu;
+    job.settings.tuning.aom = aom;
+    let mut passes = Vec::new();
+    let done = export::run(tools, &job, &CancelToken::new(), |stage| {
+        if let Stage::Encoding { pass, .. } = stage {
+            passes.push(pass);
+        }
+    })
+    .unwrap_or_else(|f| panic!("{name}: {}", f.message));
+    let bytes = std::fs::metadata(&done.path).unwrap().len();
+    assert!(bytes <= (2.0 * sizefit::MB) as u64, "{bytes} bytes");
+    assert_eq!(streams(tools, &done.path).video_codec, "av1");
+    assert!(!passes.contains(&Pass::First), "one pass: {passes:?}");
 }
 
 #[test]

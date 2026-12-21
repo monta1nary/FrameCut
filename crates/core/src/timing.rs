@@ -80,6 +80,7 @@ pub fn key(job: &Job) -> String {
     let codec = match job.codec {
         VideoCodec::H264 => "h264",
         VideoCodec::H265 => "h265",
+        VideoCodec::Av1 => "av1",
     };
     let mode = match job.mode {
         ExportMode::Fast => "fast",
@@ -98,10 +99,12 @@ fn model_seconds(job: &Job) -> f64 {
         GPU_PIXELS
     };
     // HEVC's 10 bits and H.265 out take longer; the corrections learn by how much.
-    let codec = if job.codec == VideoCodec::H265 {
-        1.6
-    } else {
-        1.0
+    let codec = match (job.codec, job.encoder) {
+        (VideoCodec::H265, _) => 1.6,
+        // SVT-AV1 on the processor takes clearly longer than x264.
+        (VideoCodec::Av1, Encoder::Cpu) => 3.0,
+        (VideoCodec::Av1, _) => 1.2,
+        (VideoCodec::H264, _) => 1.0,
     };
     let pass = pixels(job.source) / DECODE_PIXELS + pixels(job.output) * codec / encode;
     pass * if job.two_pass { 1.0 + FIRST_PASS } else { 1.0 }

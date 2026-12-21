@@ -7,6 +7,10 @@
 //! 1. [`download`]: `FrameCut-X.Y.Z.zip` and `FrameCut-X.Y.Z.zip.sha256` of
 //!    the release into `%TEMP%\FrameCut-update-<random>`; the zip's SHA-256
 //!    must be the published one; unpacked, it must hold `framecut.exe`.
+//!    When the release has [`MANIFEST_ASSET`] and the program's ffmpeg.exe
+//!    and ffprobe.exe are the ones it names, the small
+//!    `FrameCut-X.Y.Z-app.zip` (no ffmpeg) is downloaded instead; without
+//!    the manifest, always the full zip.
 //! 2. [`install`]: the running `framecut.exe` is renamed to
 //!    `framecut.old.exe` (Windows lets a running program be renamed) and the
 //!    new one copied in; ffmpeg, ffprobe and the licenses only when they
@@ -102,6 +106,11 @@ impl Error {
 /// The release's zip and its checksum file.
 pub fn assets_of(release: &Release) -> Result<(&Asset, &Asset), Error> {
     let zip = format!("FrameCut-{}.zip", release.version);
+    zip_and_sum(release, &zip)
+}
+
+/// The file `zip` of the release and its `.sha256`.
+fn zip_and_sum<'a>(release: &'a Release, zip: &str) -> Result<(&'a Asset, &'a Asset), Error> {
     let sum = format!("{zip}.sha256");
     let find = |name: &str| {
         release
@@ -110,7 +119,64 @@ pub fn assets_of(release: &Release) -> Result<(&Asset, &Asset), Error> {
             .find(|a| a.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| Error::MissingAsset(name.to_string()))
     };
-    Ok((find(&zip)?, find(&sum)?))
+    Ok((find(zip)?, find(&sum)?))
+}
+
+/// What a release says about its ffmpeg, so an update can leave it alone.
+pub const MANIFEST_ASSET: &str = "release-manifest.json";
+
+/// `release-manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Manifest {
+    pub version: String,
+    pub ffmpeg_sha256: String,
+    pub ffprobe_sha256: String,
+    /// `FrameCut-X.Y.Z.zip`: everything.
+    pub full_asset: String,
+    /// `FrameCut-X.Y.Z-app.zip`: everything but ffmpeg.
+    pub app_asset: String,
+}
+
+/// Reads a manifest; `None` when it is not one.
+pub fn parse_manifest(text: &str) -> Option<Manifest> {
+    let m: Manifest = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex(&m.ffmpeg_sha256) && hex(&m.ffprobe_sha256)).then_some(m)
+}
+
+/// The SHA-256 of the program's own ffmpeg.exe and ffprobe.exe; `None`
+/// for one that is not there.
+pub fn local_tools(app_dir: &Path) -> (Option<String>, Option<String>) {
+    let sum = |name: &str| {
+        crate::sha256::file(&app_dir.join(name))
+            .ok()
+            .map(|h| crate::sha256::hex(&h))
+    };
+    (sum("ffmpeg.exe"), sum("ffprobe.exe"))
+}
+
+/// Which zip to download: the small one only when the release says which
+/// ffmpeg it has and that is the one in place; the full one otherwise.
+/// Returns the zip, its checksum and whether it is the small one.
+pub fn choose_assets<'a>(
+    release: &'a Release,
+    manifest: Option<&Manifest>,
+    local: &(Option<String>, Option<String>),
+) -> Result<(&'a Asset, &'a Asset, bool), Error> {
+    let same = |have: &Option<String>, want: &str| {
+        have.as_deref()
+            .is_some_and(|h| crate::ffmpeg_pin::same_sha256(h, want))
+    };
+    if let Some(m) = manifest
+        && m.version == release.version
+        && same(&local.0, &m.ffmpeg_sha256)
+        && same(&local.1, &m.ffprobe_sha256)
+        && let Ok((zip, sum)) = zip_and_sum(release, &m.app_asset)
+    {
+        return Ok((zip, sum, true));
+    }
+    let (zip, sum) = assets_of(release)?;
+    Ok((zip, sum, false))
 }
 
 /// A downloaded, checked and unpacked update.
@@ -159,10 +225,36 @@ impl Write for Hashing {
 pub fn download(
     release: &Release,
     agent: &str,
+    app_dir: Option<&Path>,
     progress: &mut dyn FnMut(Progress),
     cancel: &CancelToken,
 ) -> Result<Staged, Error> {
-    let (zip, sum) = assets_of(release)?;
+    // The manifest first: with the same ffmpeg in place, the small zip will do.
+    let manifest = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(MANIFEST_ASSET))
+        .and_then(|asset| {
+            let mut text = Vec::new();
+            update::download(&asset.url, agent, &mut text, &mut |_| {}, cancel).ok()?;
+            parse_manifest(&String::from_utf8_lossy(&text))
+        });
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let local = match (&manifest, app_dir) {
+        (Some(_), Some(dir)) => local_tools(dir),
+        _ => (None, None),
+    };
+    let (zip, sum, small) = choose_assets(release, manifest.as_ref(), &local)?;
+    log(format_args!(
+        "{}",
+        match (&manifest, small) {
+            (None, _) => "no release manifest: the full zip".to_string(),
+            (Some(_), true) => "ffmpeg in place is the release's: the zip without ffmpeg".into(),
+            (Some(_), false) => "ffmpeg differs from the release's: the full zip".into(),
+        }
+    ));
     let temp = new_temp()?;
     log(format_args!(
         "downloading {} ({} bytes) into {}",
@@ -820,6 +912,80 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    const FF: &str = "b9fb1e0934e04b91b6924de97edd2e1b80fc5dfa0a7f08c32b9c5cca3a12717b";
+    const PROBE: &str = "715cfcbe8b1d2da94074a56cb772ac63a572b85ad87ddb73b2292f96d05c1fe9";
+
+    fn manifest_text(version: &str) -> String {
+        format!(
+            r#"{{"version": "{version}", "ffmpeg_sha256": "{FF}", "ffprobe_sha256": "{PROBE}",
+                "full_asset": "FrameCut-{version}.zip", "app_asset": "FrameCut-{version}-app.zip"}}"#
+        )
+    }
+
+    #[test]
+    fn the_manifest_is_read() {
+        let m = parse_manifest(&manifest_text("0.7.0")).unwrap();
+        assert_eq!(m.version, "0.7.0");
+        assert_eq!(m.app_asset, "FrameCut-0.7.0-app.zip");
+        assert_eq!(m.full_asset, "FrameCut-0.7.0.zip");
+        assert!(parse_manifest(&format!("\u{feff}{}", manifest_text("0.7.0"))).is_some());
+        assert_eq!(parse_manifest("not json"), None);
+        assert_eq!(
+            parse_manifest(&manifest_text("0.7.0").replace(FF, "abc")),
+            None,
+            "not a checksum"
+        );
+    }
+
+    /// The same ffmpeg in place: the small zip; another or none, or no
+    /// manifest: the whole one.
+    #[test]
+    fn the_small_zip_only_when_ffmpeg_is_the_same() {
+        let all = [
+            "FrameCut-0.7.0.zip",
+            "FrameCut-0.7.0.zip.sha256",
+            "FrameCut-0.7.0-app.zip",
+            "FrameCut-0.7.0-app.zip.sha256",
+            MANIFEST_ASSET,
+        ];
+        let r = release("0.7.0", &all);
+        let m = parse_manifest(&manifest_text("0.7.0")).unwrap();
+        let same = (Some(FF.to_uppercase()), Some(PROBE.to_string()));
+        let (zip, sum, small) = choose_assets(&r, Some(&m), &same).unwrap();
+        assert!(small);
+        assert_eq!(
+            (zip.name.as_str(), sum.name.as_str()),
+            ("FrameCut-0.7.0-app.zip", "FrameCut-0.7.0-app.zip.sha256")
+        );
+        let full = |local: (Option<String>, Option<String>), m: Option<&Manifest>, r: &Release| {
+            let (zip, _, small) = choose_assets(r, m, &local).unwrap();
+            assert!(!small);
+            zip.name.clone()
+        };
+        let other = (Some("0".repeat(64)), Some(PROBE.to_string()));
+        assert_eq!(full(other, Some(&m), &r), "FrameCut-0.7.0.zip");
+        assert_eq!(full((None, None), Some(&m), &r), "FrameCut-0.7.0.zip");
+        assert_eq!(full(same.clone(), None, &r), "FrameCut-0.7.0.zip");
+        // A manifest of another version, or a small zip not published.
+        let old = parse_manifest(&manifest_text("0.6.9")).unwrap();
+        assert_eq!(full(same.clone(), Some(&old), &r), "FrameCut-0.7.0.zip");
+        let no_app = release("0.7.0", &all[..2]);
+        assert_eq!(full(same, Some(&m), &no_app), "FrameCut-0.7.0.zip");
+    }
+
+    #[test]
+    fn the_programs_own_ffmpeg_is_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(local_tools(dir.path()), (None, None));
+        std::fs::write(dir.path().join("ffmpeg.exe"), b"abc").unwrap();
+        let (ff, probe) = local_tools(dir.path());
+        assert_eq!(
+            ff.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(probe, None);
     }
 
     #[test]

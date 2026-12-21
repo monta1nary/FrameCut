@@ -25,6 +25,15 @@ ffmpeg.exe и ffprobe.exe рядом с собой.
   licenses\      те же лицензии по папкам: FFmpeg (GPL v3, где взять исходный
                  код), библиотеки, шрифт Onest (OFL), собственный код FrameCut (MIT)
 
+FFMPEG
+В папке ровно одна сборка: FFmpeg 6.0, «full build» с gyan.dev, 64 бита.
+Лицензия — GPL v3 (licenses\ffmpeg-LICENSE-GPLv3.txt). FrameCut запускает
+ffmpeg отдельным процессом и не связан с ним как библиотека.
+  Исходный код: https://github.com/FFmpeg/FFmpeg/commit/ea3d24bbe3
+  Сборки:       https://www.gyan.dev/ffmpeg/builds/
+Кодирование на видеокарте NVIDIA (NVENC) этой сборкой требует драйвер 522.25
+или новее; AV1 на NVIDIA — видеокарту RTX 40 или новее.
+
 Программа ничего не пишет в свою папку. Настройки и журнал ошибок хранятся в
 %APPDATA%\FrameCut (журнал — в папке logs), кэш миниатюр и логи экспорта — в
 %LOCALAPPDATA%\FrameCut.
@@ -95,6 +104,15 @@ IN THE FOLDER
   THIRD_PARTY_LICENSES.txt  the licenses of FFmpeg, the Onest font and the libraries in one file
   licenses\      the same licenses by folder: FFmpeg (GPL v3, where its source
                  is), the libraries, the Onest font (OFL), FrameCut's own code (MIT)
+
+FFMPEG
+The folder holds exactly one build: FFmpeg 6.0, gyan.dev "full build", 64-bit.
+Its license is GPL v3 (licenses\ffmpeg-LICENSE-GPLv3.txt). FrameCut runs
+ffmpeg as a separate process and does not link to it.
+  Source code: https://github.com/FFmpeg/FFmpeg/commit/ea3d24bbe3
+  Builds:      https://www.gyan.dev/ffmpeg/builds/
+NVIDIA video card encoding (NVENC) with this build needs driver 522.25 or
+newer; AV1 on NVIDIA needs an RTX 40 or newer.
 
 UPDATING
 Close FrameCut and unpack the new archive over the old folder. Settings stay:

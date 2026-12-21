@@ -15,9 +15,11 @@ need to build, install and use the program, with the deepest technical notes
 
 - Windows 10/11. The code is not tied to Windows, but it is only tested there.
 - **FFmpeg**: `ffmpeg.exe` and `ffprobe.exe`. FrameCut looks for them next to
-  `framecut.exe` first, then in `PATH`, and says so plainly when they are
-  missing. The installer and the portable zip include them (FFmpeg 9.1,
-  gyan.dev "essentials" build). Building from source needs them separately.
+  `framecut.exe` first, then in `third_party\ffmpeg` of the source tree, then
+  in `PATH`, and says so plainly when they are missing. The portable zip
+  includes exactly one build: FFmpeg 6.0, gyan.dev "full" build (see
+  [FFmpeg](#ffmpeg) below). Building from source: `scripts\fetch-ffmpeg.ps1`
+  puts the same build into `third_party\ffmpeg`.
 - No Visual C++ Redistributable: the C runtime is linked into `framecut.exe`
   (`.cargo\config.toml`, `-C target-feature=+crt-static`).
 
@@ -30,8 +32,17 @@ component.
 cargo build --release
 ```
 
-The result is `target\release\framecut.exe`. To move it to another computer,
-put `ffmpeg.exe` and `ffprobe.exe` next to it, or build a release (below).
+The result is `target\release\framecut.exe`. For ffmpeg, run once
+
+```powershell
+.\scripts\fetch-ffmpeg.ps1
+```
+
+It downloads the pinned FFmpeg 6.0 archive (157 MB) into
+`target\release-cache`, checks its size and SHA-256 and those of `ffmpeg.exe`
+and `ffprobe.exe`, and puts them with the license into `third_party\ffmpeg`
+(not in git). To move the program to another computer, put `ffmpeg.exe` and
+`ffprobe.exe` next to it, or build a release (below).
 
 The release profile is `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
 `strip = true`: `framecut.exe` is 18.0 MB (20.3 MB with the thin LTO of 0.4).
@@ -51,13 +62,15 @@ The version comes from `Cargo.toml` (`[workspace.package] version`). With
 `-Iscc 'D:\…\ISCC.exe'`). The script:
 
 1. builds `framecut.exe` (`cargo build --release --locked`);
-2. downloads FFmpeg once into `target\release-cache` and checks its SHA-256
-   (`-Ffmpeg Gyan`, the default: against the one in the script; `-Ffmpeg BtbN`:
-   the newest stable branch of BtbN/FFmpeg-Builds, against `checksums.sha256` of
-   the same release), and that the build has every encoder the program uses;
+2. downloads the pinned FFmpeg 6.0 archive once into `target\release-cache`,
+   checks its size and SHA-256 and those of `ffmpeg.exe` and `ffprobe.exe`
+   (`scripts\ffmpeg-pin.ps1`), and that the build has every encoder the
+   program uses;
 3. checks that `framecut.exe`, `ffmpeg.exe` and `ffprobe.exe` import only DLLs
    from `System32`;
-4. collects `licenses\`: GPL v3 and where to get the FFmpeg sources, the Rust
+4. collects `licenses\`: FFmpeg's GPL v3 (`ffmpeg-LICENSE-GPLv3.txt`), its
+   README (`ffmpeg-README.txt`) and where to get its sources
+   (`ffmpeg-SOURCE.txt`), the Rust
    libraries in `framecut.exe` with their license texts, `OFL.txt` for the
    Onest font built into the program, and `FrameCut-MIT.txt`: FrameCut's own
    code is under the MIT License (`LICENSE`). There are no third-party icons;
@@ -71,17 +84,40 @@ The version comes from `Cargo.toml` (`[workspace.package] version`). With
 |---|---|
 | `FrameCut-<version>.zip` | folder `FrameCut-<version>\`: `FrameCut.exe`, `ffmpeg.exe`, `ffprobe.exe`, `framecut.ico`, `README.txt`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`, `licenses\` |
 | `FrameCut-<version>.zip.sha256` | the zip's SHA-256 |
+| `FrameCut-<version>-app.zip` | the same without `ffmpeg.exe`, `ffprobe.exe` and FFmpeg's license files, for updates that keep ffmpeg |
+| `FrameCut-<version>-app.zip.sha256` | its SHA-256 |
+| `release-manifest.json` | `version`, `ffmpeg_sha256`, `ffprobe_sha256`, `full_asset`, `app_asset` |
 | `FrameCut-<version>-Setup.exe` | the installer (only with `-Installer`; `packaging\framecut.iss`) |
 | `checksums.txt` | SHA-256 in `sha256sum` format |
 
 Nothing is published or signed.
 
-**Which FFmpeg.** gyan.dev "release essentials" 9.1, 64-bit, static: the
-version FrameCut is tested with, with everything it uses (libx264, libx265,
-NVENC, Quick Sync, AMF, AAC, libvpx-vp9, libopus, GIF), half the size of the full build. Its license is
-GPL v3 (x264, x265); FrameCut runs ffmpeg as a separate process. To change the
-version, change the address, version and SHA-256 at the top of the script
-together.
+Every file must be under 2 GB (GitHub's limit for a release file); the script
+and the workflow check it.
+
+### FFmpeg
+
+FrameCut always comes with exactly one ffmpeg: **FFmpeg 6.0, gyan.dev "full"
+build**, 64-bit, static.
+
+- Archive: <https://github.com/GyanD/codexffmpeg/releases/download/6.0/ffmpeg-6.0-full_build.zip>,
+  157 599 465 bytes, SHA-256
+  `f5df7a970919aa0df2a4f6df4ef0bbe85e6b7c41d343556e7210837a63b3133c`.
+- `ffmpeg.exe` `b9fb1e0934e04b91b6924de97edd2e1b80fc5dfa0a7f08c32b9c5cca3a12717b`,
+  `ffprobe.exe` `715cfcbe8b1d2da94074a56cb772ac63a572b85ad87ddb73b2292f96d05c1fe9`.
+- License: GPL v3 (it includes x264, x265 and other GPL libraries). FrameCut
+  runs ffmpeg as a separate process and does not link to it.
+- Sources: <https://github.com/FFmpeg/FFmpeg/commit/ea3d24bbe3>; builds:
+  <https://www.gyan.dev/ffmpeg/builds/>.
+- It has everything FrameCut uses: libx264, libx265, SVT-AV1, libaom, NVENC
+  (H.264, HEVC, AV1), Quick Sync, AMF (H.264, HEVC), AAC, libvpx-vp9, libopus,
+  GIF.
+- NVENC of this build speaks NVENC API 12.0, which NVIDIA drivers from
+  **522.25** on have. AV1 on NVIDIA needs an RTX 40 or newer.
+
+The pinned build is in one place, `scripts\ffmpeg-pin.ps1`; the program's
+copy (`crates/core/src/ffmpeg_pin.rs`) is checked against it by a test. Every
+option and filter FrameCut passes to ffmpeg exists in 6.0.
 
 The icon is built into the exe (`crates/app/build.rs` with `winresource`; needs
 `rc.exe` from the Windows SDK). Its sources are in `assets/icon2`; after
@@ -202,7 +238,7 @@ question, unblock the zip before unpacking (file properties → "Unblock", or
 administrator rights are needed. Check the file against `checksums.txt`:
 
 ```powershell
-Get-FileHash .\FrameCut-0.6.1.zip -Algorithm SHA256
+Get-FileHash .\FrameCut-0.6.2.zip -Algorithm SHA256
 ```
 
 ### Installing with a script (for development)
@@ -387,15 +423,36 @@ appear next to it. The default is in Settings → Export → "Encoding", with th
 video card quality ("Faster", "Balanced", "Better"), "Fall back to the
 processor" and, under "Video cards", "Detect again".
 
-- Which encoders work is found by a short test encode in the background, once
-  per ffmpeg build, and remembered
-  (`%LOCALAPPDATA%\FrameCut\cache\encoders-v1.toml`). Missing ones are greyed
-  out with the reason on hover (for example, an NVIDIA driver too old for this
-  ffmpeg: NVENC in ffmpeg 9.1 needs driver 610 or newer).
+- Which encoders the build has comes from `ffmpeg -encoders` and
+  `-hwaccels`; which ones work, from a short test encode in the background
+  (`-f lavfi -i color=c=black:s=256x256:d=0.1 -c:v <encoder> -f null -`), once
+  per ffmpeg build (path, size, date) and NVIDIA driver, and remembered
+  (`%LOCALAPPDATA%\FrameCut\cache\encoders-v2.toml`). Missing ones are
+  greyed out with the reason on hover.
+- NVIDIA: before running ffmpeg, FrameCut loads `nvEncodeAPI64.dll` and asks
+  it for the newest NVENC API it has (`NvEncodeAPIGetMaxSupportedVersion`),
+  and reads the driver version from `nvml.dll` (or `nvidia-smi`). Below API
+  12.0 (driver 522.25) NVENC is not tried: "Auto" encodes on the processor and
+  says the driver is too old; with NVIDIA chosen, the same message has
+  "Switch to the processor" and "Details". ffmpeg's own words go to the
+  journal and "Copy report". Settings → Export shows an **NVIDIA** card: the
+  driver and API versions, H.264 / HEVC / AV1 ✓ or ✗ with the reason, and
+  "Check again".
 - **Auto** takes the first working video card (NVIDIA, Intel, AMD), else the
   processor.
 - NVENC: preset p4/p5/p7 (Precise) or p5/p6/p7 (Fit to size), `-tune hq`,
-  `-rc vbr`, `-rc-lookahead 20`, `-spatial-aq 1`.
+  `-rc vbr`, `-rc-lookahead 20`, `-spatial-aq 1`, used only if the test
+  encode passes with them; otherwise the basic set (`-rc vbr -b:v -maxrate
+  -bufsize`), which the journal notes.
+- **AV1** is offered next to H.264 and H.265 (the default stays H.264). Auto
+  takes `av1_nvenc`, `av1_qsv`, `av1_amf` (when the build has it; FFmpeg 6.0
+  has no `av1_amf`), else the processor: SVT-AV1 (`-preset` 10 / 8 / 6 for
+  Faster / Balanced / Better), else libaom (`-cpu-used 6 -row-mt 1`, very
+  slow); with none of them AV1 is greyed out. A video card without AV1
+  encodes on the processor with a note, and "this will take noticeably
+  longer" is said before the start. "Fit to size" in AV1 on the processor is
+  one pass with headroom, encoded again lower while too big. AV1 does not
+  play everywhere: for Discord and Telegram H.264 is safer.
 - If the video card fails during an export, it is done again on the processor
   with a warning, and that encoder is remembered as failing (Auto skips it
   until "Detect again"). With the fallback off, the export fails instead.
@@ -573,7 +630,7 @@ touched.
 - Cache: `%LOCALAPPDATA%\FrameCut\cache`. `media-v2\<key>` holds the
   thumbnails, waveform, frame index and packet sizes of one video (the key is a
   hash of its path, size and modification time), `list-v1` the thumbnails of
-  the file list and "Recent", `encoders-v1.toml` which encoders work. The
+  the file list and "Recent", `encoders-v2.toml` which encoders work. The
   number in a name is the format's version: a new format gets a new folder.
   One limit covers it all, set in Settings → General → Data (250 MB – 2 GB,
   500 MB by default): past it, what was used longest ago goes first, never the
@@ -639,15 +696,19 @@ Environment variables:
 warnings` and `cargo test` on `windows-latest` for every push and pull request
 (read-only token). `.github/workflows/release.yml` runs on a `v*` tag: it checks
 that the tag matches the version in `Cargo.toml`, runs
-`scripts\build-release.ps1 -Ffmpeg BtbN` (the newest stable ffmpeg branch from
-BtbN/FFmpeg-Builds, checked against `checksums.sha256` of the same release),
-and publishes a GitHub Release with `FrameCut-<version>.zip`, its `.sha256` and
-the `CHANGELOG.md` section of that version (`scripts\release-notes.ps1`). Only
+`scripts\build-release.ps1` (the pinned FFmpeg 6.0, checked by size and
+SHA-256), checks that every file is under 2 GB, and publishes a GitHub Release
+with `FrameCut-<version>.zip`, `FrameCut-<version>-app.zip`, their `.sha256`,
+`release-manifest.json` and the `CHANGELOG.md` section of that version
+(`scripts\release-notes.ps1`). The self-update reads the manifest: when the
+`ffmpeg.exe` and `ffprobe.exe` next to the program have the SHA-256 it names,
+it downloads the small `-app.zip`; otherwise, or without a manifest, the full
+zip. Only
 this workflow may write (`contents: write`), with the token GitHub gives the
 run; no secrets are stored. To release:
 
 ```powershell
-git tag v0.6.1
+git tag v0.6.2
 git push --tags
 ```
 

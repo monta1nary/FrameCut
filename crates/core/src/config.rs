@@ -118,6 +118,8 @@ pub enum VideoCodec {
     #[default]
     H264,
     H265,
+    /// Smaller files at the same quality; plays in fewer places.
+    Av1,
 }
 
 /// Picture sizes offered in the precise mode, by the shorter side: 720 is 720p.

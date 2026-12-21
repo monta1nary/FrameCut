@@ -1,6 +1,13 @@
 # Build output and releases.
 /target/
 /dist/
+# The pinned ffmpeg for development: scripts/fetch-ffmpeg.ps1 puts it there.
+/third_party/
+# ffmpeg itself and archives, wherever they are: over GitHub's 100 MB limit.
+ffmpeg.exe
+ffprobe.exe
+ffplay.exe
+*.zip
 
 # Assistant and working notes: not part of the program.
 CLAUDE.md

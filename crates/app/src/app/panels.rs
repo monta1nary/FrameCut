@@ -16,18 +16,35 @@ const SUMMARY_H: f32 = 226.0;
 /// «Экспорт» at the bottom of the export panel.
 const EXPORT_H: f32 = 44.0;
 
-fn codec_combo(ui: &mut Ui, id: &str, codec: &mut VideoCodec, width: f32) {
+/// «H.264», «H.265», «AV1»; AV1 greyed out when nothing here encodes it,
+/// and with a word on where it plays when chosen.
+fn codec_combo(ui: &mut Ui, id: &str, codec: &mut VideoCodec, width: f32, known: Option<&Known>) {
     egui::ComboBox::from_id_salt(id)
         .icon(widgets::combo_icon)
         .width(width)
         .selected_text(match codec {
             VideoCodec::H264 => "H.264",
             VideoCodec::H265 => "H.265",
+            VideoCodec::Av1 => "AV1",
         })
         .show_ui(ui, |ui| {
             ui.selectable_value(codec, VideoCodec::H264, t("codec.h264"));
             ui.selectable_value(codec, VideoCodec::H265, t("codec.h265"));
+            let av1 = encoders::codec_available(VideoCodec::Av1, known);
+            let r = ui.add_enabled(
+                av1,
+                egui::Button::selectable(*codec == VideoCodec::Av1, t("codec.av1")),
+            );
+            let r = r
+                .on_hover_text(t("codec.av1_hint"))
+                .on_disabled_hover_text(t("av1.unavailable"));
+            if r.clicked() {
+                *codec = VideoCodec::Av1;
+            }
         });
+    if *codec == VideoCodec::Av1 {
+        widgets::hint(ui, t("codec.av1_hint"));
+    }
 }
 
 /// «Авто (NVIDIA NVENC)», «Процессор (CPU)», «NVIDIA NVENC»; a video card
@@ -710,11 +727,62 @@ impl App {
             self.encoder_override = (picked != self.config.encoder).then_some(picked);
         }
         let resolved = self.resolved_encoder();
+        let nvidia_old = self.nvidia_too_old().filter(|_| {
+            resolved.encoder == Encoder::Cpu
+                && (resolved.missing == Some(Encoder::Nvenc) || chosen == EncoderChoice::Auto)
+        });
         if known.is_none() {
             ui.horizontal(|ui| {
                 widgets::spinner(ui);
                 widgets::hint(ui, t("panels.checking_gpu"));
             });
+        } else if let Some(version) = nvidia_old {
+            // The driver, not the card: what to do about it, and ffmpeg's own
+            // words only in the journal and the report.
+            widgets::text(
+                ui,
+                tr!(
+                    "nvidia.driver_old",
+                    version = version,
+                    needed = framecut_core::nvidia::needed_driver()
+                ),
+                theme::font(theme::SIZE_CAPTION),
+                TEXT,
+            );
+            if resolved.missing == Some(Encoder::Nvenc) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if widgets::link_sized(ui, t("nvidia.to_cpu"), false, theme::SIZE_CAPTION)
+                        .on_hover_text(t("nvidia.to_cpu_hint"))
+                        .clicked()
+                    {
+                        self.encoder_override = (self.config.encoder != EncoderChoice::Cpu)
+                            .then_some(EncoderChoice::Cpu);
+                    }
+                    if widgets::link_sized(ui, t("nvidia.more"), false, theme::SIZE_CAPTION)
+                        .on_hover_text(t("nvidia.more_hint"))
+                        .clicked()
+                    {
+                        self.config.settings_section = super::settings::Section::Export.id().into();
+                        self.settings_open = true;
+                    }
+                });
+            }
+        } else if codec == VideoCodec::Av1
+            && resolved.encoder == Encoder::Cpu
+            && known.is_some_and(|k| {
+                encoders::CODECS
+                    .iter()
+                    .any(|c| k.detection.best(*c).is_some())
+            })
+        {
+            // A video card that encodes, only not AV1.
+            widgets::text(
+                ui,
+                t("av1.card_cannot"),
+                theme::font(theme::SIZE_CAPTION),
+                TEXT,
+            );
         } else if let Some(missing) = resolved.missing {
             widgets::text(
                 ui,
@@ -896,16 +964,24 @@ impl App {
                 (_, ExportMode::Precise) => {
                     self.precise_presets_ui(ui, w);
                     column(ui, w, t("panels.codec"), |ui| {
-                        codec_combo(ui, "codec", &mut self.config.codec, w)
+                        codec_combo(ui, "codec", &mut self.config.codec, w, detection.as_ref())
                     });
                     self.encoder_ui(ui, w, detection.as_ref());
                 }
                 (_, ExportMode::FitSize) => {
                     column(ui, w, t("panels.codec"), |ui| {
-                        codec_combo(ui, "fit-codec", &mut self.config.codec, w)
+                        codec_combo(
+                            ui,
+                            "fit-codec",
+                            &mut self.config.codec,
+                            w,
+                            detection.as_ref(),
+                        )
                     });
                     self.encoder_ui(ui, w, detection.as_ref());
-                    let how = if self.resolved_encoder().encoder == Encoder::Cpu {
+                    let how = if self.av1_on_cpu().is_some() {
+                        t("panels.cpu_av1_one_pass")
+                    } else if self.resolved_encoder().encoder == Encoder::Cpu {
                         t("panels.cpu_two_pass")
                     } else {
                         t("panels.gpu_one_pass")

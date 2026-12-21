@@ -7,20 +7,25 @@
 .DESCRIPTION
   1. Takes the version from Cargo.toml ([workspace.package] version).
   2. cargo build --release (the C runtime is linked statically, see .cargo\config.toml).
-  3. Downloads ffmpeg once (target\release-cache) and checks its SHA-256:
-     -Ffmpeg Gyan (default): the pinned gyan.dev build, against the hash below;
-     -Ffmpeg BtbN: the newest stable release branch (ffmpeg-nX.Y-latest-win64-gpl)
-     of github.com/BtbN/FFmpeg-Builds, against checksums.sha256 of the same release.
+  3. Downloads the pinned ffmpeg once (target\release-cache): gyan.dev "full
+     build" 6.0 (scripts\ffmpeg-pin.ps1), and checks the archive's size and
+     SHA-256 and those of ffmpeg.exe and ffprobe.exe in it.
   4. Checks that framecut.exe, ffmpeg.exe and ffprobe.exe need no DLL beyond
      what Windows 10/11 has in System32 (no Visual C++ Redistributable).
-  5. Collects licenses\: ffmpeg (GPL v3, build information, where its source is),
-     every Rust crate compiled into framecut.exe and the Onest font built into it
-     (SIL OFL 1.1, licenses\OFL.txt of the repository).
+  5. Collects licenses\: ffmpeg (ffmpeg-LICENSE-GPLv3.txt, ffmpeg-README.txt of
+     the build, ffmpeg-SOURCE.txt: where its source is), every Rust crate
+     compiled into framecut.exe and the Onest font built into it (SIL OFL 1.1,
+     licenses\OFL.txt of the repository).
   6. Builds dist\FrameCut-<version>.zip (a FrameCut-<version> folder: FrameCut.exe,
      ffmpeg.exe, ffprobe.exe, framecut.ico, README.txt, LICENSE,
      THIRD_PARTY_LICENSES.txt, licenses\), dist\FrameCut-<version>.zip.sha256 and
      its line in dist\checksums.txt (SHA-256; lines of other files stay); with
      -Installer also dist\FrameCut-<version>-Setup.exe (Inno Setup, packaging\framecut.iss).
+  7. For the self-update: dist\FrameCut-<version>-app.zip (the same folder
+     without ffmpeg.exe, ffprobe.exe and ffmpeg's texts), its .sha256, and
+     dist\release-manifest.json (the version, the SHA-256 of ffmpeg.exe and
+     ffprobe.exe, the names of both zips): an update that finds the same
+     ffmpeg in place downloads only the small zip.
 
   Needs Rust (cargo in PATH) and Visual Studio Build Tools with C++; for
   -Installer also Inno Setup 6.3+ or 7.
@@ -29,12 +34,8 @@
   powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
   powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Installer
   powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Installer -Iscc 'D:\Tools\Inno Setup 7\ISCC.exe'
-  powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Ffmpeg BtbN
 #>
 param(
-    # Where ffmpeg comes from: Gyan (pinned gyan.dev build) or BtbN (GitHub Actions uses it).
-    [ValidateSet('Gyan', 'BtbN')]
-    [string]$Ffmpeg = 'Gyan',
     # Also build the installer.
     [switch]$Installer,
     # ISCC.exe of Inno Setup; found by itself when Inno Setup is installed in the usual place.
@@ -43,16 +44,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-# The ffmpeg that ships with the program: gyan.dev «release essentials», static,
-# 64-bit, GPL v3. Change all three together.
-$FfmpegVersion = '9.1'
-$FfmpegUrl = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-$FfmpegVersion-essentials_build.zip"
-$FfmpegSha256 = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
-# What the program asks ffmpeg for (crates/core/src/export.rs, encoders.rs).
-$NeededEncoders = 'libx264', 'libx265', 'h264_nvenc', 'hevc_nvenc', 'h264_qsv', 'hevc_qsv', 'h264_amf', 'hevc_amf', 'aac', 'pcm_s16le',
-    'libvpx-vp9', 'libopus', 'gif'
-# BtbN: the rolling "latest" release; its checksums.sha256 lists every file of it.
-$BtbnRelease = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest'
+# The ffmpeg that ships with the program: one pinned build (scripts\ffmpeg-pin.ps1).
+. (Join-Path $PSScriptRoot 'ffmpeg-pin.ps1')
 
 $root = Split-Path $PSScriptRoot -Parent
 $cache = Join-Path $root 'target\release-cache'
@@ -110,52 +103,17 @@ try {
 } finally { Pop-Location }
 $program = Join-Path $root 'target\release\framecut.exe'
 
-# --- ffmpeg.
+# --- ffmpeg: the pinned archive, checked, and the two programs out of it, checked.
 New-Item -ItemType Directory -Force $cache | Out-Null
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-function Test-Sha256([string]$path, [string]$expected) {
-    (Test-Path $path) -and ((Get-FileHash $path -Algorithm SHA256).Hash -eq $expected.ToUpperInvariant())
-}
-if ($Ffmpeg -eq 'BtbN') {
-    # The newest release branch (nX.Y) of the static GPL build: a stable
-    # version, not the development master.
-    $sumsText = (Invoke-WebRequest -UseBasicParsing "$BtbnRelease/checksums.sha256").Content
-    if ($sumsText -is [byte[]]) { $sumsText = [Text.Encoding]::UTF8.GetString($sumsText) }
-    $best = $null
-    foreach ($line in $sumsText -split "`n") {
-        if ($line.Trim() -match '^([0-9a-fA-F]{64})\s+\*?(ffmpeg-n(\d+)\.(\d+)-latest-win64-gpl-\3\.\4\.zip)$') {
-            $candidate = [pscustomobject]@{ Sha = $Matches[1]; Name = $Matches[2]; Major = [int]$Matches[3]; Minor = [int]$Matches[4] }
-            if (-not $best -or $candidate.Major -gt $best.Major -or ($candidate.Major -eq $best.Major -and $candidate.Minor -gt $best.Minor)) { $best = $candidate }
-        }
-    }
-    if (-not $best) { throw "В $BtbnRelease/checksums.sha256 нет архива ffmpeg-nX.Y-latest-win64-gpl-X.Y.zip." }
-    $FfmpegVersion = "$($best.Major).$($best.Minor)"
-    $FfmpegUrl = "$BtbnRelease/$($best.Name)"
-    $FfmpegSha256 = $best.Sha.ToLowerInvariant()
-    $zip = Join-Path $cache $best.Name
-    $unpacked = Join-Path $cache ([IO.Path]::GetFileNameWithoutExtension($best.Name))
-    Write-Step "ffmpeg $FfmpegVersion (BtbN/FFmpeg-Builds, win64 gpl)"
-} else {
-    $zip = Join-Path $cache "ffmpeg-$FfmpegVersion-essentials_build.zip"
-    $unpacked = Join-Path $cache "ffmpeg-$FfmpegVersion-essentials"
-    Write-Step "ffmpeg $FfmpegVersion (gyan.dev essentials)"
-}
-if (-not (Test-Sha256 $zip $FfmpegSha256)) {
-    Write-Host "Скачиваю $FfmpegUrl"
-    Invoke-WebRequest -UseBasicParsing $FfmpegUrl -OutFile "$zip.part"
-    Move-Item -Force "$zip.part" $zip
-    if (-not (Test-Sha256 $zip $FfmpegSha256)) {
-        Remove-Item $zip
-        throw "SHA-256 скачанного ffmpeg не совпадает с ожидаемым ($FfmpegSha256). Файл удалён."
-    }
-}
-Write-Host "SHA-256 совпадает: $FfmpegSha256"
-if (Test-Path $unpacked) { Remove-Item $unpacked -Recurse -Force }
-Expand-Archive $zip $unpacked
-$ffmpegDir = Get-ChildItem $unpacked -Directory | Select-Object -First 1 -ExpandProperty FullName
-# Not $ffmpeg: PowerShell names ignore case, and that is the -Ffmpeg parameter.
-$ffmpegExe = Join-Path $ffmpegDir 'bin\ffmpeg.exe'
-$ffprobe = Join-Path $ffmpegDir 'bin\ffprobe.exe'
+$zip = Join-Path $cache "$FfmpegFolder.zip"
+Write-Step "ffmpeg $FfmpegVersion (gyan.dev full build)"
+Get-PinnedFfmpeg $zip
+$ffmpegDir = Join-Path $cache "$FfmpegFolder-bin"
+if (Test-Path $ffmpegDir) { Remove-Item $ffmpegDir -Recurse -Force }
+Expand-PinnedFfmpeg $zip $ffmpegDir
+# Not $ffmpeg: PowerShell names ignore case.
+$ffmpegExe = Join-Path $ffmpegDir 'ffmpeg.exe'
+$ffprobe = Join-Path $ffmpegDir 'ffprobe.exe'
 $encoders = & $ffmpegExe -hide_banner -encoders 2>$null | Out-String
 $missing = $NeededEncoders | Where-Object { $encoders -notmatch "\s$_\s" }
 if ($missing) { throw "В сборке ffmpeg нет энкодеров: $($missing -join ', ')." }
@@ -217,73 +175,56 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item $program (Join-Path $stage 'FrameCut.exe')
 Copy-Item $ffmpegExe, $ffprobe $stage
 Copy-Item (Join-Path $root 'assets\icon2\framecut.ico') (Join-Path $stage 'framecut.ico')
-$ffmpegLabel = if ($Ffmpeg -eq 'BtbN') { "$FfmpegVersion (BtbN/FFmpeg-Builds, win64 gpl)" } else { "$FfmpegVersion (gyan.dev essentials)" }
+$ffmpegLabel = "$FfmpegVersion (gyan.dev full build)"
 $userReadme = [IO.File]::ReadAllText((Join-Path $root 'packaging\README.txt')).Replace('@VERSION@', $version).Replace('@FFMPEG@', $ffmpegLabel)
 [IO.File]::WriteAllText((Join-Path $stage 'README.txt'), $userReadme, $utf8Bom)
 $licenses = Join-Path $stage 'licenses'
-$ffLic = Join-Path $licenses 'ffmpeg'
 $rustLic = Join-Path $licenses 'rust'
-New-Item -ItemType Directory -Force $ffLic, $rustLic | Out-Null
+New-Item -ItemType Directory -Force $licenses, $rustLic | Out-Null
 # The Onest font is built into framecut.exe (crates/app/src/theme.rs): its license goes along.
 Copy-Item (Join-Path $root 'licenses\OFL.txt') (Join-Path $licenses 'OFL.txt')
 # FrameCut's own code: MIT.
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $licenses 'FrameCut-MIT.txt')
-
-if ($Ffmpeg -eq 'BtbN') {
-    Copy-Item (Join-Path $ffmpegDir 'LICENSE.txt') (Join-Path $ffLic 'LICENSE.txt')
-    $buildText = @"
-FFmpeg $FfmpegVersion, static 64-bit Windows GPL build of the release branch
-n$FfmpegVersion by BtbN/FFmpeg-Builds (https://github.com/BtbN/FFmpeg-Builds), unmodified.
-Статическая 64-битная GPL-сборка ветки выпуска FFmpeg $FfmpegVersion из BtbN/FFmpeg-Builds, без изменений.
-"@
-    $sourceText = @"
-  FFmpeg, the commit of this build:    see the version line at the end (…-g<commit>)
-  FFmpeg $FfmpegVersion release branch:          https://github.com/FFmpeg/FFmpeg/tree/release/$FfmpegVersion
-  FFmpeg source repository:            https://git.ffmpeg.org/ffmpeg.git
-  The build scripts and the versions of every library in it:
-  https://github.com/BtbN/FFmpeg-Builds
-  Скрипты сборки и версии всех библиотек в ней: страница выше.
-"@
-} else {
-    Copy-Item (Join-Path $ffmpegDir 'LICENSE') (Join-Path $ffLic 'LICENSE.txt')
-    Copy-Item (Join-Path $ffmpegDir 'README.txt') (Join-Path $ffLic 'BUILD-README.txt')
-    $readme = [IO.File]::ReadAllText((Join-Path $ffmpegDir 'README.txt'))
-    $commitUrl = if ($readme -match 'Source Code:\s*(\S+)') { $Matches[1] } else { 'https://github.com/FFmpeg/FFmpeg' }
-    $buildText = @"
-FFmpeg $FfmpegVersion, static 64-bit Windows build "release essentials" by
-Gyan Doshi (https://www.gyan.dev/ffmpeg/builds/), unmodified.
-Статическая 64-битная сборка FFmpeg $FfmpegVersion «release essentials» с gyan.dev, без изменений.
-"@
-    $sourceText = @"
-  FFmpeg, exact commit of this build:  $commitUrl
-  FFmpeg $FfmpegVersion release tarball:          https://ffmpeg.org/releases/ffmpeg-$FfmpegVersion.tar.xz
-  FFmpeg source repository:            https://git.ffmpeg.org/ffmpeg.git
-  The build and the versions of every library in it: BUILD-README.txt and
-  https://www.gyan.dev/ffmpeg/builds/
-  Сборка и версии всех библиотек в ней: BUILD-README.txt и страница выше.
-"@
-}
+# ffmpeg's texts: the GPL v3 and the build's README (its libraries and versions).
+$ffLicense = Join-Path $licenses 'ffmpeg-LICENSE-GPLv3.txt'
+Copy-Item (Join-Path $ffmpegDir 'LICENSE') $ffLicense
+Copy-Item (Join-Path $ffmpegDir 'README.txt') (Join-Path $licenses 'ffmpeg-README.txt')
 $ffmpegSource = @"
-ffmpeg.exe and ffprobe.exe / ffmpeg.exe и ffprobe.exe
-=====================================================
+ffmpeg.exe and ffprobe.exe / ffmpeg.exe и ffprobe.exe / ffmpeg.exe і ffprobe.exe
+==================================================================================
 
-$buildText
+FFmpeg $FfmpegVersion, static 64-bit Windows "full build" by Gyan Doshi
+($FfmpegBuildsUrl), unmodified.
+Статическая 64-битная полная сборка FFmpeg $FfmpegVersion с gyan.dev, без изменений.
+Статична 64-бітна повна збірка FFmpeg $FfmpegVersion з gyan.dev, без змін.
 
-License / лицензия: GNU General Public License v3 (LICENSE.txt).
+License / лицензия / ліцензія: GNU General Public License v3 (ffmpeg-LICENSE-GPLv3.txt).
 The build includes GPL libraries such as x264 and x265, so the whole program
-ffmpeg.exe is distributed under GPL v3. FrameCut runs it as a separate program.
+ffmpeg.exe is distributed under GPL v3. FrameCut runs ffmpeg.exe and
+ffprobe.exe as separate processes; it does not link them.
 В сборку входят GPL-библиотеки (x264, x265 и другие), поэтому ffmpeg.exe целиком
-распространяется по GPL v3. FrameCut запускает его отдельным процессом.
+распространяется по GPL v3. FrameCut запускает ffmpeg.exe и ffprobe.exe
+отдельными процессами и не связывается с ними как с библиотекой.
+До збірки входять GPL-бібліотеки (x264, x265 та інші), тому ffmpeg.exe повністю
+поширюється за GPL v3. FrameCut запускає ffmpeg.exe і ffprobe.exe окремими
+процесами і не пов'язується з ними як з бібліотекою.
 
-Source code / исходный код:
-$sourceText
+Source code / исходный код / вихідний код:
+  FFmpeg, exact commit of this build:  $FfmpegSourceUrl
+  FFmpeg $FfmpegVersion release tarball:          https://ffmpeg.org/releases/ffmpeg-$FfmpegVersion.tar.xz
+  The build and the versions of every library in it: ffmpeg-README.txt and
+  $FfmpegBuildsUrl
+  Сборка и версии всех библиотек в ней: ffmpeg-README.txt и страница выше.
+  Збірка та версії всіх бібліотек у ній: ffmpeg-README.txt і сторінка вище.
 
 Downloaded from / скачано с: $FfmpegUrl
-SHA-256 of that archive / архива: $FfmpegSha256
+SHA-256 of that archive / архива: $FfmpegZipSha256
+SHA-256 of ffmpeg.exe: $FfmpegExeSha256
+SHA-256 of ffprobe.exe: $FfprobeExeSha256
 
 $ffmpegBanner
 "@
-[IO.File]::WriteAllText((Join-Path $ffLic 'SOURCE.txt'), $ffmpegSource, $utf8Bom)
+[IO.File]::WriteAllText((Join-Path $licenses 'ffmpeg-SOURCE.txt'), $ffmpegSource, $utf8Bom)
 
 # Rust crates compiled into framecut.exe (normal dependencies, Windows target).
 Push-Location $root
@@ -343,8 +284,11 @@ foreach ($id in $standard.Keys) { Copy-Item $standard[$id] (Join-Path $texts "$i
 [IO.File]::WriteAllText((Join-Path $licenses 'README.txt'), @"
 FrameCut ${version}: third-party licenses / лицензии сторонних компонентов
 
-ffmpeg\  ffmpeg.exe and ffprobe.exe: GPL v3, where to get their source code (SOURCE.txt).
-         ffmpeg.exe и ffprobe.exe: GPL v3, где взять исходный код (SOURCE.txt).
+ffmpeg-LICENSE-GPLv3.txt, ffmpeg-README.txt, ffmpeg-SOURCE.txt
+         ffmpeg.exe and ffprobe.exe (FFmpeg $FfmpegVersion, gyan.dev full build): GPL v3,
+         the build's README, where to get the source code.
+         ffmpeg.exe и ffprobe.exe (FFmpeg $FfmpegVersion, полная сборка gyan.dev): GPL v3,
+         README сборки, где взять исходный код.
 rust\    Rust crates compiled into framecut.exe and their license texts (THIRD-PARTY.txt).
          Rust-библиотеки, вошедшие в framecut.exe, и тексты их лицензий (THIRD-PARTY.txt).
 OFL.txt  The Onest font (Regular, SemiBold, Light) built into FrameCut.exe: SIL Open Font License 1.1.
@@ -364,7 +308,7 @@ $third = New-Object Text.StringBuilder
 [void]$third.AppendLine()
 foreach ($part in @(
         @{ Title = 'ffmpeg.exe, ffprobe.exe'; Text = $ffmpegSource },
-        @{ Title = 'ffmpeg.exe, ffprobe.exe: GNU General Public License v3'; Text = [IO.File]::ReadAllText((Join-Path $ffLic 'LICENSE.txt')) },
+        @{ Title = 'ffmpeg.exe, ffprobe.exe: GNU General Public License v3'; Text = [IO.File]::ReadAllText($ffLicense) },
         @{ Title = 'Onest font / шрифт Onest: SIL Open Font License 1.1'; Text = [IO.File]::ReadAllText((Join-Path $licenses 'OFL.txt')) },
         @{ Title = 'Rust crates / Rust-библиотеки'; Text = $sb.ToString() })) {
     [void]$third.AppendLine(('#' * 78))
@@ -391,24 +335,48 @@ if ($unexpected) { throw "В комплект попали лишние файл
 New-Item -ItemType Directory -Force $dist | Out-Null
 $setup = Join-Path $dist "FrameCut-$version-Setup.exe"
 $portable = Join-Path $dist "$folder.zip"
+$appZip = Join-Path $dist "$folder-app.zip"
+$manifestPath = Join-Path $dist 'release-manifest.json'
 $sums = Join-Path $dist 'checksums.txt'
-foreach ($f in $setup, $portable, "$portable.sha256") { if (Test-Path $f) { Remove-Item $f } }
+foreach ($f in $setup, $portable, "$portable.sha256", $appZip, "$appZip.sha256", $manifestPath) { if (Test-Path $f) { Remove-Item $f } }
 
-# --- Portable zip: the same files in a FrameCut-<version> folder.
-Write-Step 'Портативный zip'
 # Entry names with "/" as the zip format requires (ZipFile.CreateFromDirectory
 # in Windows PowerShell writes "\", which other unzip programs mishandle).
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-$archive = [IO.Compression.ZipFile]::Open($portable, [IO.Compression.ZipArchiveMode]::Create)
-try {
-    foreach ($f in Get-ChildItem $stage -Recurse -File) {
-        $name = "$folder/" + $f.FullName.Substring($stage.Length + 1).Replace('\', '/')
-        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $f.FullName, $name, [IO.Compression.CompressionLevel]::Optimal)
-    }
-} finally { $archive.Dispose() }
+function New-FolderZip([string]$Path, [scriptblock]$Keep) {
+    $archive = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($f in Get-ChildItem $stage -Recurse -File) {
+            $rel = $f.FullName.Substring($stage.Length + 1).Replace('\', '/')
+            if (-not (& $Keep $rel)) { continue }
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $f.FullName, "$folder/$rel", [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $archive.Dispose() }
+}
+function Write-SumFile([string]$Path) {
+    [IO.File]::WriteAllText("$Path.sha256", ('{0}  {1}' -f (Get-FileHash $Path -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $Path -Leaf)) + "`n", (New-Object Text.UTF8Encoding $false))
+}
+
+# --- Portable zip: the same files in a FrameCut-<version> folder.
+Write-Step 'Портативный zip'
+New-FolderZip $portable { param($rel) $true }
+
+# --- The small zip for the self-update: everything but ffmpeg.
+Write-Step 'Zip для обновления без ffmpeg'
+$ffmpegFiles = 'ffmpeg.exe', 'ffprobe.exe', 'licenses/ffmpeg-LICENSE-GPLv3.txt', 'licenses/ffmpeg-README.txt', 'licenses/ffmpeg-SOURCE.txt'
+New-FolderZip $appZip { param($rel) $rel -notin $ffmpegFiles }
+Write-SumFile $appZip
+$manifestJson = [ordered]@{
+    version        = $version
+    ffmpeg_sha256  = (Get-FileHash (Join-Path $stage 'ffmpeg.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+    ffprobe_sha256 = (Get-FileHash (Join-Path $stage 'ffprobe.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+    full_asset     = "$folder.zip"
+    app_asset      = "$folder-app.zip"
+} | ConvertTo-Json
+[IO.File]::WriteAllText($manifestPath, $manifestJson + "`n", (New-Object Text.UTF8Encoding $false))
 
 # --- Installer, if asked for.
-$built = @($portable)
+$built = @($portable, $appZip)
 if ($Installer) {
     Write-Step "Установщик (Inno Setup: $Iscc)"
     & $Iscc /Q "/DAppVersion=$version" "/DAppNumericVersion=$numericVersion" "/DStageDir=$stage" "/DOutputDir=$dist" (Join-Path $root 'packaging\framecut.iss')
@@ -423,9 +391,14 @@ $kept = if (Test-Path $sums) { Get-Content $sums | Where-Object { $_ -and ($_ -s
 $lines = @($kept) + @(foreach ($f in $built) { '{0}  {1}' -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $f -Leaf) })
 [IO.File]::WriteAllText($sums, (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
 # The zip's own checksum file, published beside it.
+Write-SumFile $portable
 $zipSum = "$portable.sha256"
-[IO.File]::WriteAllText($zipSum, ('{0}  {1}' -f (Get-FileHash $portable -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $portable -Leaf)) + "`n", (New-Object Text.UTF8Encoding $false))
+
+# GitHub takes at most 2 GiB per release file.
+foreach ($f in $built + $manifestPath) {
+    if ((Get-Item $f).Length -ge 2GB) { throw "$(Split-Path $f -Leaf) больше 2 ГБ: GitHub его не примет." }
+}
 
 Write-Step 'Готово'
-Get-ChildItem ($built + $zipSum + $sums) | ForEach-Object { '{0,-36} {1,12:N0} байт ({2:N1} МБ)' -f $_.Name, $_.Length, ($_.Length / 1MB) }
+Get-ChildItem ($built + $zipSum + "$appZip.sha256" + $manifestPath + $sums) | ForEach-Object { '{0,-36} {1,12:N0} байт ({2:N1} МБ)' -f $_.Name, $_.Length, ($_.Length / 1MB) }
 'Содержимое: ' + ((Get-ChildItem $stage | ForEach-Object Name) -join ', ')

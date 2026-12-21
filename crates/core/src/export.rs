@@ -112,6 +112,12 @@ pub struct Settings {
     pub size_limit_mb: f64,
 }
 
+/// Whether an export with `settings` encodes video. «Быстрый» to MP4 copies
+/// it: no encoder, video card or driver is asked anything.
+pub fn encodes_video(settings: &Settings) -> bool {
+    settings.format != OutputFormat::Mp4 || settings.mode != ExportMode::Fast
+}
+
 pub(crate) const MP4_VIDEO: &[&str] = &["h264", "hevc", "av1", "mpeg4", "vp9"];
 pub(crate) const MP4_AUDIO: &[&str] = &["aac", "mp3", "opus", "ac3", "eac3", "flac", "alac"];
 /// AAC bitrate of audio tracks the fast mode encodes (a mix, a changed
@@ -564,7 +570,8 @@ fn fit_video_args(settings: &Settings, fit: &FitPass) -> Vec<String> {
     if plan.fps_reduced {
         filters += &format!(",fps={}", sizefit::REDUCED_FPS);
     }
-    if encoder != Encoder::Cpu {
+    // A video card, or AV1 on the processor (no two passes there): one pass.
+    if encoder != Encoder::Cpu || codec == VideoCodec::Av1 || fit.pass == 0 {
         let mut args = vec!["-vf".to_string(), filters];
         let tuning = Tuning {
             fit: true,
@@ -600,7 +607,7 @@ fn fit_video_args(settings: &Settings, fit: &FitPass) -> Vec<String> {
         ]
         .map(String::from)
         .into(),
-        VideoCodec::H265 => {
+        VideoCodec::H265 | VideoCodec::Av1 => {
             let params = format!("pass={pass}:stats={PASS_LOG}.log:log-level=error");
             [
                 "-vf",
@@ -2379,7 +2386,7 @@ fn run_fit(
     };
 
     // A video card: one pass, aiming a little lower (it has no first pass to
-    // learn the picture from).
+    // learn the picture from). So is AV1 on the processor.
     let mut failed_encoder = None;
     if settings.encoder != Encoder::Cpu {
         let first_kbps = (plan.video_kbps as f64 * (1.0 - GPU_FIT_HEADROOM)).floor() as u32;
@@ -2398,6 +2405,20 @@ fn run_fit(
             }
             Err(FitError::Encoder(f) | FitError::Other(f)) => return Err(f),
         }
+    }
+
+    // AV1 on the processor: one pass like a video card, written again with
+    // a lower bitrate while too big.
+    if settings.codec == VideoCodec::Av1 {
+        let first_kbps = (plan.video_kbps as f64 * (1.0 - GPU_FIT_HEADROOM)).floor() as u32;
+        return match fit.passes(tools, Encoder::Cpu, None, first_kbps, cancel, on_progress) {
+            Ok(mut done) => {
+                done.fell_back = failed_encoder.is_some();
+                done.failed_encoder = failed_encoder;
+                Ok(done)
+            }
+            Err(FitError::Encoder(f) | FitError::Other(f)) => Err(f),
+        };
     }
 
     // The processor: two passes, the first only learning the picture.
@@ -2687,6 +2708,134 @@ mod tests {
 
     fn has(args: &[String], pair: [&str; 2]) -> bool {
         args.windows(2).any(|w| w == pair)
+    }
+
+    /// Every video encoder name the program ever uses.
+    const VIDEO_ENCODERS: &[&str] = &[
+        "libx264",
+        "libx265",
+        "libsvtav1",
+        "libaom-av1",
+        "h264_nvenc",
+        "hevc_nvenc",
+        "av1_nvenc",
+        "h264_qsv",
+        "hevc_qsv",
+        "av1_qsv",
+        "h264_amf",
+        "hevc_amf",
+        "av1_amf",
+    ];
+
+    /// «Быстрый» copies the video whatever the encoder settings say: the
+    /// same command for every encoder, codec and tuning, never an encoder.
+    #[test]
+    fn the_fast_mode_copies_whatever_the_encoder_settings() {
+        let mut hevc = info(&[1, 2]);
+        hevc.video.codec = "hevc".into();
+        let sources = [info(&[1]), info(&[1, 2]), hevc];
+        let tracks = [(true, 1.0), (true, 1.0)];
+        for i in &sources {
+            for audio_mode in [AudioMode::Mix, AudioMode::Separate] {
+                let base = settings(ExportMode::Fast, audio_mode, &tracks[..i.audio.len()]);
+                let reference = args(i, &base, 12.0);
+                assert!(has(&reference, ["-c:v", "copy"]), "{reference:?}");
+                if i.video.codec == "hevc" {
+                    assert!(has(&reference, ["-tag:v", "hvc1"]), "{reference:?}");
+                }
+                for x in VIDEO_ENCODERS {
+                    assert!(!reference.iter().any(|a| a == x), "{x} in {reference:?}");
+                }
+                for codec in crate::encoders::CODECS {
+                    for encoder in [Encoder::Cpu, Encoder::Nvenc, Encoder::Qsv, Encoder::Amf] {
+                        for tuning in [
+                            Tuning::default(),
+                            Tuning {
+                                nvenc_basic: true,
+                                aom: true,
+                                fit: true,
+                                quality: crate::config::GpuQuality::Better,
+                            },
+                        ] {
+                            let s = Settings {
+                                codec,
+                                encoder,
+                                tuning,
+                                fallback: false,
+                                ..base.clone()
+                            };
+                            assert!(!encodes_video(&s), "nothing to ask the video card");
+                            assert_eq!(args(i, &s, 12.0), reference, "{codec:?} {encoder:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // WebM and GIF, and the other modes, do encode.
+        let mut s = settings(ExportMode::Fast, AudioMode::Mix, &[(true, 1.0)]);
+        s.format = OutputFormat::WebM;
+        assert!(encodes_video(&s));
+        assert!(encodes_video(&settings(
+            ExportMode::Precise,
+            AudioMode::Mix,
+            &[]
+        )));
+        assert!(encodes_video(&settings(
+            ExportMode::FitSize,
+            AudioMode::Mix,
+            &[]
+        )));
+    }
+
+    #[test]
+    fn the_fast_mode_keeps_its_cut_options() {
+        let i = info(&[1, 2]);
+        let s = settings(
+            ExportMode::Fast,
+            AudioMode::Separate,
+            &[(true, 1.0), (true, 1.0)],
+        );
+        let a = args(&i, &s, 20.0);
+        // A coarse seek before the input, the fine one after it, a length.
+        let first_ss = a.iter().position(|x| x == "-ss").unwrap();
+        let input = a.iter().position(|x| x == "-i").unwrap();
+        assert!(first_ss < input);
+        assert!(a[input..].iter().any(|x| x == "-ss"), "{a:?}");
+        assert!(a[input..].iter().any(|x| x == "-t"), "{a:?}");
+        assert!(has(&a, ["-avoid_negative_ts", "make_zero"]));
+        assert!(has(&a, ["-c:a:0", "copy"]) && has(&a, ["-c:a:1", "copy"]));
+        assert!(has(&a, ["-map", "0:1"]) && has(&a, ["-map", "0:2"]));
+        assert!(has(&a, ["-movflags", "+faststart"]));
+        // Nothing newer than ffmpeg 6.0.
+        for newer in [
+            "-display_rotation",
+            "-stats_enc_pre",
+            "-readrate_initial_burst",
+        ] {
+            assert!(!a.iter().any(|x| x.starts_with(newer)), "{newer}");
+        }
+    }
+
+    #[test]
+    fn av1_fits_a_size_in_one_pass_on_the_processor() {
+        let i = info(&[1]);
+        let mut s = settings(ExportMode::FitSize, AudioMode::Mix, &[(true, 1.0)]);
+        s.codec = VideoCodec::Av1;
+        let plan = fit_plan(&i, &s, 0.0, 10.0).unwrap();
+        let fit = FitPass {
+            plan,
+            video_kbps: 900,
+            pass: 0,
+        };
+        let a: Vec<String> = fit_video_args(&s, &fit);
+        assert!(has(&a, ["-c:v", "libsvtav1"]) && has(&a, ["-b:v", "900k"]));
+        assert!(
+            !a.iter().any(|x| x == "-pass" || x == "-x265-params"),
+            "{a:?}"
+        );
+        s.tuning.aom = true;
+        let a = fit_video_args(&s, &fit);
+        assert!(has(&a, ["-c:v", "libaom-av1"]) && has(&a, ["-cpu-used", "6"]));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use framecut_core::config::{
     UI_SCALES, WaveMode,
 };
 use framecut_core::i18n::Lang;
+use framecut_core::nvidia;
 
 use super::*;
 use crate::icons::{self, Icon};
@@ -2121,12 +2122,11 @@ impl App {
             Some(k) => {
                 let mut found: Vec<String> = Vec::new();
                 for e in Encoder::HARDWARE {
-                    let codecs: Vec<&str> =
-                        [(VideoCodec::H264, "H.264"), (VideoCodec::H265, "H.265")]
-                            .into_iter()
-                            .filter(|(c, _)| k.detection.has(*c, e))
-                            .map(|(_, name)| name)
-                            .collect();
+                    let codecs: Vec<&str> = encoders::CODECS
+                        .into_iter()
+                        .filter(|c| k.detection.has(*c, e))
+                        .map(codec_label)
+                        .collect();
                     if !codecs.is_empty() {
                         found.push(format!("{} ({})", e.label(), codecs.join(", ")));
                     }
@@ -2144,17 +2144,7 @@ impl App {
                     let failed: Vec<String> = k
                         .failed
                         .iter()
-                        .map(|(c, e)| {
-                            format!(
-                                "{} {}",
-                                e.label(),
-                                if *c == VideoCodec::H264 {
-                                    "H.264"
-                                } else {
-                                    "H.265"
-                                }
-                            )
-                        })
+                        .map(|(c, e)| format!("{} {}", e.label(), codec_label(*c)))
                         .collect();
                     note(
                         ui,
@@ -2165,6 +2155,7 @@ impl App {
                 if !k.version.is_empty() {
                     note(ui, k.version.as_str(), theme::DIM);
                 }
+                self.nvidia_card(ui, k);
             }
         }
         let label = if self.encoder_info_open {
@@ -2184,6 +2175,71 @@ impl App {
                 .show(ui, |ui| {
                     note(ui, t("set.gpu_info"), MUTED);
                 });
+        }
+    }
+
+    /// «NVIDIA»: the driver, its NVENC API, and each codec with a reason
+    /// when it is not there.
+    fn nvidia_card(&mut self, ui: &mut Ui, k: &Known) {
+        let d = &k.detection;
+        let nv = &d.nvidia;
+        if !nv.present() {
+            note(ui, t("nvidia.none"), MUTED);
+            return;
+        }
+        let mut again = false;
+        Frame::new()
+            .fill(theme::SIDE)
+            .stroke(Stroke::new(1.0, theme::LINE))
+            .corner_radius(CornerRadius::same(theme::R_CARD))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                widgets::text(ui, "NVIDIA", theme::semibold(theme::SIZE_BODY), TEXT);
+                let api = nv.api.map(nvidia::api_text).unwrap_or_else(|| "?".into());
+                note(
+                    ui,
+                    tr!(
+                        "nvidia.versions",
+                        driver = nvidia::shown_version(nv),
+                        api = api
+                    ),
+                    TEXT,
+                );
+                for codec in encoders::CODECS {
+                    let line = if d.has(codec, Encoder::Nvenc) {
+                        let basic = d.basic.contains(&(codec, Encoder::Nvenc));
+                        if basic {
+                            format!("{} \u{2713} {}", codec_label(codec), t("nvidia.basic"))
+                        } else {
+                            format!("{} \u{2713}", codec_label(codec))
+                        }
+                    } else {
+                        format!("{} \u{2717} {}", codec_label(codec), nvenc_reason(d, codec))
+                    };
+                    note(ui, line, TEXT);
+                }
+                if !nv.new_enough() {
+                    note(
+                        ui,
+                        tr!(
+                            "nvidia.driver_old",
+                            version = nvidia::shown_version(nv),
+                            needed = nvidia::needed_driver()
+                        ),
+                        MUTED,
+                    );
+                }
+                let checking = lock(&self.encoders).is_none();
+                again = ui
+                    .add_enabled_ui(!checking && self.tools.is_ok(), |ui| {
+                        widgets::secondary_button(ui, t("nvidia.check_again"))
+                    })
+                    .inner
+                    .on_hover_text(t("nvidia.check_again_hint"))
+                    .clicked();
+            });
+        if again {
+            self.detect_encoders_again(ui.ctx());
         }
     }
 
@@ -2391,6 +2447,36 @@ fn choice_name(choice: framecut_core::config::EncoderChoice) -> &'static str {
     match Encoder::of(choice) {
         None => t("enc.auto"),
         Some(e) => super::panels::encoder_name(e),
+    }
+}
+
+/// «H.264», «H.265», «AV1».
+fn codec_label(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "H.264",
+        VideoCodec::H265 => "H.265",
+        VideoCodec::Av1 => "AV1",
+    }
+}
+
+/// Why NVENC does not do `codec` here, in a few words.
+fn nvenc_reason(d: &encoders::Detection, codec: VideoCodec) -> String {
+    use nvidia::ProblemKind::*;
+    let kind = d.problem(codec, Encoder::Nvenc).map_or(Other, |c| c.kind);
+    // H.264 works, AV1 does not: a card older than the RTX 40.
+    let card_too_old = codec == VideoCodec::Av1
+        && d.has(VideoCodec::H264, Encoder::Nvenc)
+        && matches!(kind, CodecNotSupported | NoDevice | Other);
+    if card_too_old {
+        return t("nvidia.need_rtx40").into();
+    }
+    match kind {
+        DriverTooOld => tr!("nvidia.need_driver", needed = nvidia::needed_driver()),
+        NoDriver => t("nvidia.no_driver").into(),
+        NoDevice => t("nvidia.no_device").into(),
+        CodecNotSupported => t("nvidia.codec_unsupported").into(),
+        NotInBuild => t("nvidia.not_in_build").into(),
+        Other => t("nvidia.failed").into(),
     }
 }
 

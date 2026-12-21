@@ -389,7 +389,12 @@ impl Jobs {
         let cancel = CancelToken::new();
         let (tools, path) = (tools.clone(), item.path.clone());
         let (token, ctx) = (cancel.clone(), ctx.clone());
-        let codec = config.codec;
+        // AV1 that nothing here encodes: H.264, the default, rather than a failure.
+        let codec = if encoders::codec_available(config.codec, known) {
+            config.codec
+        } else {
+            framecut_core::config::VideoCodec::H264
+        };
         let read_failed = |e: anyhow::Error, token: &CancelToken| {
             (tr!("jobs.read_failed", error = e), token.is_cancelled())
         };
@@ -437,8 +442,8 @@ impl Jobs {
                 // The default encoder of the settings: compressing has no panel of its own.
                 let encoder = encoders::resolve(config.encoder, codec, known).encoder;
                 let tuning = Tuning {
-                    quality: config.gpu_quality,
                     fit: true,
+                    ..Tuning::for_encoder(config.gpu_quality, known, codec, encoder)
                 };
                 let fallback = config.hw_fallback;
                 std::thread::spawn(move || {

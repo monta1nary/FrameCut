@@ -9,15 +9,6 @@ ffprobe.exe
 ffplay.exe
 *.zip
 
-# Assistant and working notes: not part of the program.
-CLAUDE.md
-.claude/
-.claudeignore
-*.prompt.md
-/prompts/
-/notes/
-PUBLISH_STEPS.txt
-
 # Logs, the performance log (perf.log) among them.
 *.log
 

@@ -217,6 +217,24 @@ fn bounds(points: &[Pos2]) -> Rect {
         .fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)))
 }
 
+/// [`Icon::Check`] being drawn: its first `t` (0 to 1) of the way.
+pub fn paint_tick(painter: &Painter, center: Pos2, size: f32, color: Color32, t: f32) {
+    if t >= 1.0 {
+        return paint(painter, Icon::Check, center, size, color);
+    }
+    let s = size / 16.0;
+    let [a, b, c] = [(-4.6, 0.2), (-1.4, 3.4), (4.8, -3.4)].map(|(x, y)| center + vec2(x, y) * s);
+    let (first, second) = ((b - a).length(), (c - b).length());
+    let way = (first + second) * t.max(0.0);
+    let line = STROKE * s.max(0.75);
+    if way <= first {
+        round_line(painter, &[a, a + (b - a) * (way / first)], line, color);
+    } else {
+        let end = b + (c - b) * ((way - first) / second);
+        round_line(painter, &[a, b, end], line, color);
+    }
+}
+
 /// Draws `icon`, `size` points across, centred on `center`, in `color`.
 pub fn paint(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
     let s = size / 16.0; // the shapes below are drawn on a 16-point grid

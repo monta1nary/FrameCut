@@ -207,12 +207,10 @@ fn prefix(a: &mut Vec<OsString>, overwrite: bool) {
             flag,
             "-loglevel",
             "level+warning",
-            "-progress",
-            "pipe:1",
-            "-nostats",
         ]
         .map(OsString::from),
     );
+    a.extend(super::PROGRESS_ARGS.map(OsString::from));
 }
 
 fn input(a: &mut Vec<OsString>, info: &MediaInfo, start: f64) {

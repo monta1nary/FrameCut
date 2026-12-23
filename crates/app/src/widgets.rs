@@ -52,6 +52,77 @@ pub fn tabular_text(ui: &mut Ui, text: impl AsRef<str>, font: FontId, color: Col
     ui.add(egui::Label::new(job).selectable(false))
 }
 
+/// [`tabular_text`] cut with "…" when there is no room.
+pub fn tabular_truncated(
+    ui: &mut Ui,
+    text: impl AsRef<str>,
+    font: FontId,
+    color: Color32,
+) -> Response {
+    let job = theme::tabular(ui.ctx(), text.as_ref(), font, color);
+    ui.add(egui::Label::new(job).selectable(false).truncate())
+}
+
+/// How wide [`tabular_text`] is.
+pub fn tabular_width(ui: &Ui, text: &str, font: FontId) -> f32 {
+    let job = theme::tabular(ui.ctx(), text, font, TEXT);
+    ui.painter().layout_job(job).size().x
+}
+
+/// [`tabular_text`] in a cell at least as wide as `widest` would be: what
+/// comes after it stays where it is while the number changes.
+pub fn tabular_cell(ui: &mut Ui, text: &str, widest: &str, font: FontId, color: Color32) {
+    let least = tabular_width(ui, widest, font.clone());
+    let from = ui.cursor().left();
+    let end = tabular_text(ui, text, font, color).rect.right();
+    let gap = from + least - end;
+    if gap > 0.0 {
+        ui.add_space(gap);
+    }
+}
+
+fn note_job(ui: &Ui, text: &str, width: f32, color: Color32) -> egui::text::LayoutJob {
+    let mut job = theme::tabular(ui.ctx(), text, theme::font(theme::SIZE_CAPTION), color);
+    job.wrap.max_width = width;
+    job
+}
+
+/// How many lines a [`note`] takes in `width`.
+pub fn note_rows(ui: &Ui, text: &str, width: f32) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let job = note_job(ui, text, width, TEXT);
+    ui.painter().layout_job(job).rows.len()
+}
+
+/// An explanation in 12 px with room for `rows` lines, whether it has that
+/// many, fewer or none now: nothing under it moves when it comes, goes or
+/// changes. What does not fit is said on hover.
+pub fn note(ui: &mut Ui, text: &str, rows: usize, width: f32, color: Color32) {
+    if rows == 0 {
+        return;
+    }
+    let row_h = ui
+        .ctx()
+        .fonts_mut(|f| f.row_height(&theme::font(theme::SIZE_CAPTION)));
+    // Whole lines, so that two notes are as high as one of their lines.
+    let height = row_h.ceil() * rows as f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    if text.is_empty() {
+        return;
+    }
+    let mut job = note_job(ui, text, width, color);
+    job.wrap.max_rows = rows;
+    let g = ui.painter().layout_job(job);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    let elided = g.elided;
+    ui.painter().galley(rect.min, g, color);
+    if elided {
+        resp.on_hover_text(text);
+    }
+}
+
 /// 14×14, 1.3 px outline, radius 3; checked: white with a dark tick.
 pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str, color: Color32) -> Response {
     let g = galley(ui, label, theme::font(theme::SIZE_BODY), color);
@@ -777,7 +848,11 @@ fn sound_off_note(ui: &Ui, field: Rect, speed: f64) {
     );
 }
 
-/// The main action: light fill, dark bold text, radius 6.
+/// Height of the main and the secondary buttons of settings and dialogs: the
+/// same, so their corners look the same side by side.
+pub const BUTTON_H: f32 = 36.0;
+
+/// The main action: light fill, dark bold text.
 pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Response {
     let sense = if enabled {
         Sense::click()
@@ -800,7 +875,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Re
         };
         p.rect_filled(
             theme::snap(ui.ctx(), rect),
-            CornerRadius::same(theme::R),
+            CornerRadius::same(theme::R_BUTTON),
             fill,
         );
         p.text(
@@ -818,7 +893,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Re
 }
 
 /// A quiet button for secondary actions in dialogs: a field's surface with
-/// a thin edge, radius 6, 30 high, lighter on hover.
+/// a thin edge, 30 high, lighter on hover.
 pub fn button(ui: &mut Ui, label: &str) -> Response {
     let g = galley(ui, label, theme::semibold(theme::SIZE_BODY), TEXT);
     let pad = ui.spacing().button_padding.x;
@@ -835,18 +910,18 @@ pub fn button(ui: &mut Ui, label: &str) -> Response {
         };
         ui.painter().rect_filled(
             r,
-            CornerRadius::same(theme::R),
+            CornerRadius::same(theme::R_BUTTON),
             anim::mix(theme::FIELD, theme::FIELD_HOVER, h),
         );
         ui.painter().rect_stroke(
             r,
-            CornerRadius::same(theme::R),
+            CornerRadius::same(theme::R_BUTTON),
             Stroke::new(1.0, edge),
             StrokeKind::Inside,
         );
         ui.painter()
             .galley_with_override_text_color(r.center() - g.size() / 2.0, g, TEXT);
-        focus_ring(ui, &resp, r, theme::R);
+        focus_ring(ui, &resp, r, theme::R_BUTTON);
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -915,13 +990,19 @@ pub fn quiet_link(ui: &mut Ui, label: &str, size: f32) -> Response {
     resp
 }
 
+/// Corner radius of a frame drawn 2 outside a control rounded by `radius`:
+/// the two corners have one centre.
+fn ring_radius(radius: u8) -> u8 {
+    radius + 2
+}
+
 /// A thin light frame around a control that has the keyboard (Tab).
 pub fn focus_ring(ui: &Ui, resp: &Response, rect: Rect, radius: u8) {
     if resp.has_focus() && ui.memory(|m| m.focused()) == Some(resp.id) {
         let r = theme::snap(ui.ctx(), rect.expand(2.0));
         ui.painter().rect_stroke(
             r,
-            CornerRadius::same(radius + 2),
+            CornerRadius::same(ring_radius(radius)),
             Stroke::new(1.3, theme::FOCUS),
             StrokeKind::Inside,
         );
@@ -987,7 +1068,7 @@ pub fn keycaps_width(ui: &Ui, parts: &[String]) -> f32 {
 }
 
 /// A shortcut as keys side by side: «Ctrl» «Shift» «E». Each a dark cap with
-/// a thin edge, radius 5, 24 high, 6 apart. `waiting`: a frame around them
+/// a thin edge, 24 high, 6 apart. `waiting`: a frame around them
 /// while the next press is awaited (then `parts` says so). Clickable.
 pub fn keycaps(ui: &mut Ui, parts: &[String], waiting: bool, label: &str) -> Response {
     let width = keycaps_width(ui, parts);
@@ -1012,12 +1093,12 @@ pub fn keycaps(ui: &mut Ui, parts: &[String], waiting: bool, label: &str) -> Res
             let p = ui.painter();
             p.rect_filled(
                 cap,
-                CornerRadius::same(theme::R_FRAME),
+                CornerRadius::same(theme::R_BUTTON),
                 faded(ui, theme::FIELD),
             );
             p.rect_stroke(
                 cap,
-                CornerRadius::same(theme::R_FRAME),
+                CornerRadius::same(theme::R_BUTTON),
                 Stroke::new(1.0, faded(ui, edge)),
                 StrokeKind::Inside,
             );
@@ -1032,12 +1113,12 @@ pub fn keycaps(ui: &mut Ui, parts: &[String], waiting: bool, label: &str) -> Res
             let r = theme::snap(ui.ctx(), rect);
             ui.painter().rect_stroke(
                 r,
-                CornerRadius::same(theme::R_CARD),
+                CornerRadius::same(ring_radius(theme::R_BUTTON)),
                 Stroke::new(1.3, theme::FOCUS),
                 StrokeKind::Inside,
             );
         } else {
-            focus_ring(ui, &resp, rect, theme::R_FRAME);
+            focus_ring(ui, &resp, rect, theme::R_BUTTON);
         }
     }
     if resp.hovered() && enabled {
@@ -1567,7 +1648,7 @@ pub fn play_button(ui: &mut Ui, playing: bool, radius: f32) -> Response {
             scale,
             theme::PRIMARY_TEXT,
         );
-        focus_ring(ui, &resp, rect, theme::R);
+        focus_ring(ui, &resp, rect, theme::R_BUTTON);
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1577,7 +1658,7 @@ pub fn play_button(ui: &mut Ui, playing: bool, radius: f32) -> Response {
 
 /// A frame step (or another transport icon) on its own click area, `size`
 /// across (at least [`icons::STEP_HIT`]): the text colour; on hover lighter
-/// on a #262626 plate, radius 6; pressed, a #2e2e2e plate; disabled at 0.45;
+/// on a #262626 plate; pressed, a #2e2e2e plate; disabled at 0.45;
 /// `active` (a mode that is on) marked by a thin plate, never a coloured fill.
 pub fn transport_button(ui: &mut Ui, icon: Icon, size: f32, active: bool, hint: &str) -> Response {
     let side = size.max(icons::STEP_HIT);
@@ -1590,18 +1671,18 @@ pub fn transport_button(ui: &mut Ui, icon: Icon, size: f32, active: bool, hint: 
         let p = ui.painter();
         let pressed = resp.is_pointer_button_down_on() && enabled;
         if pressed {
-            p.rect_filled(r, CornerRadius::same(theme::R), theme::CONTROL);
+            p.rect_filled(r, CornerRadius::same(theme::R_BUTTON), theme::CONTROL);
         } else if h > 0.0 {
             p.rect_filled(
                 r,
-                CornerRadius::same(theme::R),
+                CornerRadius::same(theme::R_BUTTON),
                 theme::TAB_HOVER.gamma_multiply(h),
             );
         }
         if active && !pressed {
             p.rect_stroke(
                 r,
-                CornerRadius::same(theme::R),
+                CornerRadius::same(theme::R_BUTTON),
                 Stroke::new(1.0, theme::OUTLINE),
                 StrokeKind::Inside,
             );
@@ -1613,7 +1694,7 @@ pub fn transport_button(ui: &mut Ui, icon: Icon, size: f32, active: bool, hint: 
             }
             _ => icons::paint(p, icon, r.center(), icons::SIZE, faded(ui, color)),
         }
-        focus_ring(ui, &resp, r, theme::R);
+        focus_ring(ui, &resp, r, theme::R_BUTTON);
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1636,7 +1717,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, hint: &str) -> Response {
         if h > 0.0 {
             ui.painter().rect_filled(
                 rect,
-                CornerRadius::same(theme::R),
+                CornerRadius::same(theme::R_BUTTON),
                 theme::hover(theme::BG).gamma_multiply(h),
             );
         }
@@ -1654,7 +1735,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, hint: &str) -> Response {
 }
 
 /// An icon button of the window's top row: 32 across, muted; on hover the
-/// text colour on a #262626 plate, radius 6; disabled at 0.45.
+/// text colour on a #262626 plate; disabled at 0.45.
 pub fn toolbar_button(ui: &mut Ui, icon: Icon, hint: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(TOOLBAR_BUTTON), Sense::click());
     let enabled = ui.is_enabled();
@@ -1665,7 +1746,7 @@ pub fn toolbar_button(ui: &mut Ui, icon: Icon, hint: &str) -> Response {
         if h > 0.0 {
             ui.painter().rect_filled(
                 r,
-                CornerRadius::same(theme::R),
+                CornerRadius::same(theme::R_BUTTON),
                 theme::TAB_HOVER.gamma_multiply(h),
             );
         }
@@ -1676,7 +1757,7 @@ pub fn toolbar_button(ui: &mut Ui, icon: Icon, hint: &str) -> Response {
             icons::SIZE,
             faded(ui, anim::mix(MUTED, TEXT, h)),
         );
-        focus_ring(ui, &resp, r, theme::R);
+        focus_ring(ui, &resp, r, theme::R_BUTTON);
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1705,7 +1786,7 @@ pub fn icon_box_button(ui: &mut Ui, icon: Icon, size: Vec2, hint: &str) -> Respo
         let fill = anim::mix(theme::CONTROL, theme::hover(theme::CONTROL), h);
         ui.painter().rect_filled(
             theme::snap(ui.ctx(), rect),
-            CornerRadius::same(theme::R),
+            CornerRadius::same(theme::R_BUTTON),
             faded(ui, fill),
         );
         let color = if enabled { TEXT } else { MUTED };
@@ -1840,10 +1921,11 @@ pub fn progress_bar(ui: &mut Ui, fraction: Option<f32>, width: f32) -> Response 
             let f = anim::progress(ui.ctx(), resp.id, f.clamp(0.0, 1.0));
             let w = rect.width() * f;
             if w > 0.5 {
-                p.rect_filled(
-                    Rect::from_min_size(rect.min, vec2(w.max(6.0), rect.height())),
-                    r,
-                    theme::PRIMARY,
+                // Its end between pixels too: rounded, a slow one would hop.
+                let done = Rect::from_min_size(rect.min, vec2(w.max(6.0), rect.height()));
+                p.add(
+                    egui::epaint::RectShape::filled(done, r, theme::PRIMARY)
+                        .with_round_to_pixels(false),
                 );
             }
         }
@@ -1857,16 +1939,79 @@ pub fn progress_bar(ui: &mut Ui, fraction: Option<f32>, width: f32) -> Response 
                 r,
                 theme::PRIMARY,
             );
-            // 30 frames a second are smooth enough; behind a game, 4.
-            let step = if ui.input(|i| i.focused) {
-                std::time::Duration::from_millis(33)
-            } else {
-                crate::anim::PROGRESS_EVERY
-            };
-            ui.ctx().request_repaint_after(step);
+            anim::next_of_progress(ui.ctx());
         }
     }
     resp
+}
+
+/// A button's place while its work runs: `label` over a bar that fills it,
+/// and with `cancel` a ✕ on the right. True when that is pressed.
+pub fn progress_button(ui: &mut Ui, label: &str, fraction: f32, size: Vec2, cancel: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, label));
+    let r = theme::snap(ui.ctx(), rect);
+    let side = if cancel { r.height().min(40.0) } else { 0.0 };
+    let cross = r.with_min_x(r.right() - side);
+    let x = cancel.then(|| {
+        let x = ui.interact(cross, resp.id.with("cancel"), Sense::click());
+        x.widget_info(|| WidgetInfo::labeled(Role::Button, true, t("common.cancel")));
+        x.on_hover_text(format!("{} (Esc)", t("common.cancel")))
+    });
+    let share = anim::fill(ui.ctx(), resp.id, fraction.clamp(0.0, 1.0));
+    let corners = CornerRadius::same(theme::R_BUTTON);
+    // The label in the middle of what ✕ leaves, smaller when it is long.
+    let room = r.width() - side - 12.0;
+    let width = |ui: &Ui, font: FontId| galley(ui, label, font, TEXT).size().x;
+    let font = [theme::SIZE_BUTTON, theme::SIZE_BODY]
+        .map(theme::semibold)
+        .into_iter()
+        .find(|f| width(ui, f.clone()) <= room)
+        .unwrap_or(theme::semibold(theme::SIZE_CAPTION));
+    let shown = fit_end(ui, label, &font, room);
+    let job = theme::tabular(ui.ctx(), &shown, font, TEXT);
+    let text = ui.painter().layout_job(job);
+    let middle = pos2(r.left() + (r.width() - side) / 2.0, r.center().y);
+    // On each side of the bar's end: dark on light, light on dark.
+    for (part, done) in fill_parts(r, share, ui.ctx().pixels_per_point()) {
+        let fill = anim::mix(theme::BAR_BG, theme::PRIMARY, done);
+        let color = anim::mix(TEXT, theme::PRIMARY_TEXT, done);
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(part));
+        p.rect_filled(r, corners, fill);
+        p.galley_with_override_text_color(middle - text.size() / 2.0, text.clone(), color);
+        if let Some(x) = &x {
+            if x.hovered() {
+                let plate = cross.shrink(6.0);
+                p.rect_filled(plate, corners, color.gamma_multiply(0.14));
+            }
+            icons::paint(&p, Icon::Close, cross.center(), icons::SIZE, color);
+        }
+    }
+    let Some(x) = x else { return false };
+    focus_ring(ui, &x, cross.shrink(4.0), theme::R_INNER);
+    if x.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    x.clicked()
+}
+
+/// A bar over `r` (on whole pixels) filled up to `share`: its parts and how
+/// much of each is filled. What is cut off is cut at whole pixels, so the one
+/// the end falls into is a part of its own, in between: the end moves by less
+/// than a pixel instead of hopping from one to the next.
+fn fill_parts(r: Rect, share: f32, ppp: f32) -> Vec<(Rect, f32)> {
+    let end = r.width() * ppp * share.clamp(0.0, 1.0);
+    let x = |px: f32| (r.left() + px / ppp).min(r.right());
+    let (whole, part) = (end.floor(), end.fract());
+    let next = if part > 0.0 { whole + 1.0 } else { whole };
+    [
+        (r.with_max_x(x(whole)), 1.0),
+        (r.with_min_x(x(whole)).with_max_x(x(next)), part),
+        (r.with_min_x(x(next)), 0.0),
+    ]
+    .into_iter()
+    .filter(|(part, _)| part.width() > 0.0)
+    .collect()
 }
 
 /// A vertical gradient over `rect`, from `top` to `bottom`.
@@ -2052,13 +2197,15 @@ pub fn scroll_area<R>(
 /// anywhere on the title's line folds the card to that line and opens it
 /// again (`open`), running there ([`anim::fold`], kept by `id`). `side` draws
 /// against the line's right edge, and a click there does not fold. `add` gets
-/// the width inside; it is not called for a folded card. Returns how far the
-/// card is open.
+/// the width inside; it is not called for a folded card. Folded, the card
+/// says what is chosen in it (`summary`) in place of `side`; the two fade one
+/// into the other as it runs. Returns how far the card is open.
 pub fn section(
     ui: &mut Ui,
     id: &str,
     title: &str,
     open: &mut bool,
+    summary: &Summary,
     side: impl FnOnce(&mut Ui),
     add: impl FnOnce(&mut Ui, f32),
 ) -> anim::Fold {
@@ -2088,11 +2235,17 @@ pub fn section(
                     .max_rect(head)
                     .layout(Layout::right_to_left(Align::Center)),
             );
-            side(&mut right);
-            let taken = right.min_rect();
-            let on_side = resp
-                .interact_pointer_pos()
-                .is_some_and(|p| taken.width() > 0.0 && taken.contains(p));
+            // As it was before this frame's click; folded, there is no `side`.
+            let was = anim::fold(ui.ctx(), key, *open);
+            let on_side = if was.t > 0.0 {
+                right.multiply_opacity(was.t);
+                side(&mut right);
+                let taken = right.min_rect();
+                resp.interact_pointer_pos()
+                    .is_some_and(|p| taken.width() > 0.0 && taken.contains(p))
+            } else {
+                false
+            };
             if resp.clicked() && !on_side {
                 *open = !*open;
             }
@@ -2111,7 +2264,18 @@ pub fn section(
                     .max_rect(head.with_min_x(head.left() + FOLD_W))
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            section_title(&mut name, title);
+            let title_end = section_title(&mut name, title).rect.right();
+            if fold.t < 1.0 {
+                let place = head.with_min_x((title_end + 12.0).min(head.right()));
+                let mut said = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("summary", id))
+                        .max_rect(place)
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                said.multiply_opacity(1.0 - fold.t);
+                summary.show(&mut said);
+            }
             // Cut off at the card's edge, inside its line.
             let shown = anim::unfold(ui, id, fold, PAD - 1.0, |ui| {
                 add(ui, inner_w);
@@ -2132,6 +2296,51 @@ pub fn section(
             fold
         })
         .inner
+}
+
+/// What a folded [`section`] says on the right of its title: `text`, muted,
+/// cut with "…" when it is long, and before it a sign when there is
+/// something to be warned of.
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    pub text: String,
+    pub warning: Option<String>,
+}
+
+impl Summary {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            warning: None,
+        }
+    }
+
+    /// In a right-to-left `ui` no higher than the title's line.
+    fn show(&self, ui: &mut Ui) {
+        const SIGN: f32 = 14.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let sign = if self.warning.is_some() {
+            SIGN + ui.spacing().item_spacing.x
+        } else {
+            0.0
+        };
+        let font = theme::font(theme::SIZE_CAPTION);
+        let room = (ui.available_width() - sign).max(0.0);
+        if !self.text.is_empty() {
+            let shown = fit_tabular(ui, &self.text, &font, room);
+            let cut = shown != self.text;
+            let r = tabular_text(ui, shown, font, MUTED);
+            if cut {
+                r.on_hover_text(&self.text);
+            }
+        }
+        if let Some(warning) = &self.warning {
+            let (r, resp) = ui.allocate_exact_size(vec2(SIGN, SIGN), Sense::hover());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, warning));
+            icons::paint(ui.painter(), Icon::Warning, r.center(), 13.0, TEXT);
+            resp.on_hover_text(warning);
+        }
+    }
 }
 
 /// A card's arrow, and from the arrow's left edge to the title.
@@ -2192,7 +2401,7 @@ pub fn action_link(ui: &mut Ui, label: &str) -> Response {
     resp
 }
 
-/// A secondary action in dialogs: no fill, a 1 px edge, radius 6, 36 high.
+/// A secondary action in dialogs: no fill, a 1 px edge, [`BUTTON_H`] high.
 pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     secondary_button_sized(ui, label, None)
 }
@@ -2201,7 +2410,7 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
 pub fn secondary_button_sized(ui: &mut Ui, label: &str, size: Option<Vec2>) -> Response {
     let g = galley(ui, label, theme::semibold(theme::SIZE_BODY), TEXT);
     let (rect, resp) = ui.allocate_exact_size(
-        size.unwrap_or(vec2(g.size().x + 32.0, 36.0)),
+        size.unwrap_or(vec2(g.size().x + 32.0, BUTTON_H)),
         Sense::click(),
     );
     let enabled = ui.is_enabled();
@@ -2212,14 +2421,14 @@ pub fn secondary_button_sized(ui: &mut Ui, label: &str, size: Option<Vec2>) -> R
         if h > 0.0 {
             ui.painter().rect_filled(
                 r,
-                CornerRadius::same(theme::R),
+                CornerRadius::same(theme::R_BUTTON),
                 theme::FIELD_HOVER.gamma_multiply(h),
             );
         }
         let edge = anim::mix(theme::OUTLINE, theme::FIELD_FOCUS, h);
         ui.painter().rect_stroke(
             r,
-            CornerRadius::same(theme::R),
+            CornerRadius::same(theme::R_BUTTON),
             Stroke::new(1.0, faded(ui, edge)),
             StrokeKind::Inside,
         );
@@ -2228,7 +2437,7 @@ pub fn secondary_button_sized(ui: &mut Ui, label: &str, size: Option<Vec2>) -> R
             g,
             faded(ui, TEXT),
         );
-        focus_ring(ui, &resp, r, theme::R);
+        focus_ring(ui, &resp, r, theme::R_BUTTON);
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2238,7 +2447,17 @@ pub fn secondary_button_sized(ui: &mut Ui, label: &str, size: Option<Vec2>) -> R
 
 /// `text` cut at the end with "…" to fit `width` in `font`.
 pub fn fit_end(ui: &Ui, text: &str, font: &FontId, width: f32) -> String {
-    let fits = |t: &str| galley(ui, t, font.clone(), TEXT).size().x <= width;
+    fit_by(text, |t| {
+        galley(ui, t, font.clone(), TEXT).size().x <= width
+    })
+}
+
+/// [`fit_end`] for what [`tabular_text`] draws.
+fn fit_tabular(ui: &Ui, text: &str, font: &FontId, width: f32) -> String {
+    fit_by(text, |t| tabular_width(ui, t, font.clone()) <= width)
+}
+
+fn fit_by(text: &str, fits: impl Fn(&str) -> bool) -> String {
     if fits(text) {
         return text.to_string();
     }
@@ -2448,6 +2667,33 @@ mod field_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_a_bar_moves_by_less_than_a_pixel() {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            // 300 pixels wide, on whole pixels.
+            let r = Rect::from_min_size(pos2(20.0 / ppp, 8.0), vec2(300.0 / ppp, 40.0));
+            let mut before = 0.0;
+            for k in 0..=3000 {
+                let share = k as f32 / 3000.0;
+                let parts = fill_parts(r, share, ppp);
+                // Side by side over the whole bar, cut at whole pixels.
+                assert_eq!(parts[0].0.left(), r.left());
+                assert!((parts.last().unwrap().0.right() - r.right()).abs() < 1e-3);
+                for w in parts.windows(2) {
+                    assert_eq!(w[0].0.right(), w[1].0.left());
+                    let px = w[1].0.left() * ppp;
+                    assert!((px - px.round()).abs() < 1e-2, "{px} at {share}");
+                }
+                // What is filled, in pixels: exactly the share, a tenth of a
+                // pixel more each time.
+                let filled: f32 = parts.iter().map(|(p, done)| p.width() * ppp * done).sum();
+                assert!((filled - 300.0 * share).abs() < 0.02, "{filled} at {share}");
+                assert!(filled >= before - 0.01 && filled - before < 0.15);
+                before = filled;
+            }
+        }
+    }
 
     #[test]
     fn a_field_keeps_what_is_typed_or_puts_back_the_value_before() {

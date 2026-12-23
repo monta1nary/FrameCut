@@ -1,4 +1,4 @@
-//! Self-update (beta) in the window: the «Обновления» block of «О программе»,
+//! Self-update in the window: the «Обновления» block of «О программе»,
 //! the background download, the confirmation, the progress card, putting the
 //! new version in place and the restart; «Откатить на предыдущую версию»;
 //! «Что нового» once after an update. The work itself is
@@ -7,13 +7,13 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use eframe::egui::{CornerRadius, Sense, Stroke, vec2};
+use eframe::egui::{Sense, vec2};
 use framecut_core::CancelToken;
 use framecut_core::markdown::{self, Block, Span};
 use framecut_core::selfupdate::{self, Event, InstallError, Installed, Stage, Staged, WhatsNew};
 use framecut_core::update::{Progress, Release};
 
-use super::dialog::{buttons, card_sized, main_button, title};
+use super::dialog::{buttons, card_sized, main_button, main_button_if, title};
 use super::settings::note;
 use super::*;
 
@@ -594,20 +594,13 @@ impl App {
                 };
                 let busy = matches!(stage, Stage::Background | Stage::Fetch | Stage::Install);
                 let enabled = !blocked && !busy && repository.is_some();
-                let w = ui
-                    .painter()
-                    .layout_no_wrap(label.to_string(), theme::semibold(theme::SIZE_BODY), TEXT)
-                    .size()
-                    .x
-                    + 32.0;
-                let r = widgets::primary_button(ui, label, vec2(w, 30.0), enabled);
+                let r = main_button_if(ui, label, enabled);
                 let r = if blocked {
                     r.on_hover_text(t("update.wait_export"))
                 } else {
                     r.on_hover_text(t("update.now_hint"))
                 };
                 install = r.clicked() && enabled;
-                beta_badge(ui);
                 if stage == Stage::Background
                     && widgets::link_sized(ui, t("common.cancel"), false, theme::SIZE_CAPTION)
                         .clicked()
@@ -677,7 +670,7 @@ impl App {
             self.updater.rollback_ask = true;
         }
         ui.add_space(2.0);
-        note(ui, t("update.beta_note"), MUTED);
+        note(ui, t("update.manual_note"), MUTED);
     }
 
     fn release_page_link(&mut self, ui: &mut Ui, key: &'static str) {
@@ -953,26 +946,6 @@ fn progress_text(p: Progress) -> String {
     }
 }
 
-/// «Бета»: radius 4, 11 px SemiBold, muted text, a thin frame, no fill.
-pub(super) fn beta_badge(ui: &mut Ui) -> egui::Response {
-    let font = theme::semibold(theme::SIZE_BADGE);
-    let g = ui
-        .painter()
-        .layout_no_wrap(t("about.beta").to_string(), font, MUTED);
-    let size = vec2(g.size().x + 12.0, g.size().y + 4.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    let rect = theme::snap(ui.ctx(), rect);
-    let p = ui.painter();
-    p.rect_stroke(
-        rect.shrink(0.5),
-        CornerRadius::same(4),
-        Stroke::new(1.0, theme::LINE),
-        egui::StrokeKind::Inside,
-    );
-    p.galley(rect.center() - g.size() / 2.0, g, MUTED);
-    resp
-}
-
 /// The notes' Markdown: headings, list items, paragraphs. Returns the
 /// address of a link clicked.
 fn render_notes(ui: &mut Ui, text: &str) -> Option<String> {
@@ -1102,5 +1075,116 @@ mod tests {
                 "CHANGELOG.md has no section for {VERSION}"
             );
         }
+    }
+
+    /// Buttons of any kind have one corner radius, at rest, under the mouse,
+    /// pressed, disabled and with the keyboard: in every section of the
+    /// settings, in the dialogs opened from there, in the window and in the
+    /// export panel.
+    #[test]
+    fn every_button_has_the_same_corners() {
+        use super::super::settings::{Confirm, Section};
+        use super::super::uitest::Screen;
+        use framecut_core::config::{ExportMode, UpdateNote};
+        use framecut_core::i18n::Lang;
+
+        /// Looks at the buttons there now; the names of those that were drawn.
+        fn look(s: &Screen, state: &str, seen: &mut Vec<String>) {
+            for (name, rect) in s.buttons() {
+                for c in s.corners(rect, 0.0) {
+                    let want = egui::CornerRadius::same(theme::R_BUTTON);
+                    assert_eq!(c, want, "«{name}» {state}");
+                    seen.push(name.clone());
+                }
+            }
+        }
+        /// The same with the mouse over each and with it held down there.
+        fn try_all(s: &mut Screen, seen: &mut Vec<String>) {
+            s.draw();
+            look(s, "at rest", seen);
+            for (_, rect) in s.buttons() {
+                for down in [false, true] {
+                    s.point(rect.center(), down);
+                    look(s, if down { "pressed" } else { "hovered" }, seen);
+                    s.leave(down);
+                }
+            }
+        }
+
+        i18n::scoped(Lang::Ru, || {
+            let config = Config {
+                mode: ExportMode::Precise,
+                update_available: Some(UpdateNote {
+                    version: "99.0.0".into(),
+                    page: String::new(),
+                }),
+                ..Config::default()
+            };
+            let mut s = Screen::new(vec2(1600.0, 2400.0), config);
+            s.open_video();
+            let mut seen = Vec::new();
+            try_all(&mut s, &mut seen);
+            assert!(!seen.is_empty(), "{}", s.dump());
+
+            s.app.settings_open = true;
+            for section in Section::ALL {
+                s.app.config.settings_section = section.id().into();
+                try_all(&mut s, &mut seen);
+                s.scroll_down(egui::pos2(900.0, 1200.0));
+                try_all(&mut s, &mut seen);
+            }
+            s.app.config.settings_section = Section::Keys.id().into();
+            s.app.settings_confirm = Some(Confirm::ResetKeys);
+            try_all(&mut s, &mut seen);
+            s.app.settings_confirm = None;
+
+            s.app.config.settings_section = Section::About.id().into();
+            s.draw();
+            let of = |s: &Screen, key| s.one(egui::Role::Button, t(key)).rect;
+            // Side by side: one height too, or the corners look different.
+            let (check, now) = (of(&s, "about.check"), of(&s, "update.now"));
+            assert_eq!(check.y_range(), now.y_range());
+
+            // The keyboard's frame: 2 outside the button, round the same centre.
+            let mut framed = 0;
+            for _ in 0..60 {
+                let Some(rect) = s.tab() else { continue };
+                if s.buttons().iter().any(|(_, r)| *r == rect) {
+                    for c in s.corners(rect, 2.0) {
+                        assert_eq!(c, egui::CornerRadius::same(theme::R_BUTTON + 2));
+                        framed += 1;
+                    }
+                    look(&s, "with the keyboard", &mut seen);
+                }
+            }
+            assert!(framed > 0);
+
+            s.app.updater.stage = Stage::Confirm { ready: false };
+            try_all(&mut s, &mut seen);
+            s.app.updater.stage = Stage::Available;
+            s.app.updater.rollback_ask = true;
+            try_all(&mut s, &mut seen);
+            s.app.updater.rollback_ask = false;
+            s.app.updater.notes = Some(Notes {
+                version: "99.0.0".into(),
+                notes: "- Новое".into(),
+                at_start: false,
+            });
+            try_all(&mut s, &mut seen);
+            for key in [
+                "about.check",
+                "update.now",
+                "update.rollback",
+                "keys.reset_all",
+                "set.menu_add",
+                "update.confirm",
+                "update.rollback_go",
+                "common.cancel",
+                "common.close",
+                "export.button",
+            ] {
+                assert!(seen.iter().any(|n| n == t(key)), "{key} not seen: {seen:?}");
+            }
+        });
     }
 }

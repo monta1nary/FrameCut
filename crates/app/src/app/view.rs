@@ -92,6 +92,12 @@ pub(super) const FORMATS: [(OutputFormat, &str, &str); 3] = [
     (OutputFormat::Gif, "format.gif", "format.gif_hint"),
 ];
 
+/// «MP4», «WebM (VP9)», «GIF».
+pub(super) fn format_name(format: OutputFormat) -> &'static str {
+    let k = FORMATS.iter().position(|f| f.0 == format).unwrap_or(0);
+    t(FORMATS[k].1)
+}
+
 pub(super) fn format_tab_list() -> Vec<widgets::Tab<'static>> {
     FORMATS
         .iter()
@@ -159,6 +165,12 @@ fn no_limit() -> &'static str {
 fn fit_link() -> &'static str {
     t("size.fit_link")
 }
+/// How high the bottom bar may get for a card about an export.
+const BAR_CARD_H: config::Span = config::Span {
+    min: 120.0,
+    max: 360.0,
+    default: 120.0,
+};
 /// The folder in the bottom bar is at most this wide.
 const FOLDER_MAX_W: f32 = 260.0;
 /// The speed control in the transport row: its height, its width with the
@@ -249,6 +261,25 @@ pub(super) fn plan_transport(left: f32, right: f32, w: TransportWidths) -> Trans
     place(SPEED_FOLDED_W, false).1
 }
 
+/// [`plan_transport`] with the number of frames after «Выбрано 43,9 с»
+/// (`w.chosen` wide) when all the rest fits beside it, the speed at least
+/// folded to its field; else the frames go first (`bare` wide), before the
+/// length of the file or the checkboxes.
+/// Returns whether the frames are shown.
+pub(super) fn plan_chosen(
+    left: f32,
+    right: f32,
+    w: TransportWidths,
+    bare: f32,
+) -> (TransportPlan, bool) {
+    let plan = plan_transport(left, right, w);
+    if plan.show_total && plan.checks_x.is_some() {
+        return (plan, true);
+    }
+    let w = TransportWidths { chosen: bare, ..w };
+    (plan_transport(left, right, w), false)
+}
+
 /// Where a picture of `size` pixels goes to be drawn pixel for pixel in
 /// `place` (in points, at `ppp` pixels a point): centred on it, its corner
 /// on a whole pixel. `None` when it is not about that size (a smaller file
@@ -274,7 +305,8 @@ pub(super) fn fit_frame(area: Rect, size: (u32, u32)) -> Rect {
 }
 
 /// Widths of the size line's parts, as [`App::size_line`] draws them: the
-/// size with its dot, the limit caption ("· влезает в 25 МБ"), and
+/// size with its dot (as wide for every size, so that nothing after it moves
+/// while the cut changes), the limit caption ("· влезает в 25 МБ"), and
 /// «Подогнать под лимит» with its gap (0 when there is none).
 fn size_parts(ui: &Ui, s: &SizeStatus, size_font: f32) -> [f32; 3] {
     let p = ui.painter();
@@ -283,24 +315,55 @@ fn size_parts(ui: &Ui, s: &SizeStatus, size_font: f32) -> [f32; 3] {
             .size()
             .x
     };
-    let dot = if s.fits { 16.0 } else { 0.0 };
-    let size = p
-        .layout_job(theme::tabular(
-            ui.ctx(),
-            &s.size,
-            theme::semibold(size_font),
-            TEXT,
-        ))
-        .size()
-        .x;
-    let caption =
-        plain(&s.before) + plain(s.limit.as_deref().unwrap_or(no_limit())) + plain(&s.after);
+    let dot = if s.limit.is_some() { DOT_W } else { 0.0 };
+    let size = size_width(ui, &s.size, size_font);
+    let after = widgets::tabular_width(ui, &s.after, theme::font(theme::SIZE_BODY));
+    let caption = plain(&s.before) + plain(s.limit.as_deref().unwrap_or(no_limit())) + after;
     let fit = if s.fit_link.is_some() {
         16.0 + plain(fit_link())
     } else {
         0.0
     };
     [(dot + size).ceil(), caption.ceil(), fit.ceil()]
+}
+
+/// The dot before a size compared with the limit, with its gap.
+const DOT_W: f32 = 16.0;
+
+/// The dot: green when the file fits the limit, else dim; always there, so
+/// that the text after it does not jump when that changes.
+pub(super) fn limit_dot(ui: &mut Ui, fits: bool) {
+    let (dot, _) = ui.allocate_exact_size(vec2(DOT_W, 20.0), Sense::hover());
+    let color = if fits { theme::OK } else { theme::DIM };
+    widgets::dot(ui.painter(), pos2(dot.left() + 4.0, dot.center().y), color);
+}
+
+/// "≈ 00,0 МБ": as long as a size gets, in each unit.
+fn longest_sizes() -> [String; 2] {
+    let value = i18n::decimal(99.9, 1);
+    [
+        format!("≈ {}", tr!("unit.mb", value = value)),
+        format!("≈ {}", tr!("unit.gb", value = value)),
+    ]
+}
+
+/// The width a size is given: the longest one's, or its own if that is more
+/// («размер неизвестен»).
+fn size_width(ui: &Ui, size: &str, size_font: f32) -> f32 {
+    let width = |t: &str| widgets::tabular_width(ui, t, theme::semibold(size_font));
+    let [mb, gb] = longest_sizes();
+    width(size).max(width(&mb)).max(width(&gb))
+}
+
+/// Width of the widest limit caption: over the limit, by how much.
+fn over_width(ui: &Ui, limit: &str) -> f32 {
+    let by = tr!("unit.mb", value = i18n::decimal(99.9, 1));
+    let text = format!(
+        "{}{limit}{}",
+        t("size.over"),
+        tr!("size.over_by", size = by)
+    );
+    widgets::tabular_width(ui, &text, theme::font(theme::SIZE_BODY))
 }
 
 /// "D:\…": a path at its shortest, its drive (or server) alone.
@@ -322,8 +385,8 @@ fn seconds_2(seconds: f64) -> String {
     tr!("unit.s", value = i18n::decimal(seconds.max(0.0), 2))
 }
 
-/// Bitrate, size and frame rate chosen by "fit to size", for a hover text.
-fn plan_text(plan: &sizefit::Plan, info: &MediaInfo, length: f64, limit_mb: f64) -> String {
+/// Bitrate, size and frame rate chosen by "fit to size".
+pub(super) fn plan_text(plan: &sizefit::Plan, length: f64, limit_mb: f64) -> String {
     let fps = if (plan.fps - plan.fps.round()).abs() < 0.01 {
         format!("{:.0}", plan.fps)
     } else {
@@ -334,7 +397,7 @@ fn plan_text(plan: &sizefit::Plan, info: &MediaInfo, length: f64, limit_mb: f64)
         1 => tr!("plan.audio_one", kbps = plan.audio_kbps_per_track),
         n => tr!("plan.audio_many", n = n, kbps = plan.audio_kbps_per_track),
     };
-    let mut text = tr!(
+    tr!(
         "plan.text",
         length = timecode(length),
         kbps = plan.video_kbps,
@@ -344,21 +407,23 @@ fn plan_text(plan: &sizefit::Plan, info: &MediaInfo, length: f64, limit_mb: f64)
         audio = audio,
         size = mb_text(plan.expected_bytes),
         limit = export::format_mb(limit_mb),
-    );
+    )
+}
+
+/// What "fit to size" had to lower, a sentence each.
+pub(super) fn plan_notes(plan: &sizefit::Plan, info: &MediaInfo) -> Vec<String> {
     let (w, h) = info.video.display_size();
+    let mut notes = Vec::new();
     if plan.scaled {
-        text += "\n";
-        text += &tr!("plan.scaled", width = w, height = h);
+        notes.push(tr!("plan.scaled", width = w, height = h));
     }
     if plan.fps_reduced {
-        text += "\n";
-        text += t("plan.fps_reduced");
+        notes.push(t("plan.fps_reduced").to_string());
     }
     if plan.capped {
-        text += "\n";
-        text += t("plan.capped");
+        notes.push(t("plan.capped").to_string());
     }
-    text
+    notes
 }
 
 impl App {
@@ -406,18 +471,21 @@ impl App {
         let below_picture = window.height() - ROW_H - theme::PREVIEW_MIN_H;
         let mut bar = None;
         let mut bar_h = 0.0;
-        if let Some(status) = &status
-            && !show_right
-        {
+        if !show_right && (status.is_some() || self.bar_needed()) {
             let bar_max =
                 (below_picture - editor_low).clamp(config::BOTTOM_H.min, config::BOTTOM_H.max);
-            bar_h = config::BOTTOM_H.clamp(self.sizes.bottom_h).min(bar_max);
+            let base = config::BOTTOM_H.clamp(self.sizes.bottom_h).min(bar_max);
+            // A card may take of the picture too, down to half its least height.
+            let room = window.height() - ROW_H - editor_low - theme::PREVIEW_MIN_H / 2.0;
+            let cap = room.clamp(BAR_CARD_H.min, BAR_CARD_H.max).max(base);
+            let extra = self.bar_extra(&ctx).min(cap - base);
+            bar_h = base + extra;
             let shown = egui::Panel::bottom("bar")
                 .exact_size(bar_h)
                 .frame(frame(SIDE, theme::PAD, 0.0, 0.0))
                 .show_separator_line(false)
-                .show(ui, |ui| self.bottom_bar(ui, status));
-            bar = Some((shown.response.rect, bar_max));
+                .show(ui, |ui| self.export_bar(ui, status.as_ref(), base, cap));
+            bar = Some((shown.response.rect, bar_max, extra));
         }
         let (mut left, mut right) = (None, None);
         let (left_w, right_w) = if show_left {
@@ -506,7 +574,7 @@ impl App {
         window: Rect,
         mins: &minimums::Minimums,
         [left, right]: [Option<Rect>; 2],
-        bar: Option<(Rect, f32)>,
+        bar: Option<(Rect, f32, f32)>,
         editor: Option<(Rect, (f32, f32))>,
     ) {
         use widgets::Split;
@@ -573,7 +641,7 @@ impl App {
                 self.config.panel_right_w = self.sizes.right_w;
             }
         }
-        if let Some((r, bar_max)) = bar {
+        if let Some((r, bar_max, extra)) = bar {
             let s = widgets::splitter(
                 ui,
                 egui::Id::unique("split-bar"),
@@ -583,7 +651,8 @@ impl App {
                 },
             );
             if let Some(y) = s.dragging {
-                self.sizes.bottom_h = config::BOTTOM_H.clamp(window.bottom() - y).min(bar_max);
+                let base = window.bottom() - y - extra;
+                self.sizes.bottom_h = config::BOTTOM_H.clamp(base).min(bar_max);
                 moved = true;
             }
             if s.reset {
@@ -624,7 +693,7 @@ impl App {
     /// «Открыть…» on the left; the file's format, the panels and the settings on the right.
     fn top_row(&mut self, ui: &mut Ui, panels: bool) {
         let ctx = ui.ctx().clone();
-        let can_open = self.tools.is_ok() && matches!(self.export, ExportState::Idle);
+        let can_open = self.tools.is_ok() && self.can_open();
         let mut open = false;
         let mut next = false;
         let mut toggle_panels = false;
@@ -788,6 +857,7 @@ impl App {
         let playing = self.player.is_playing();
         let Some(doc) = &self.doc else { return };
         let (cursor, duration) = (doc.cursor, doc.media.info.duration);
+        let frame = doc.media.info.video.frame_duration();
         let selected = doc.sel.1 - doc.sel.0;
         let (rect, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), TRANSPORT_H), Sense::hover());
@@ -850,14 +920,9 @@ impl App {
             }
         }
 
-        // Right: "Выбрано 18,7 с", the two checkboxes left of it.
-        let chosen = painter.layout_job(theme::tabular(
-            ui.ctx(),
-            &tr!("view.selected", time = length_text(selected)),
-            theme::font(theme::SIZE_BODY),
-            TEXT,
-        ));
-        let chosen_w = chosen.size().x;
+        // Right: "Выбрано 18,7 с (1122 кадра)" against the edge, in the room
+        // the longest cut of this file takes; the two checkboxes left of it.
+        let [chosen_full, chosen_bare] = chosen_widths(ui, duration, frame);
         let checks_w = 14.0
             + 8.0
             + painter
@@ -883,17 +948,32 @@ impl App {
         // The speed: L's or the slider's; J's backward speed is shown too.
         let reverse = self.reverse_speed();
         let current = self.play_speed();
-        let plan = plan_transport(
+        let (plan, frames) = plan_chosen(
             rect.left(),
             rect.right(),
             TransportWidths {
                 time: time_w,
                 total: total_w,
-                chosen: chosen_w,
+                chosen: chosen_full,
                 speed: SPEED_FULL_W,
                 checks: checks_w,
             },
+            chosen_bare,
         );
+        let chosen = painter.layout_job(theme::tabular(
+            ui.ctx(),
+            &chosen_text(selected, frames),
+            theme::font(theme::SIZE_BODY),
+            TEXT,
+        ));
+        let chosen_rect = Rect::from_min_size(
+            pos2(rect.right() - chosen.size().x, cy - chosen.size().y / 2.0),
+            chosen.size(),
+        );
+        if !frames && chosen_full > chosen_bare {
+            ui.interact(chosen_rect, ui.scope_id().with("chosen"), Sense::hover())
+                .on_hover_text(chosen_text(selected, true));
+        }
         self.checks_hidden = plan.checks_x.is_none();
         if plan.show_total {
             painter.galley(
@@ -902,11 +982,7 @@ impl App {
                 MUTED,
             );
         }
-        painter.galley(
-            pos2(rect.right() - chosen_w, cy - chosen.size().y / 2.0),
-            chosen,
-            TEXT,
-        );
+        painter.galley(chosen_rect.min, chosen, TEXT);
 
         let mut middle = ui.new_child(
             UiBuilder::new()
@@ -1069,7 +1145,9 @@ impl App {
                 None => doc.media.need_index(start - 10.0, start + 1.0),
             }
         }
-        if let Some(warning) = status.and_then(|s| s.warning.clone()) {
+        if let Some(warning) =
+            status.and_then(|s| s.warning.clone().or_else(|| s.codec_warning.clone()))
+        {
             notes.push(warning);
         }
         if let Some(err) = &self.player.audio_error {
@@ -1113,7 +1191,9 @@ impl App {
             }
             let room = (row.available_width() * 0.55).max(120.0);
             self.folder_button(&mut row, room, t("view.save_to"));
-        } else if let Some(done) = &self.last_done {
+        } else if self.done_view.is_none()
+            && let Some(done) = &self.last_done
+        {
             if widgets::link_sized(
                 &mut row,
                 t("common.show_in_explorer"),
@@ -1139,43 +1219,17 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let copies: Vec<&PathBuf> = done
-                .copies
-                .iter()
-                .filter_map(|c| c.result.as_ref().ok())
-                .collect();
-            let mut about = done.path.display().to_string();
-            for copy in &copies {
-                about += &format!("\n{}", copy.display());
-            }
-            let saved = if copies.is_empty() {
+            let copies = done.copies.iter().filter(|c| c.result.is_ok()).count();
+            let saved = if copies == 0 {
                 tr!("view.saved", name = name)
             } else {
                 tr!(
                     "view.saved_into",
-                    folders = into_folders(copies.len() + 1),
+                    folders = into_folders(copies + 1),
                     name = name
                 )
             };
-            if done.fell_back {
-                about += "\n";
-                about += &match done.failed_encoder {
-                    Some(e) => tr!("done.fell_back_named", name = e.label()),
-                    None => t("done.fell_back").to_string(),
-                };
-            }
-            if let Some(fit) = &done.fit {
-                about += "\n";
-                about += &tr!(
-                    "view.fit_of",
-                    size = mb_text(fit.size),
-                    limit = export::format_mb(fit.plan.limit_bytes as f64 / sizefit::MB)
-                );
-                if fit.reencodes > 0 {
-                    about += "\n";
-                    about += &tr!("view.fit_reencoded", times = fit.reencodes);
-                }
-            }
+            let about = outcome::about(done);
             let room = (row.available_width() * 0.5).max(80.0);
             row.scope(|ui| {
                 ui.set_max_width(room);
@@ -1193,7 +1247,7 @@ impl App {
                     .layout(Layout::left_to_right(Align::Center)),
             );
             let text = notes.join(" · ");
-            widgets::text_truncated(&mut left, &text, theme::font(theme::SIZE_CAPTION), MUTED)
+            widgets::tabular_truncated(&mut left, &text, theme::font(theme::SIZE_CAPTION), MUTED)
                 .on_hover_text(text);
         }
         if let Some(path) = reveal {
@@ -1237,8 +1291,10 @@ impl App {
             spare: None,
             fit_link: None,
             plan: None,
+            plan_notes: String::new(),
             warning: None,
             can_export: false,
+            codec_warning: None,
         };
         // Empty, or past the end: «Экспорт» waits, and says why.
         if let Some((problem, why)) = self.range_check() {
@@ -1257,10 +1313,10 @@ impl App {
         // AV1 that nothing encodes here; AV1 on the processor, said before
         // the start.
         if self.codec_missing() {
-            s.warning = Some(t("av1.unavailable").into());
+            s.codec_warning = Some(t("av1.unavailable").into());
             s.can_export = false;
         } else if let Some(aom) = self.av1_on_cpu() {
-            s.warning = Some(
+            s.codec_warning = Some(
                 if aom {
                     t("av1.very_slow")
                 } else {
@@ -1320,7 +1376,8 @@ impl App {
         }
         match &fit {
             Some(Ok(plan)) => {
-                let text = plan_text(plan, info, end - start, limit_mb);
+                let text = plan_text(plan, end - start, limit_mb);
+                let notes = plan_notes(plan, info);
                 s.size = format!("≈ {}", size_text(plan.expected_bytes));
                 s.fits = true;
                 s.before = t("size.fits_in").into();
@@ -1329,7 +1386,12 @@ impl App {
                 s.used = Some(plan.expected_bytes as f64 / limit_bytes);
                 s.spare = Some(limit_bytes - plan.expected_bytes as f64);
                 s.hover = format!("{}\n{text}", t("size.fit_mode_hint"));
+                for note in &notes {
+                    s.hover += "\n";
+                    s.hover += note;
+                }
                 s.plan = Some(text);
+                s.plan_notes = notes.join(" ");
                 if plan.low_quality {
                     s.warning = Some(t("size.low_quality").into());
                 }
@@ -1414,18 +1476,18 @@ impl App {
     ) -> bool {
         let [bare, caption, fit_w] = size_parts(ui, s, size_font);
         let show_caption = bare + caption <= room;
+        // The link stays in its place while the caption before it changes.
+        let widest = s.limit.as_deref().map_or(0.0, |l| over_width(ui, l));
+        let caption = caption.max(widest);
         let show_fit = with_fit && show_caption && bare + caption + fit_w <= room;
         ui.spacing_mut().item_spacing.x = 0.0;
-        if s.fits {
-            let (dot, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
-            widgets::dot(
-                ui.painter(),
-                pos2(dot.left() + 4.0, dot.center().y),
-                theme::OK,
-            );
+        if s.limit.is_some() {
+            limit_dot(ui, s.fits);
         }
-        widgets::tabular_text(ui, &s.size, theme::semibold(size_font), TEXT)
+        let size = widgets::tabular_text(ui, &s.size, theme::semibold(size_font), TEXT)
             .on_hover_text(&s.hover);
+        ui.add_space((size_width(ui, &s.size, size_font) - size.rect.width()).max(0.0));
+        let caption_x = ui.cursor().left();
         if show_caption {
             widgets::text(ui, &s.before, theme::font(theme::SIZE_BODY), MUTED);
             let limit = match &s.limit {
@@ -1435,11 +1497,12 @@ impl App {
                 None => widgets::link(ui, no_limit(), false).on_hover_text(t("size.compare")),
             };
             self.limit_popup(&limit);
-            widgets::text(ui, &s.after, theme::font(theme::SIZE_BODY), MUTED);
+            widgets::tabular_text(ui, &s.after, theme::font(theme::SIZE_BODY), MUTED);
         }
         let mut fit = false;
         if show_fit && let Some(link) = &s.fit_link {
-            ui.add_space(16.0);
+            let gap = caption_x + caption - ui.cursor().left();
+            ui.add_space(gap.max(0.0) + 16.0);
             let r = ui
                 .add_enabled_ui(link.is_ok(), |ui| widgets::link(ui, fit_link(), true))
                 .inner;
@@ -1481,8 +1544,14 @@ impl App {
             });
     }
 
-    /// The bottom bar: mode tabs, the size, the folder and «Экспорт».
-    fn bottom_bar(&mut self, ui: &mut Ui, status: &SizeStatus) {
+    /// The bottom bar's row: mode tabs, the size, the folder and «Экспорт»;
+    /// while saving, how long is left in place of the folder. Returns what
+    /// was pressed where «Экспорт» is.
+    pub(super) fn bottom_bar(
+        &mut self,
+        ui: &mut Ui,
+        status: Option<&SizeStatus>,
+    ) -> Option<outcome::Press> {
         let mut mode = self.config.mode;
         let row = ui.max_rect();
         // The switch on the left and «Экспорт» on the right always stay whole.
@@ -1490,26 +1559,21 @@ impl App {
             pos2(row.right() - EXPORT_W, row.center().y - 20.0),
             vec2(EXPORT_W, 40.0),
         );
-        let mut right = ui.new_child(
-            UiBuilder::new()
-                .max_rect(export_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        let export = widgets::primary_button(
-            &mut right,
-            t("export.button"),
-            vec2(EXPORT_W, 40.0),
-            status.can_export,
-        )
-        .on_hover_text(self.export_hint())
-        .clicked();
+        let can_export = status.is_some_and(|s| s.can_export);
+        let press = self.bar_button(ui, export_rect, can_export);
+        // With no file there is nothing to choose.
+        let Some(status) = status else { return press };
         // Between them the size line and the folder. Short of room, the size
         // line drops «Подогнать под лимит», then the limit caption; only then
         // does the folder's path get shorter, down to «D:\…».
         let modes = modes_for(self.config.output_format);
         let size_x = row.left() + widgets::tabs_width(ui, &mode_tab_list(modes)) + 28.0;
         let between = export_rect.left() - 12.0 - 16.0 - size_x;
-        let [bare, _, _] = size_parts(ui, status, 14.0);
+        let [mut bare, _, _] = size_parts(ui, status, 14.0);
+        if self.config.mode == ExportMode::FitSize {
+            // A longer cut may not fit at all: the folder keeps its width.
+            bare = bare.max(DOT_W + size_width(ui, t("size.wont_fit"), 14.0));
+        }
         let folder_room = self
             .folder_width(ui, FOLDER_MAX_W)
             .min(between - bare)
@@ -1518,12 +1582,29 @@ impl App {
             pos2(export_rect.left() - 12.0 - folder_room, row.top()),
             pos2(export_rect.left() - 12.0, row.bottom()),
         );
+        let saving = self.saving_line();
+        let folder_rect = match &saving {
+            Some(_) => folder_rect
+                .with_min_x((export_rect.left() - 12.0 - between + bare).min(folder_rect.left())),
+            None => folder_rect,
+        };
         let mut folder_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(folder_rect)
                 .layout(Layout::right_to_left(Align::Center)),
         );
-        self.folder_button(&mut folder_ui, folder_room, "");
+        match saving {
+            Some(text) => {
+                widgets::text_truncated(
+                    &mut folder_ui,
+                    &text,
+                    theme::font(theme::SIZE_BODY),
+                    MUTED,
+                )
+                .on_hover_text(&text);
+            }
+            None => self.folder_button(&mut folder_ui, folder_room, ""),
+        }
         let left_rect =
             Rect::from_min_max(row.min, pos2(folder_ui.min_rect().left() - 16.0, row.max.y));
         let mut left = ui.new_child(
@@ -1541,10 +1622,7 @@ impl App {
             mode = ExportMode::FitSize;
         }
         self.set_export_mode(mode);
-        if export {
-            let ctx = ui.ctx().clone();
-            self.start_export(&ctx);
-        }
+        press
     }
 
     /// The hover text of «Экспорт» / «Сохранить»: its shortcut, or why it is off.
@@ -2095,5 +2173,25 @@ mod tests {
         for right in [800.0, 1000.0, 1200.0, 1400.0, 1700.0] {
             apart(&plan_transport(0.0, right, w), 0.0, right, w);
         }
+    }
+
+    #[test]
+    fn the_frames_go_before_anything_else_of_the_row() {
+        let w = TransportWidths {
+            chosen: 180.0,
+            ..widths()
+        };
+        let mut before = true;
+        for right in (700..1700).rev().step_by(5).map(|r| r as f32) {
+            let (plan, frames) = plan_chosen(0.0, right, w, 100.0);
+            let chosen = if frames { 180.0 } else { 100.0 };
+            apart(&plan, 0.0, right, TransportWidths { chosen, ..w });
+            assert!(before || !frames, "back at {right}");
+            before = frames;
+            if plan.checks_x.is_none() || !plan.show_total {
+                assert!(!frames, "{right}: {plan:?}");
+            }
+        }
+        assert!(!before);
     }
 }

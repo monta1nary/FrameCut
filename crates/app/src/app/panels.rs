@@ -1,20 +1,42 @@
 //! The side panels: files and fragments on the left, export settings on the right.
 
-use eframe::egui::{Align, Layout, PopupCloseBehavior, Rect, Sense, UiBuilder, pos2, vec2};
+use eframe::egui::{Align, Layout, PopupCloseBehavior, Rect, Sense, UiBuilder, vec2};
 use framecut_core::config::{self, AudioMode, OutputFormat, PreciseSettings, VideoCodec};
 use framecut_core::probe::MediaInfo;
 
-use super::view::{format_tabs, frame, mode_tabs, modes_for};
+use super::view::{
+    format_name, format_tabs, frame, limit_dot, mode_tabs, modes_for, plan_notes, plan_text,
+};
 use super::*;
 use crate::icons::{self, Icon};
 use crate::theme::{ACC, DIM, SIDE};
+use crate::widgets::Summary;
 
+/// The lines of the fragment's card, all as high as its checkbox, so that
+/// the first and the last are as far from its edges.
+const FRAGMENT_LINE_H: f32 = 22.0;
 /// Room under the file list: the fragments block and the bottom link.
 const LEFT_RESERVE: f32 = 290.0;
-/// The size, status, bar and button at the bottom of the export panel.
-const SUMMARY_H: f32 = 226.0;
-/// «Экспорт» at the bottom of the export panel.
-const EXPORT_H: f32 = 44.0;
+/// The size, status and bar at the bottom of the export panel, over the
+/// button (or what is in its place): room for all its lines at once, so
+/// that the button stays where it is when one comes or goes.
+const SUMMARY_H: f32 = 194.0;
+/// The bar and the room left under the expected size, and those with
+/// «Подогнать под лимит» under them, the gaps included.
+const LIMIT_H: f32 = 32.0;
+const LIMIT_LINK_H: f32 = 54.0;
+/// The settings over them keep at least this much.
+const SETTINGS_MIN_H: f32 = 80.0;
+/// A card in the button's place gets at least this much, however low the window.
+const CARD_MIN_H: f32 = 120.0;
+
+fn codec_name(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "H.264",
+        VideoCodec::H265 => "H.265",
+        VideoCodec::Av1 => "AV1",
+    }
+}
 
 /// «H.264», «H.265», «AV1»; AV1 greyed out when nothing here encodes it.
 /// Where the chosen one plays is said on hover.
@@ -28,11 +50,7 @@ fn codec_combo(ui: &mut Ui, id: &str, codec: &mut VideoCodec, width: f32, known:
         .icon(widgets::combo_icon)
         .width(width)
         .truncate()
-        .selected_text(match codec {
-            VideoCodec::H264 => "H.264",
-            VideoCodec::H265 => "H.265",
-            VideoCodec::Av1 => "AV1",
-        })
+        .selected_text(codec_name(*codec))
         .show_ui(ui, |ui| {
             ui.selectable_value(codec, VideoCodec::H264, t("codec.h264"));
             ui.selectable_value(codec, VideoCodec::H265, t("codec.h265"));
@@ -180,7 +198,7 @@ impl App {
         status: Option<&SizeStatus>,
         width: f32,
     ) -> Rect {
-        let can_open = self.tools.is_ok() && matches!(self.export, ExportState::Idle);
+        let can_open = self.tools.is_ok() && self.can_open();
         let current = self.doc.as_ref().map(|d| d.media.info.path.clone());
         let export_dir = self.config.usable_export_dir().map(Path::to_path_buf);
         let mut reveal = false;
@@ -224,44 +242,8 @@ impl App {
                     });
                     ui.add_space(2.0);
                     // One fragment: the selection. Export takes one at a time.
-                    let (row, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 78.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        row,
-                        egui::CornerRadius::same(theme::R),
-                        theme::ROW_SEL,
-                    );
-                    let mut inner = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(row.shrink2(vec2(12.0, 6.0)))
-                            .layout(Layout::top_down(Align::Min)),
-                    );
-                    inner.spacing_mut().item_spacing.y = 0.0;
-                    let (start, end) = doc.sel;
-                    inner.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        widgets::text(ui, "1", theme::semibold(theme::SIZE_BODY), ACC);
-                        widgets::tabular_text(
-                            ui,
-                            format!("{} – {}", timecode(start), timecode(end)),
-                            theme::font(theme::SIZE_BODY),
-                            TEXT,
-                        );
-                    });
-                    let size = status.map_or(String::new(), |s| format!(" · {}", s.size));
-                    widgets::tabular_text(
-                        &mut inner,
-                        format!("{}{size}", seconds_text(end - start)),
-                        theme::font(theme::SIZE_CAPTION),
-                        MUTED,
-                    );
-                    let mut on = true;
-                    inner
-                        .add_enabled_ui(false, |ui| {
-                            widgets::checkbox(ui, &mut on, t("panels.include"), MUTED)
-                        })
-                        .response
-                        .on_disabled_hover_text(t("panels.multi_soon"));
+                    let status = status.map(|s| s.size.as_str());
+                    fragment_card(ui, doc.sel, doc.media.info.duration, status);
                     ui.add_space(6.0);
                     ui.add_enabled_ui(false, |ui| {
                         widgets::link(ui, t("panels.add_from_selection"), false)
@@ -319,8 +301,8 @@ impl App {
         status: Option<&SizeStatus>,
         width: f32,
     ) -> Rect {
-        let mut export = false;
         let mut fit = false;
+        let slot_h = self.slot_height(ui.ctx());
         let shown = egui::Panel::right("export-settings")
             .exact_size(width)
             .resizable(false)
@@ -345,7 +327,9 @@ impl App {
                 );
                 ui.add_space(4.0);
                 let Some(status) = status else {
-                    let room = (ui.available_height() - EXPORT_H).max(0.0);
+                    let cap = (ui.available_height() - SETTINGS_MIN_H).max(CARD_MIN_H);
+                    let slot_h = slot_h.min(cap);
+                    let room = (ui.available_height() - slot_h).max(0.0);
                     let (middle, _) = ui.allocate_exact_size(vec2(width, room), Sense::hover());
                     let note = ui.painter().layout(
                         t("panels.open_first").to_string(),
@@ -355,11 +339,14 @@ impl App {
                     );
                     let at = middle.center() - note.size() / 2.0;
                     ui.painter().galley(at, note, theme::DIM);
-                    widgets::primary_button(ui, t("export.button"), vec2(width, EXPORT_H), false)
-                        .on_hover_text(t("panels.open_video_first"));
+                    self.export_slot(ui, width, slot_h, cap, false);
                     return;
                 };
-                let settings_h = (ui.available_height() - SUMMARY_H).max(80.0);
+                // A card pushes the settings up, as far as they go.
+                let room = ui.available_height() - SUMMARY_H;
+                let cap = (room - SETTINGS_MIN_H).max(CARD_MIN_H);
+                let slot_h = slot_h.min(cap);
+                let settings_h = (room - slot_h).max(SETTINGS_MIN_H);
                 let area = egui::ScrollArea::vertical()
                     .max_height(settings_h)
                     .auto_shrink([false, false]);
@@ -367,14 +354,11 @@ impl App {
                     ui.spacing_mut().item_spacing.y = CARD_GAP;
                     self.export_settings_ui(ui, status);
                 });
-                fit = self.summary_ui(ui, width, status, &mut export);
+                fit = self.summary_ui(ui, width, status, slot_h);
+                self.export_slot(ui, width, slot_h, cap, status.can_export);
             });
         if fit {
             self.set_export_mode(ExportMode::FitSize);
-        }
-        if export {
-            let ctx = ui.ctx().clone();
-            self.start_export(&ctx);
         }
         shown.response.rect
     }
@@ -949,19 +933,209 @@ impl App {
     }
 
     /// A card of the export panel that folds; the settings remember which are
-    /// folded by `id`. Returns how far it is open.
+    /// folded by `id`. Folded, it says what is chosen in it (`summary`).
+    /// Returns how far it is open.
     fn card(
         &mut self,
         ui: &mut Ui,
         id: &str,
         title: &str,
+        summary: &Summary,
         side: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Self, &mut Ui, f32),
     ) -> anim::Fold {
         let mut open = self.config.card_open(id);
-        let fold = widgets::section(ui, id, title, &mut open, side, |ui, w| add(self, ui, w));
+        let fold = widgets::section(ui, id, title, &mut open, summary, side, |ui, w| {
+            add(self, ui, w)
+        });
         self.config.set_card_open(id, open);
         fold
+    }
+
+    /// «Точный · H.264», «Обычный · 15 к/с · 480»: WebM's codec is in the
+    /// format's name, and the fast mode copies what there is.
+    fn mode_summary(&self, mode: ExportMode) -> String {
+        let format = self.config.output_format;
+        let modes = modes_for(format);
+        let name = modes.iter().find(|m| m.0 == mode).unwrap_or(&modes[0]).1;
+        let mut parts = vec![t(name).to_string()];
+        match format {
+            OutputFormat::Mp4 if mode != ExportMode::Fast => {
+                parts.push(codec_name(self.config.codec).into());
+            }
+            OutputFormat::Gif => {
+                let fps = self.config.gif_fps;
+                parts.push(tr!("unit.fps_short", value = fps));
+                parts.push(match self.config.gif_width {
+                    0 => t("gif.original").to_string(),
+                    px => tr!("unit.px", value = px),
+                });
+            }
+            _ => {}
+        }
+        parts.join(" · ")
+    }
+
+    /// «1080p · 60 к/с · 8 Мбит/с»: what «Видео» comes to.
+    fn video_summary(&self, info: &MediaInfo) -> String {
+        let Some(doc) = &self.doc else {
+            return String::new();
+        };
+        let out = export::precise_out(info, &self.export_settings(doc));
+        let mbps = i18n::decimal_trimmed(f64::from(out.video_kbps) / 1000.0, 1);
+        [
+            format!("{}p", out.width.min(out.height)),
+            tr!("unit.fps_short", value = i18n::decimal_trimmed(out.fps, 2)),
+            tr!("unit.mbps", value = mbps),
+        ]
+        .join(" · ")
+    }
+
+    /// «В одну дорожку · 2 из 3», «раздельно · …», «без звука»; for a file
+    /// with one track, only whether it is on.
+    fn audio_summary(&self) -> String {
+        let Some(doc) = &self.doc else {
+            return String::new();
+        };
+        let all = doc.media.info.audio.len();
+        let on = doc.tracks.iter().take(all).filter(|s| s.enabled).count();
+        let precise = self.config.mode == ExportMode::Precise;
+        if on == 0 || (precise && !self.config.precise.audio) {
+            return t("plan.no_audio").into();
+        }
+        let count = tr!("panels.sum_tracks", on = on, all = all);
+        if all < 2 {
+            return count;
+        }
+        let how = match self.config.audio_mode {
+            AudioMode::Mix => t("panels.sum_mix"),
+            AudioMode::Separate => t("panels.sum_separate"),
+        };
+        format!("{how} · {count}")
+    }
+
+    /// «≈ 18,4 МБ · Clips»: the expected size and the folder, or how many.
+    fn result_summary(&self, status: &SizeStatus) -> String {
+        let ticked = self.ticked_dirs();
+        let folder = match ticked.as_slice() {
+            [] => t("folders.none_ticked").to_string(),
+            [one] => one.file_name().map_or_else(
+                || one.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+            many => folders(many.len()),
+        };
+        format!("{} · {folder}", status.size)
+    }
+
+    /// «Цикл · Ключевые кадры»: what is ticked in «Просмотр».
+    fn view_summary(&self) -> String {
+        let on: Vec<&str> = [
+            (self.config.loop_playback, "action.loop"),
+            (self.config.show_keyframes, "view.keyframes"),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| t(name))
+        .collect();
+        if on.is_empty() {
+            t("panels.sum_off").into()
+        } else {
+            on.join(" · ")
+        }
+    }
+
+    /// Why a file of this length would not fit the limit even in «Под
+    /// размер», with the longest numbers a cut of it can give.
+    fn longest_refusal(&self) -> Option<String> {
+        let doc = self.doc.as_ref()?;
+        let info = &doc.media.info;
+        let limit = self.config.size_limit_mb;
+        let settings = self.export_settings(doc);
+        let refusal = estimate::fit_refusal(info, &settings, 0.0, info.duration, limit)?;
+        Some(export::explain_refusal(refusal, limit))
+    }
+
+    /// Lines kept under the mode for what may be said about some cut of this
+    /// file: that it is too long for the limit, or for a GIF.
+    fn cut_warning_rows(&self, ui: &Ui, w: f32) -> usize {
+        let Some(doc) = &self.doc else { return 0 };
+        let mut texts = Vec::new();
+        if self.config.show_size_limit
+            && let Some(why) = self.longest_refusal()
+        {
+            texts.push(tr!("size.not_even_fit", why = why));
+        }
+        if self.config.output_format == OutputFormat::Gif
+            && doc.media.info.duration > export::GIF_LONG_SECS
+        {
+            texts.push(t("gif.long").to_string());
+        }
+        let rows = texts.iter().map(|text| widgets::note_rows(ui, text, w));
+        rows.max().unwrap_or(0)
+    }
+
+    /// Under the limit in «Под размер»: the bitrate and size it comes to,
+    /// what was lowered for it or that it will look bad; or why it cannot be.
+    /// As high for every cut of the file.
+    fn fit_notes_ui(&mut self, ui: &mut Ui, w: f32, status: &SizeStatus) {
+        let Some(doc) = &self.doc else { return };
+        let info = &doc.media.info;
+        let limit = self.config.size_limit_mb;
+        let gif = self.config.output_format == OutputFormat::Gif;
+        let rows = |text: &str| widgets::note_rows(ui, text, w);
+        // The longest of each that this file can give.
+        let (body, notes) = if gif {
+            let long = info.duration > export::GIF_LONG_SECS;
+            (1, if long { rows(t("gif.long")) } else { 0 })
+        } else {
+            let (width, height) = info.video.display_size();
+            let longest = sizefit::Plan {
+                limit_bytes: 0,
+                target_bytes: 0,
+                total_kbps: 0.0,
+                audio_kbps_per_track: 320,
+                audio_tracks: export::audio_outputs(info, &self.export_settings(doc)),
+                video_kbps: 99_999,
+                width,
+                height,
+                fps: info.video.fps(),
+                scaled: true,
+                fps_reduced: true,
+                low_quality: false,
+                capped: false,
+                expected_bytes: (limit * sizefit::MB) as u64,
+            };
+            let capped = sizefit::Plan {
+                scaled: false,
+                fps_reduced: false,
+                capped: true,
+                ..longest
+            };
+            (
+                rows(&plan_text(&longest, info.duration, limit)),
+                rows(&plan_notes(&longest, info).join(" "))
+                    .max(rows(&plan_notes(&capped, info).join(" ")))
+                    .max(rows(t("size.low_quality"))),
+            )
+        };
+        let refusal = self.longest_refusal().map_or(0, |why| rows(&why));
+        let both = (body + notes).max(refusal);
+        match &status.plan {
+            Some(plan) => {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                widgets::note(ui, plan, body, w, MUTED);
+                // The resolution and the rate are in the lines above.
+                match &status.warning {
+                    Some(bad) => widgets::note(ui, bad, both - body, w, TEXT),
+                    None => widgets::note(ui, &status.plan_notes, both - body, w, MUTED),
+                }
+            }
+            None => {
+                let why = status.warning.as_deref().unwrap_or_default();
+                widgets::note(ui, why, both, w, TEXT);
+            }
+        }
     }
 
     fn export_settings_ui(&mut self, ui: &mut Ui, status: &SizeStatus) {
@@ -996,6 +1170,7 @@ impl App {
             ui,
             "format",
             t("panels.format"),
+            &Summary::new(format_name(format)),
             |_| {},
             |app, ui, w| {
                 format_tabs(ui, &mut app.config.output_format, Some(w));
@@ -1010,14 +1185,23 @@ impl App {
             t("panels.mode_format")
         };
         let warn = |ui: &mut Ui| {
-            if let Some(warning) = &status.warning {
+            if let Some(warning) = &status.codec_warning {
                 widgets::text(ui, warning, theme::font(theme::SIZE_CAPTION), TEXT);
             }
+        };
+        // What comes and goes with the cut: folded, a sign in the title.
+        let mode_summary = Summary {
+            text: self.mode_summary(mode),
+            warning: status
+                .warning
+                .clone()
+                .filter(|_| mode != ExportMode::FitSize),
         };
         let fold = self.card(
             ui,
             "mode",
             title,
+            &mode_summary,
             |_| {},
             |app, ui, w| {
                 mode_tabs(ui, &mut mode, modes, Some(w));
@@ -1051,10 +1235,17 @@ impl App {
                     (_, ExportMode::Fast) => {}
                 }
                 warn(ui);
+                // Drawn for the mode of this frame, as the card under it.
+                if app.config.mode != ExportMode::FitSize {
+                    let text = status.warning.as_deref().unwrap_or_default();
+                    let rows = app.cut_warning_rows(ui, w);
+                    let rows = rows.max(widgets::note_rows(ui, text, w));
+                    widgets::note(ui, text, rows, w, TEXT);
+                }
             },
         );
         // A warning is not folded away with its card.
-        if status.warning.is_some() {
+        if status.codec_warning.is_some() {
             anim::unfold(ui, "mode-warning", fold.back(), 0.0, warn);
         }
         // A GIF has no precise settings: its width and rate are above.
@@ -1062,10 +1253,12 @@ impl App {
             ExportMode::Precise if format != OutputFormat::Gif => {
                 let (differs, hint) = self.as_source(&info);
                 let mut reset = false;
+                let summary = Summary::new(self.video_summary(&info));
                 self.card(
                     ui,
                     "video",
                     t("panels.video"),
+                    &summary,
                     |ui| {
                         reset = ui
                             .add_enabled_ui(differs, |ui| {
@@ -1085,10 +1278,16 @@ impl App {
             }
             ExportMode::Precise => {}
             ExportMode::FitSize => {
+                let limit = export::format_mb(self.config.size_limit_mb);
+                let summary = Summary {
+                    text: tr!("unit.mb", value = limit),
+                    warning: status.warning.clone(),
+                };
                 self.card(
                     ui,
                     "size",
                     t("panels.file_size"),
+                    &summary,
                     |_| {},
                     |app, ui, w| {
                         widgets::field_label(ui, t("panels.limit_mb"));
@@ -1099,9 +1298,7 @@ impl App {
                             w,
                             widgets::TABS_H,
                         );
-                        if let Some(plan) = &status.plan {
-                            widgets::text(ui, plan, theme::font(theme::SIZE_CAPTION), MUTED);
-                        }
+                        app.fit_notes_ui(ui, w, status);
                     },
                 );
             }
@@ -1120,6 +1317,7 @@ impl App {
             let mut gains = false;
             let unit = self.config.volume_unit;
             let mut open = self.config.card_open("audio");
+            let summary = Summary::new(self.audio_summary());
             let audio_mode = &mut self.config.audio_mode;
             let Some(doc) = &mut self.doc else { return };
             let peaks: Vec<Option<f32>> = {
@@ -1139,6 +1337,7 @@ impl App {
                 "audio",
                 t("panels.audio"),
                 &mut open,
+                &summary,
                 |_| {},
                 |ui, _| {
                     if info.audio.len() >= 2 {
@@ -1226,10 +1425,16 @@ impl App {
             .export_name
             .clone()
             .unwrap_or_else(|| template_name.clone());
+        // A template with the cut's times makes a new name on every step, and
+        // now and then one that is taken: room for the line about it.
+        let name_line =
+            self.config.export_name.is_none() && export::names_the_cut(&self.config.name_template);
+        let summary = Summary::new(self.result_summary(status));
         let fold = self.card(
             ui,
             "result",
             t("panels.result"),
+            &summary,
             |_| {},
             |app, ui, w| {
                 widgets::field_label(ui, t("panels.file_name"));
@@ -1250,6 +1455,10 @@ impl App {
                         about.push(t("panels.file_exists").into());
                     }
                     widgets::text(ui, shown, font, MUTED).on_hover_text(about.join("\n"));
+                } else if name_line {
+                    let font = theme::font(theme::SIZE_CAPTION);
+                    let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
+                    ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
                 }
                 if app.config.export_name.is_some()
                     && widgets::action_link(ui, t("panels.back_to_template"))
@@ -1293,10 +1502,12 @@ impl App {
             });
         }
         if self.checks_hidden {
+            let summary = Summary::new(self.view_summary());
             self.card(
                 ui,
                 "view",
                 t("panels.view"),
+                &summary,
                 |_| {},
                 |app, ui, _| {
                     widgets::checkbox(ui, &mut app.config.loop_playback, t("action.loop"), TEXT)
@@ -1314,9 +1525,10 @@ impl App {
         self.set_export_mode(mode);
     }
 
-    /// "≈ 18,4 МБ", whether it fits, the bar, the room left and «Экспорт».
+    /// "≈ 18,4 МБ", whether it fits, the bar, the room left and the time;
+    /// `slot_h` is left under it for «Экспорт».
     /// Returns whether «Подогнать под лимит» was clicked.
-    fn summary_ui(&mut self, ui: &mut Ui, width: f32, s: &SizeStatus, export: &mut bool) -> bool {
+    fn summary_ui(&mut self, ui: &mut Ui, width: f32, s: &SizeStatus, slot_h: f32) -> bool {
         // A line with a light shadow rising from it: the settings pass under.
         let top = ui.cursor().min.y + 4.0;
         let across = ui.max_rect().x_range();
@@ -1330,72 +1542,194 @@ impl App {
         let mut fit = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            if s.fits {
-                let (dot, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
-                widgets::dot(
-                    ui.painter(),
-                    pos2(dot.left() + 4.0, dot.center().y),
-                    theme::OK,
-                );
+            if s.limit.is_some() {
+                limit_dot(ui, s.fits);
             }
             let before = s.before.trim_start_matches(" · ");
             let text = match &s.limit {
                 Some(limit) => format!("{before}{limit}{}", s.after),
                 None => s.after.trim_start_matches(" · ").to_string(),
             };
-            widgets::text_truncated(ui, text, theme::font(theme::SIZE_BODY), MUTED);
+            widgets::tabular_truncated(ui, text, theme::font(theme::SIZE_BODY), MUTED);
         });
-        match (s.used, s.spare) {
-            (Some(used), Some(spare)) => {
-                widgets::progress(ui, used as f32, width);
-                let text = if spare >= 0.0 {
-                    tr!("size.spare", size = size_text(spare as u64))
-                } else {
-                    tr!("size.excess", size = size_text((-spare) as u64))
-                };
-                widgets::text(ui, text, theme::font(theme::SIZE_CAPTION), MUTED);
-                if let Some(Ok(())) = &s.fit_link
-                    && !s.fits
-                {
-                    fit = widgets::link_sized(ui, t("size.fit_link"), true, theme::SIZE_CAPTION)
-                        .on_hover_text(t("size.fit_link_hint"))
-                        .clicked();
-                }
-            }
-            _ => {
-                ui.add_space(30.0);
+        // The bar, the room left and the link in one place, as high with and
+        // without them: the time under them does not move with the cut.
+        let below = ui.cursor().min.y;
+        if let (Some(used), Some(spare)) = (s.used, s.spare) {
+            widgets::progress(ui, used as f32, width);
+            let text = if spare >= 0.0 {
+                tr!("size.spare", size = size_text(spare as u64))
+            } else {
+                tr!("size.excess", size = size_text((-spare) as u64))
+            };
+            widgets::tabular_text(ui, text, theme::font(theme::SIZE_CAPTION), MUTED);
+            if let Some(Ok(())) = &s.fit_link
+                && !s.fits
+            {
+                fit = widgets::link_sized(ui, t("size.fit_link"), true, theme::SIZE_CAPTION)
+                    .on_hover_text(t("size.fit_link_hint"))
+                    .clicked();
             }
         }
-        // «Около 40 с · кодирует NVIDIA».
-        if let Some(text) = self.time_text(ui.ctx()) {
+        let link = self.config.mode != ExportMode::FitSize && self.config.show_size_limit;
+        let place = if link { LIMIT_LINK_H } else { LIMIT_H };
+        ui.add_space((below + place - ui.cursor().min.y).max(0.0));
+        // «Около 40 с · кодирует NVIDIA»; while saving, how long is left.
+        let saving = self.saving_line();
+        if let Some(text) = saving.or_else(|| self.time_text(ui.ctx())) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
                 icons::paint(ui.painter(), Icon::Clock, r.center(), 13.0, MUTED);
-                widgets::text_truncated(ui, text, theme::font(theme::SIZE_CAPTION), MUTED)
+                widgets::tabular_truncated(ui, text, theme::font(theme::SIZE_CAPTION), MUTED)
                     .on_hover_text(t("timing.hint"));
             });
         }
-        let left = ui.available_height() - 46.0;
+        let left = ui.available_height() - slot_h - 2.0;
         if left > 0.0 {
             ui.add_space(left);
         }
-        *export =
-            widgets::primary_button(ui, t("export.button"), vec2(width, EXPORT_H), s.can_export)
-                .on_hover_text(self.export_hint())
-                .clicked();
         fit
     }
 }
 
+/// The card of the only fragment, the selection: as high as what is in it.
+fn fragment_card(ui: &mut Ui, (start, end): (f64, f64), duration: f64, size: Option<&str>) {
+    let card = egui::Frame::new()
+        .fill(theme::ROW_SEL)
+        .corner_radius(theme::R)
+        .inner_margin(egui::Margin::symmetric(12, 8));
+    card.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().interact_size.y = FRAGMENT_LINE_H;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            widgets::text(ui, "1", theme::semibold(theme::SIZE_BODY), ACC);
+            widgets::tabular_text(
+                ui,
+                format!("{} – {}", timecode(start), timecode(end)),
+                theme::font(theme::SIZE_BODY),
+                TEXT,
+            );
+        });
+        // The size stays in its place while the length changes.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let font = theme::font(theme::SIZE_CAPTION);
+            let longest = seconds_text(duration);
+            widgets::tabular_cell(
+                ui,
+                &seconds_text(end - start),
+                &longest,
+                font.clone(),
+                MUTED,
+            );
+            if let Some(size) = size {
+                widgets::tabular_text(ui, format!(" · {size}"), font, MUTED);
+            }
+        });
+        let mut on = true;
+        ui.add_enabled_ui(false, |ui| {
+            widgets::checkbox(ui, &mut on, t("panels.include"), MUTED)
+        })
+        .response
+        .on_disabled_hover_text(t("panels.multi_soon"));
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use eframe::egui::Role;
+    use eframe::egui::{Role, pos2};
     use framecut_core::config::Config;
     use framecut_core::i18n::Lang;
 
     use super::super::uitest::Screen;
     use super::*;
+
+    /// The files panel in the smallest window that shows it and in a big
+    /// one, at each scale of the interface and in each language: everything
+    /// of the fragment is inside its card, as far from the top as from the
+    /// bottom, and the block fits under a long list of files.
+    #[test]
+    fn the_fragments_card_holds_all_that_is_in_it() {
+        for lang in Lang::ALL {
+            i18n::scoped(lang, || {
+                for length in [60, 4000] {
+                    let mut s = Screen::new(
+                        vec2(1920.0, 1080.0),
+                        Config {
+                            show_panels: true,
+                            panel_left_w: 160.0,
+                            panel_right_w: 160.0,
+                            mode: ExportMode::FitSize,
+                            size_limit_mb: 1.0,
+                            ..Config::default()
+                        },
+                    );
+                    s.open_video_of(length);
+                    let mins = s.app.minimums();
+                    let whole = f64::from(length);
+                    for scale in [50, 75, 100, 125, 150, 175, 200] {
+                        s.app.config.ui_scale = scale;
+                        for (size, files) in [
+                            (vec2(mins.both_from(), mins.full.y), 0),
+                            (vec2(mins.both_from(), mins.full.y), 200),
+                            (vec2(1920.0, 1080.0), 200),
+                        ] {
+                            s.resize(size);
+                            s.app.browser.fill(files);
+                            // A size, one that no settings can fit, none.
+                            for cut in [(0.0, 5.0), (0.0, whole), (whole / 2.0, whole / 2.0)] {
+                                s.app.doc.as_mut().unwrap().sel = cut;
+                                s.draw();
+                                let about =
+                                    format!("{lang:?} {scale} % {size:?} {files} files {cut:?}");
+                                fragment_fits(&s, &about);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn fragment_fits(s: &Screen, about: &str) {
+        let panel = s.app.browser_rect.expect(about);
+        let in_panel = |x: &&(String, Rect, Rect)| panel.contains(x.1.center());
+        let times = s.texts.iter().filter(in_panel);
+        let times = times.clone().find(|x| x.0.contains(" – ")).expect(about).1;
+        let card = s.around(times, theme::R).expect(about);
+        let include = s.one(Role::CheckBox, t("panels.include")).rect;
+        let inside = card.shrink2(vec2(12.0, 8.0)).expand(0.5);
+        assert!(inside.contains_rect(include), "{about}: {include} {card}");
+        // The number, the times, the length, the size, the checkbox's name:
+        // each whole and inside.
+        let lines: Vec<_> = s
+            .texts
+            .iter()
+            .filter(in_panel)
+            .filter(|x| card.contains(x.1.center()))
+            .collect();
+        assert_eq!(lines.len(), 5, "{about}: {lines:?}");
+        for (text, rect, seen) in &lines {
+            assert!(inside.contains_rect(*rect), "{about}: {text} {rect} {card}");
+            assert_eq!(rect, seen, "{about}: {text}");
+        }
+        // The first line as far from the top as the last from the bottom.
+        let (above, below) = (
+            times.center().y - card.top(),
+            card.bottom() - include.center().y,
+        );
+        assert!((above - below).abs() < 1.0, "{about}: {above} {below}");
+        // Under it both links, the lower one at the panel's bottom.
+        let add = s.one(Role::Link, t("panels.add_from_selection")).rect;
+        let show = s.one(Role::Link, t("common.show_in_explorer")).rect;
+        assert!(add.top() >= card.bottom(), "{about}: {add} {card}");
+        assert!(show.top() >= add.bottom() + 17.0, "{about}: {show} {add}");
+        let left = panel.bottom() - theme::PAD_SIDE - show.bottom();
+        assert!((-0.5..2.0).contains(&left), "{about}: {show} {panel}");
+    }
 
     /// The export panel of an open file, in the precise mode.
     fn screen(width: f32) -> Screen {
@@ -1645,6 +1979,296 @@ mod tests {
             s.press(video.left_center() + vec2(18.0, 0.0));
             // While it folds as well (0.3 s, 2 ms a Tab).
             assert_eq!(round(&mut s), 0);
+        });
+    }
+
+    /// Cuts of a file of `length` seconds, from one frame to all of it.
+    fn cuts(length: f64) -> Vec<(f64, f64)> {
+        let mut cuts = vec![(0.0, length), (0.0, 1.0 / 60.0), (length / 3.0, length)];
+        for k in 1..11 {
+            let part = length * f64::from(k * k) / 110.0;
+            cuts.push((0.0, part));
+            cuts.push((length - part * 1.013, length));
+        }
+        cuts
+    }
+
+    /// The handles moved: whatever can be pressed stays where it was.
+    #[test]
+    fn nothing_moves_while_the_cut_changes() {
+        for lang in Lang::ALL {
+            i18n::scoped(lang, || {
+                for (length, size) in [
+                    (60, vec2(1920.0, 1080.0)),
+                    (60, vec2(1300.0, 1000.0)),
+                    (4000, vec2(1600.0, 1400.0)),
+                    (4000, vec2(2300.0, 1400.0)),
+                ] {
+                    for (panels, format, mode) in [
+                        (true, OutputFormat::Mp4, ExportMode::Precise),
+                        (true, OutputFormat::Mp4, ExportMode::FitSize),
+                        (true, OutputFormat::Mp4, ExportMode::Fast),
+                        (true, OutputFormat::WebM, ExportMode::FitSize),
+                        (true, OutputFormat::Gif, ExportMode::Fast),
+                        (true, OutputFormat::Gif, ExportMode::FitSize),
+                        (false, OutputFormat::Mp4, ExportMode::Precise),
+                        (false, OutputFormat::Mp4, ExportMode::FitSize),
+                    ] {
+                        let config = Config {
+                            mode,
+                            output_format: format,
+                            show_panels: panels,
+                            size_limit_mb: 20.0,
+                            show_size_limit: true,
+                            show_keyframes: false,
+                            ..Config::default()
+                        };
+                        let mut s = Screen::new(size, config);
+                        s.open_video_of(length);
+                        still(&mut s, f64::from(length));
+                    }
+                }
+            });
+        }
+    }
+
+    fn still(s: &mut Screen, length: f64) {
+        let mut seen: Vec<(String, Rect)> = Vec::new();
+        let mut time = None;
+        for cut in cuts(length) {
+            s.app.doc.as_mut().unwrap().sel = cut;
+            s.draw();
+            // The limit is a word in the sentence about it («влезает в 20 МБ»,
+            // «превышает лимит 20 МБ»), so it goes with the sentence.
+            let mut now = s.places();
+            now.retain(|p| p.0 != "Link 20 МБ" && p.0 != "Link 20 MB");
+            for (name, rect) in &now {
+                // Names are not unique: one of that name in the same place.
+                let known: Vec<Rect> = seen.iter().filter(|p| p.0 == *name).map(|p| p.1).collect();
+                let near = |r: &Rect| {
+                    (r.min - rect.min).length() < 0.6 && (r.max - rect.max).length() < 0.6
+                };
+                assert!(
+                    known.is_empty() || known.iter().any(near),
+                    "{name} at {rect:?} for {cut:?} of {length}, {:?} {:?}: {known:?}",
+                    s.app.config.mode,
+                    s.app.config.output_format
+                );
+            }
+            let new = now.into_iter().filter(|p| !seen.iter().any(|q| q.0 == p.0));
+            let new: Vec<_> = new.collect();
+            seen.extend(new);
+            // «Выбрано» ends at one place, whole and over nothing.
+            let word = tr!("view.selected", time = "");
+            let chosen = s.texts.iter().find(|x| x.0.starts_with(&word)).unwrap();
+            let end = *time.get_or_insert(chosen.1.right());
+            assert!((chosen.1.right() - end).abs() < 1.5, "{chosen:?} {end}");
+            for (name, rect) in s.places() {
+                assert!(!rect.shrink(1.0).intersects(chosen.1), "{name} {chosen:?}");
+            }
+        }
+    }
+
+    /// The panel's texts under and beside the changing ones stay too.
+    #[test]
+    fn the_time_and_the_size_line_keep_their_places() {
+        i18n::scoped(Lang::Ru, || {
+            let mut s = screen(400.0);
+            s.app.config.size_limit_mb = 20.0;
+            let mut at: Vec<[f32; 2]> = Vec::new();
+            for sel in [(0.0, 2.0), (0.0, 19.0), (0.0, 60.0)] {
+                s.app.doc.as_mut().unwrap().sel = sel;
+                s.draw();
+                let first = |start: &str| {
+                    let found = s.texts.iter().find(|x| x.0.starts_with(start));
+                    found.map(|x| x.1)
+                };
+                let line = ["влезает", "впритык", "превышает"]
+                    .iter()
+                    .find_map(|w| first(w));
+                let spare = first("Запас").or(first("Сверх")).unwrap();
+                at.push([line.unwrap().left(), spare.top()]);
+            }
+            for p in &at {
+                assert!((p[0] - at[0][0]).abs() < 1.5, "{at:?}");
+                assert!((p[1] - at[0][1]).abs() < 1.5, "{at:?}");
+            }
+        });
+    }
+
+    /// Where the frames go first, and that they do.
+    #[test]
+    fn the_frames_are_left_out_first() {
+        i18n::scoped(Lang::Ru, || {
+            let shown = |width: f32| {
+                let config = Config {
+                    show_panels: false,
+                    ..Config::default()
+                };
+                let mut s = Screen::new(vec2(width, 900.0), config);
+                s.open_video();
+                s.app.doc.as_mut().unwrap().sel = (0.0, 43.9);
+                s.draw();
+                let text = s.texts.iter().find(|x| x.0.starts_with("Выбрано"));
+                let checks = !s.all(Role::CheckBox, t("view.keyframes")).is_empty();
+                (text.unwrap().0.clone(), checks)
+            };
+            assert_eq!(shown(1900.0), ("Выбрано 43,9 с (2634 кадра)".into(), true));
+            // Here they went, and the checkboxes stay thanks to that.
+            let narrower = [1150.0, 1100.0, 1050.0, 1000.0, 950.0].map(shown);
+            assert!(
+                narrower.contains(&("Выбрано 43,9 с".into(), true)),
+                "{narrower:?}"
+            );
+            assert_eq!(shown(850.0), ("Выбрано 43,9 с".into(), false));
+        });
+    }
+
+    /// Folded, a card says what is chosen in it; open, it does not.
+    #[test]
+    fn a_folded_card_says_what_is_chosen() {
+        i18n::scoped(Lang::Ru, || {
+            let mut s = screen(400.0);
+            let fold = |s: &mut Screen, id: &str, on: bool| {
+                s.app.config.set_card_open(id, !on);
+                s.draw();
+            };
+            let has = |s: &Screen, text: &str| !s.all(Role::Label, text).is_empty();
+            for (id, title, text) in [
+                ("format", "panels.format", "MP4"),
+                ("mode", "panels.mode_format", "Точный · H.264"),
+                ("video", "panels.video", "1080p · 60 к/с · 8 Мбит/с"),
+                ("audio", "panels.audio", "в одну дорожку · 2 из 2"),
+            ] {
+                assert!(!has(&s, text), "{id} open");
+                let open = s.one(Role::Button, t(title)).rect;
+                fold(&mut s, id, true);
+                let said = s.one(Role::Label, text).rect;
+                let head = s.one(Role::Button, t(title)).rect;
+                assert!(head.contains_rect(said), "{id}: {head:?} {said:?}");
+                assert!((head.right() - 14.0 - said.right()).abs() < 1.5, "{id}");
+                // The title's line is as high; only the room under it differs.
+                assert!((said.center().y - (open.top() + 24.0)).abs() < 1.5, "{id}");
+                fold(&mut s, id, false);
+                assert!(!has(&s, text), "{id} open again");
+            }
+            // At once, whatever changes it.
+            for id in ["format", "mode", "video", "audio", "result", "size"] {
+                fold(&mut s, id, true);
+            }
+            s.app.config.codec = VideoCodec::H265;
+            s.app.config.audio_mode = AudioMode::Separate;
+            s.app.config.precise.short_side = Some(720);
+            s.app.config.precise.fps = Some(30.0);
+            s.app.doc.as_mut().unwrap().tracks[1].enabled = false;
+            s.app.config.export_dirs = vec![config::ExportDir {
+                path: "D:/Видео/Clips".into(),
+                selected: true,
+            }];
+            s.draw();
+            assert!(has(&s, "Точный · H.265") && has(&s, "раздельно · 1 из 2"));
+            assert!(s.dump().contains("720p · 30 к/с · "), "{}", s.dump());
+            let size = s.app.size_status().unwrap().size;
+            let result = s.app.result_summary(&s.app.size_status().unwrap());
+            assert!(result.starts_with(&size), "{result}");
+            assert!(has(&s, &result), "{result}: {}", s.dump());
+            s.app.doc.as_mut().unwrap().tracks[0].enabled = false;
+            s.app.config.mode = ExportMode::FitSize;
+            s.app.config.size_limit_mb = 25.0;
+            s.draw();
+            assert!(has(&s, "без звука") && has(&s, "25 МБ"));
+            s.app.config.output_format = OutputFormat::Gif;
+            s.app.config.mode = ExportMode::Fast;
+            s.draw();
+            assert!(has(&s, "GIF") && s.dump().contains("Обычный · "));
+        });
+    }
+
+    /// In the narrowest panel a long one ends with «…», in its line.
+    #[test]
+    fn a_long_summary_is_cut_in_its_line() {
+        for lang in Lang::ALL {
+            i18n::scoped(lang, || {
+                let ids = ["format", "mode", "video", "audio", "result"];
+                let root = tempfile::tempdir().unwrap();
+                let long = root
+                    .path()
+                    .join("Очень длинное имя папки с нарезками за год");
+                std::fs::create_dir(&long).unwrap();
+                let mut s = screen(0.0);
+                s.app.config.folded_cards = ids.map(String::from).to_vec();
+                s.app.config.export_dirs = vec![config::ExportDir {
+                    path: long,
+                    selected: true,
+                }];
+                s.draw();
+                let title = s.one(Role::Button, t("panels.result")).rect;
+                let inside: Vec<_> = s
+                    .texts
+                    .iter()
+                    .filter(|x| title.contains(x.1.center()))
+                    .collect();
+                assert_eq!(inside.len(), 2, "{inside:?}");
+                let (name, said) = (inside[0], inside[1]);
+                assert!(said.0.ends_with('…') && said.0.starts_with('≈'), "{said:?}");
+                assert!(name.1.right() + 8.0 < said.1.left(), "{inside:?}");
+                assert!(said.1.right() <= title.right() - 13.0, "{inside:?}");
+                // Every title is as high.
+                for name in ["panels.format", "panels.mode_format", "panels.audio"] {
+                    let other = s.one(Role::Button, t(name)).rect;
+                    assert_eq!(other.height(), title.height());
+                }
+            });
+        }
+    }
+
+    /// The sign in a folded title: the cut will not fit.
+    #[test]
+    fn a_folded_card_still_warns() {
+        i18n::scoped(Lang::Ru, || {
+            let config = Config {
+                mode: ExportMode::FitSize,
+                size_limit_mb: 10.0,
+                folded_cards: vec!["size".into()],
+                ..Config::default()
+            };
+            let mut s = Screen::new(vec2(1600.0, 1400.0), config);
+            s.open_video_of(9000);
+            let warning = s.app.size_status().unwrap().warning.unwrap();
+            let sign = s.one(Role::Image, &warning).rect;
+            assert!(
+                s.one(Role::Button, t("panels.file_size"))
+                    .rect
+                    .contains_rect(sign)
+            );
+            s.app.doc.as_mut().unwrap().sel = (0.0, 20.0);
+            s.draw();
+            assert!(s.all(Role::Image, &warning).is_empty());
+        });
+    }
+
+    /// The summary comes as the card folds, and goes as it opens.
+    #[test]
+    fn a_summary_fades_with_the_fold() {
+        i18n::scoped(Lang::Ru, || {
+            let mut s = screen(400.0);
+            s.app.config.animations = true;
+            s.app.system_anim = true;
+            let said = |s: &Screen| s.all(Role::Label, "Точный · H.264").len();
+            let head = s.one(Role::Button, t("panels.mode_format")).rect;
+            s.press(head.left_center() + vec2(18.0, 0.0));
+            s.frame_after(0.05, Vec::new());
+            // Midway both are there: the summary and the lists.
+            assert_eq!(said(&s), 1);
+            assert_eq!(s.all(Role::ComboBox, "H.264").len(), 1);
+            s.frame_after(0.3, Vec::new());
+            s.frame_after(0.02, Vec::new());
+            assert_eq!(said(&s), 1);
+            assert!(s.all(Role::ComboBox, "H.264").is_empty());
+            s.press(head.left_center() + vec2(18.0, 0.0));
+            s.frame_after(0.3, Vec::new());
+            s.frame_after(0.02, Vec::new());
+            assert_eq!(said(&s), 0);
         });
     }
 

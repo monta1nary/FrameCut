@@ -347,7 +347,7 @@ impl App {
         centred(title_g, &mut y, 6.0);
         centred(sub_g, &mut y, 20.0);
         let button = Rect::from_min_size(pos2(cx - OPEN_SIZE.x / 2.0, y), OPEN_SIZE);
-        let can_open = self.tools.is_ok() && matches!(self.export, ExportState::Idle);
+        let can_open = self.tools.is_ok() && self.can_open();
         let mut child = ui.new_child(UiBuilder::new().max_rect(button));
         let open = widgets::primary_button(&mut child, t("empty.open"), OPEN_SIZE, can_open)
             .on_hover_text(self.hint(t("action.open_file"), Action::OpenFile))
@@ -475,7 +475,7 @@ impl App {
                 .on_hover_text(t("empty.clear_hint"))
                 .clicked();
 
-        let can_open = self.tools.is_ok() && matches!(self.export, ExportState::Idle);
+        let can_open = self.tools.is_ok() && self.can_open();
         let now = std::time::SystemTime::now();
         let top = head.bottom() + RECENT_HEAD_GAP;
         let mut open = None;

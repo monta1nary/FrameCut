@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "framecut"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "framecut-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "crc32fast",

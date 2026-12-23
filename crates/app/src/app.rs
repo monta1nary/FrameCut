@@ -7,6 +7,7 @@ mod dialog;
 mod empty;
 mod info;
 mod minimums;
+mod outcome;
 mod panels;
 mod settings;
 #[cfg(test)]
@@ -66,50 +67,70 @@ const PREVIEW_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// A new preview size is taken once the panel stays that size this long.
 const PREVIEW_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 /// After this long minimized without input or work, what can be made again is let go.
-const IDLE_UNLOAD: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const IDLE_UNLOAD: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(5 * 60)
+};
 
-/// A thread that wakes the window once, [`IDLE_UNLOAD`] after the last
-/// input (or since it was minimized), so that it can let go of what it holds. The window itself asks for
-/// no frames while idle; the thread sleeps until then, and after waking it
-/// until the window is used again.
+/// A thread that wakes the window once, some time ([`IDLE_UNLOAD`]) after the
+/// last input (or since it was minimized), so that it can let go of what it
+/// holds. The window itself asks for no frames while idle; the thread sleeps
+/// until then, and after waking it until the window is used again.
 struct IdleTimer {
-    shared: Arc<(Mutex<Instant>, std::sync::Condvar)>,
+    shared: Arc<(Mutex<LastUse>, std::sync::Condvar)>,
+}
+
+struct LastUse {
+    at: Instant,
+    /// The window was woken for it.
+    woken: bool,
 }
 
 impl IdleTimer {
-    fn start(ctx: &egui::Context) -> Self {
-        let shared = Arc::new((Mutex::new(Instant::now()), std::sync::Condvar::new()));
+    fn start(ctx: &egui::Context, after: std::time::Duration) -> Self {
+        let last = LastUse {
+            at: Instant::now(),
+            woken: false,
+        };
+        let shared = Arc::new((Mutex::new(last), std::sync::Condvar::new()));
         let (state, ctx) = (Arc::downgrade(&shared), ctx.clone());
         let _ = std::thread::Builder::new()
             .name("idle timer".into())
             .spawn(move || {
-                let mut woke_for = None;
                 // Ends with the window: the timer is dropped with the app.
                 while let Some(shared) = state.upgrade() {
                     let (last, wake) = &*shared;
-                    let since = *lock(last);
-                    if woke_for == Some(since) {
+                    // Held from the look at it to the wait, so that no use of
+                    // the window in between is missed.
+                    let mut last = lock(last);
+                    if last.woken {
                         // Woken already: sleep until the window is used again.
-                        let _ = wake.wait_timeout(lock(last), std::time::Duration::from_secs(3600));
+                        let _ = wake.wait_timeout(last, std::time::Duration::from_secs(3600));
                         continue;
                     }
-                    let due = since + IDLE_UNLOAD;
-                    let now = Instant::now();
-                    if now < due {
-                        let _ = wake.wait_timeout(lock(last), due - now);
+                    let left = after.saturating_sub(last.at.elapsed());
+                    if !left.is_zero() {
+                        let _ = wake.wait_timeout(last, left);
                         continue;
                     }
-                    woke_for = Some(since);
+                    last.woken = true;
+                    drop(last);
                     ctx.request_repaint();
                 }
             });
         Self { shared }
     }
 
-    /// Input or work at `at`; `was_asleep`: the timer had woken the window.
-    fn active(&self, at: Instant, was_asleep: bool) {
-        *lock(&self.shared.0) = at;
-        if was_asleep {
+    /// Input or work at `at`: the time counts from there.
+    fn active(&self, at: Instant) {
+        let was_woken = {
+            let mut last = lock(&self.shared.0);
+            last.at = at;
+            std::mem::replace(&mut last.woken, false)
+        };
+        // Otherwise it wakes up by itself in time.
+        if was_woken {
             self.shared.1.notify_all();
         }
     }
@@ -385,6 +406,8 @@ enum ExportState {
         rx: mpsc::Receiver<ExportMsg>,
         thread: JoinHandle<()>,
         stage: Stage,
+        /// The share of its bar in the full window.
+        climb: outcome::Climb,
         file: String,
         mode: ExportMode,
         /// When it started and how long it was thought to take.
@@ -453,6 +476,39 @@ fn seconds_text(seconds: f64) -> String {
 /// «Выбрано»: "12,3 с (295 кадров)", or "12,3 с" in milliseconds.
 fn length_text(seconds: f64) -> String {
     framecut_core::timefmt::length_text(seconds)
+}
+
+/// The longest texts «Выбрано» can show for a file of `duration` seconds
+/// with frames of `frame`,
+/// with the number of frames and without. All digits are drawn as wide, so
+/// only how many there are and the word's form matter: the last 21 numbers
+/// have every form with the most digits.
+fn longest_chosen(duration: f64, frame: f64) -> (Vec<String>, String) {
+    let with_frames = (0..=20)
+        .map(|k| (duration - f64::from(k) * frame).max(0.0))
+        .map(|s| chosen_text(s, true))
+        .collect();
+    (with_frames, chosen_text(duration, false))
+}
+
+/// Width of «Выбрано …» with the number of frames and without, whatever is
+/// chosen in a file of `duration` seconds.
+fn chosen_widths(ui: &Ui, duration: f64, frame: f64) -> [f32; 2] {
+    let width = |t: &String| widgets::tabular_width(ui, t, theme::font(theme::SIZE_BODY));
+    let (with_frames, bare) = longest_chosen(duration, frame);
+    let bare = width(&bare).ceil();
+    let full = with_frames.iter().map(width).fold(bare, f32::max).ceil();
+    [full, bare]
+}
+
+/// «Выбрано 43,9 с (2633 кадра)», or without the frames.
+fn chosen_text(seconds: f64, frames: bool) -> String {
+    let time = if frames {
+        length_text(seconds)
+    } else {
+        seconds_text(seconds)
+    };
+    tr!("view.selected", time = time)
 }
 
 /// «Проверить обновления»: not asked yet, the request on its way, or its answer.
@@ -539,9 +595,14 @@ struct SizeStatus {
     fit_link: Option<Result<(), String>>,
     /// Bitrate, size and frame rate of "fit to size".
     plan: Option<String>,
+    /// What was lowered for it: «Частота снижена до 30 к/с.»
+    plan_notes: String,
     /// Said under the size: a fragment not even "fit to size" can help.
     warning: Option<String>,
     can_export: bool,
+    /// About the codec, whatever is cut: AV1 that takes long or cannot be
+    /// encoded here. The others come and go with the cut (`warning`).
+    codec_warning: Option<String>,
 }
 
 /// "20", "50", "100": the presets of the limit switch.
@@ -697,6 +758,15 @@ impl CopyReport {
     }
 }
 
+/// Who asked for a copy to the clipboard, so who says that it worked.
+#[derive(Clone, Copy, PartialEq)]
+enum Copy {
+    /// A notice says so.
+    Notice,
+    /// «Копировать» of the finished export's card turns to «Скопировано».
+    Card,
+}
+
 enum ExportMsg {
     Stage(Stage),
     Finished(Result<Done, Failure>),
@@ -755,8 +825,8 @@ pub struct App {
     /// when it appeared.
     notice: Option<(String, bool, Instant)>,
     /// Results of clipboard copies, made off the UI thread.
-    clip_tx: mpsc::Sender<Result<Vec<PathBuf>, String>>,
-    clip_rx: mpsc::Receiver<Result<Vec<PathBuf>, String>>,
+    clip_tx: mpsc::Sender<(Copy, Result<Vec<PathBuf>, String>)>,
+    clip_rx: mpsc::Receiver<(Copy, Result<Vec<PathBuf>, String>)>,
     /// The search over all settings.
     settings_query: String,
     /// A «Сбросить всё» waiting for its yes.
@@ -813,8 +883,13 @@ pub struct App {
     /// The compact window's "Done", with the saved file, when it closes and
     /// whether the file went to the clipboard by itself.
     done_notice: Option<(PathBuf, Instant, bool)>,
-    /// The full window's card about the finished file, until closed.
-    done_view: Option<dialog::DoneView>,
+    /// The full window's card about the finished file, until closed; once
+    /// something is changed, the line under «Экспорт».
+    done_view: Option<outcome::DoneView>,
+    /// The export last started: «Повторить», and what its result says.
+    again: Option<outcome::Again>,
+    /// At the end of the last frame nothing else would have taken Esc.
+    esc_free: bool,
     /// Esc or «Отмена» late in an export: asking whether to stop it.
     cancel_confirm: bool,
     /// A failed export's log file and the end of it, read once.
@@ -856,7 +931,7 @@ pub struct App {
     menu_stale: Option<PathBuf>,
     /// «Проверить обновления».
     update: UpdateCheck,
-    /// Self-update (beta): the download, the confirmation, «Что нового».
+    /// Self-update: the download, the confirmation, «Что нового».
     updater: updater::Updater,
     /// The start-up check (once in three days), until it answers.
     auto_update: Option<mpsc::Receiver<Result<update::Outcome, update::Error>>>,
@@ -874,6 +949,12 @@ pub struct App {
     idle_timer: IdleTimer,
     /// They were let go and nothing has happened since.
     unloaded: bool,
+    /// The window is minimized: only [`eframe::App::logic`] runs.
+    hidden: bool,
+    /// What other launches asked for meanwhile, for when it is back.
+    held: Vec<Command>,
+    /// It was to become the list of files being compressed meanwhile.
+    close_due: bool,
     /// The menu's sizes were edited and the menu is to be rewritten.
     menu_dirty: bool,
     first_frame_traced: bool,
@@ -1027,6 +1108,8 @@ impl App {
             jobs_close_at: None,
             done_notice: None,
             done_view: None,
+            again: None,
+            esc_free: false,
             cancel_confirm: false,
             log_view: None,
             log_open: false,
@@ -1054,8 +1137,11 @@ impl App {
             hwnd: crate::winframe::handle(cc),
             mode_changed: None,
             last_active: Instant::now(),
-            idle_timer: IdleTimer::start(&ctx),
+            idle_timer: IdleTimer::start(&ctx, IDLE_UNLOAD),
             unloaded: false,
+            hidden: false,
+            held: Vec::new(),
+            close_due: false,
             menu_dirty: false,
             first_frame_traced: false,
             checks_hidden: false,
@@ -1280,6 +1366,10 @@ impl App {
             }
             Command::Remux(paths) => self.convert_to_mp4(&paths),
         }
+        self.bring_up(ctx);
+    }
+
+    fn bring_up(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
@@ -1326,7 +1416,7 @@ impl App {
     fn take_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, open_now: bool) {
         let mut paths = paths.into_iter();
         if open_now
-            && matches!(self.export, ExportState::Idle)
+            && self.can_open()
             && self.tools.is_ok()
             && let Some(first) = paths.next()
         {
@@ -1382,8 +1472,17 @@ impl App {
     /// their list stays.
     fn close_window(&mut self, ctx: &egui::Context) {
         self.done_notice = None;
+        if !self.held.is_empty() {
+            // It is coming up for another launch's files.
+            return;
+        }
         if self.mode != Mode::Jobs && self.jobs.needs_window() {
-            self.set_mode(ctx, Mode::Jobs);
+            // A minimized window does not take a new size: once it is back.
+            if self.hidden {
+                self.close_due = true;
+            } else {
+                self.set_mode(ctx, Mode::Jobs);
+            }
         } else {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -1393,6 +1492,13 @@ impl App {
     /// in this run), the window goes on. A file chosen before that is still
     /// being probed is given up, its ffprobe ended.
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if !self.can_open() {
+            // The export's result is about the open file.
+            if matches!(self.export, ExportState::Running { .. }) {
+                self.notice = Some((t("result.wait").into(), true, Instant::now()));
+            }
+            return;
+        }
         let Ok(tools) = &self.tools else { return };
         let requested = Instant::now();
         crate::perf::log(format_args!("open: open_requested {}", path.display()));
@@ -1483,7 +1589,7 @@ impl App {
             self.probed.insert(key, info.clone());
         }
         let result = result.map_err(|e| e.to_string());
-        let (Ok(tools), Ok(info)) = (&self.tools, &result) else {
+        let (Ok(_), Ok(info)) = (&self.tools, &result) else {
             // ffprobe's own words say the most: an unfinished MP4, a codec it
             // does not know.
             let reason = match (&self.tools, &result) {
@@ -1519,9 +1625,10 @@ impl App {
         }
         let duration = info.duration;
         let tracks = vec![TrackSetting::default(); info.audio.len()];
-        self.last_done = None;
         // A file is open: the first-start hint has done its job for this run.
         self.onboarding_hidden = true;
+        self.forget_outcome();
+        let Ok(tools) = &self.tools else { return };
         self.doc = Some(Doc {
             media: Media::new(tools, info, ctx, cache_limit(&self.config), requested),
             tracks,
@@ -2058,8 +2165,9 @@ impl App {
         doc.override_time = None;
     }
 
-    /// Whether a shortcut does something now: in this window, with a file, and
-    /// not while exporting (except closing the compact window, which stops it).
+    /// Whether a shortcut does something now: in this window, with a file. In
+    /// the compact window not while exporting (except closing it, which stops
+    /// the export); in the full one only what needs the export to be over waits.
     fn action_allowed(&self, action: Action) -> bool {
         let idle = matches!(self.export, ExportState::Idle);
         let doc = self.doc.is_some();
@@ -2068,7 +2176,10 @@ impl App {
             _ if self.updater.wants_card() || self.updater.notes_up => false,
             Action::CompactClose => self.mode == Mode::Compact,
             Action::CompactSave => self.mode == Mode::Compact && idle && doc,
-            _ if !idle || self.mode == Mode::Jobs => false,
+            _ if self.mode == Mode::Jobs => false,
+            _ if !idle && self.mode == Mode::Compact => false,
+            Action::Export if !self.can_start_export() => false,
+            Action::OpenFile | Action::PrevFile | Action::NextFile if !self.can_open() => false,
             Action::OpenSettings => self.mode == Mode::Full,
             // Behind the settings window nothing else is pressed.
             _ if self.settings_open => false,
@@ -2218,7 +2329,7 @@ impl App {
                 false,
                 Instant::now(),
             ));
-        } else if matches!(self.export, ExportState::Idle) {
+        } else {
             self.open(ctx, path);
         }
     }
@@ -2332,6 +2443,7 @@ impl App {
     }
 
     fn update_playback(&mut self, ctx: &egui::Context) {
+        let hidden = self.hidden;
         let Some(doc) = &mut self.doc else { return };
         if self.player.is_playing() {
             // The cut or «Цикл» may change while it plays.
@@ -2339,11 +2451,20 @@ impl App {
                 doc.bounds(self.config.loop_playback, self.config.play_selection),
             ));
         }
-        let Some(tick) = self.player.tick(doc.media.info.duration) else {
+        let duration = doc.media.info.duration;
+        let tick = if hidden {
+            self.player.tick_unseen(duration)
+        } else {
+            self.player.tick(duration)
+        };
+        let Some(tick) = tick else {
             doc.auto.pause();
             return;
         };
-        if doc.quality == config::PreviewQuality::Auto
+        if hidden {
+            // Whether pictures would have come in time is not known.
+            doc.auto.pause();
+        } else if doc.quality == config::PreviewQuality::Auto
             && !tick.ended
             && doc.auto.update(tick.late, Instant::now())
         {
@@ -2381,7 +2502,11 @@ impl App {
         }
         let (start, end) = doc.sel;
         if !tick.ended {
-            ctx.request_repaint_after(anim::frame_interval(ctx));
+            ctx.request_repaint_after(if hidden {
+                anim::PROGRESS_EVERY
+            } else {
+                anim::frame_interval(ctx)
+            });
         } else if self.config.loop_playback && end > start {
             // «Цикл», but the next round was not ready (it is decoded ahead,
             // so only when decoding failed): start the cut anew.
@@ -2517,19 +2642,35 @@ impl App {
 
     /// Puts a file on the clipboard in the background; the outcome shows as a notice.
     fn copy_to_clipboard(&self, ctx: &egui::Context, path: PathBuf) {
-        self.copy_files_to_clipboard(ctx, vec![path]);
+        self.copy_files(ctx, vec![path], Copy::Notice);
     }
 
     fn copy_files_to_clipboard(&self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        self.copy_files(ctx, paths, Copy::Notice);
+    }
+
+    /// The finished export's own «Копировать»: the button says that it worked.
+    fn copy_from_card(&self, ctx: &egui::Context, path: PathBuf) {
+        self.copy_files(ctx, vec![path], Copy::Card);
+    }
+
+    fn copy_files(&self, ctx: &egui::Context, paths: Vec<PathBuf>, by: Copy) {
         let (tx, ctx) = (self.clip_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(clipboard::copy_files(&paths).map(|()| paths));
+            let _ = tx.send((by, clipboard::copy_files(&paths).map(|()| paths)));
             ctx.request_repaint();
         });
     }
 
     fn poll_clipboard(&mut self) {
-        while let Ok(result) = self.clip_rx.try_recv() {
+        while let Ok((by, result)) = self.clip_rx.try_recv() {
+            if by == Copy::Card
+                && result.is_ok()
+                && let Some(view) = &mut self.done_view
+            {
+                view.copied_at = Some(Instant::now());
+                continue;
+            }
             self.notice = Some(match result {
                 Ok(paths) if paths.len() == 1 => {
                     let name = paths[0]
@@ -2635,16 +2776,7 @@ impl App {
     /// «+ Добавить папку»: the system's folder picker; a folder already in the
     /// list is not added twice. True when a folder was added.
     pub(super) fn add_export_dir(&mut self) -> bool {
-        let mut dialog = rfd::FileDialog::new().set_title(t("folders.dialog_title"));
-        if let Some(dir) = self
-            .config
-            .usable_export_dir()
-            .or(self.config.open_dir.as_deref())
-            .filter(|d| d.is_dir())
-        {
-            dialog = dialog.set_directory(dir);
-        }
-        let Some(dir) = dialog.pick_folder() else {
+        let Some(dir) = self.pick_export_folder() else {
             return false;
         };
         let added = self.config.add_export_dir(dir.clone());
@@ -2657,6 +2789,20 @@ impl App {
         }
         self.dirs_stale = true;
         added
+    }
+
+    /// The system's folder picker, at the folder exports go to.
+    fn pick_export_folder(&self) -> Option<PathBuf> {
+        let mut dialog = rfd::FileDialog::new().set_title(t("folders.dialog_title"));
+        if let Some(dir) = self
+            .config
+            .usable_export_dir()
+            .or(self.config.open_dir.as_deref())
+            .filter(|d| d.is_dir())
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.pick_folder()
     }
 
     /// Unticks folders that are gone: looked at at once after a change, then
@@ -2755,7 +2901,7 @@ impl App {
     /// file of that name is to be replaced; `None` asks for it first when
     /// «Спрашивать имя перед экспортом» is on, else takes the template.
     pub(super) fn export_named(&mut self, ctx: &egui::Context, named: Option<(String, bool)>) {
-        if !matches!(self.export, ExportState::Idle) || self.doc.is_none() {
+        if !self.can_start_export() || self.doc.is_none() {
             return;
         }
         let Ok(tools) = self.tools.clone() else {
@@ -2796,6 +2942,14 @@ impl App {
             None => (None, false),
         };
         let base = self.planned_name(doc, typed, Some(&dir), container).name;
+        let again = outcome::Again {
+            named: named.clone(),
+            encoder: self.encoder_override,
+            dir: dir.clone(),
+            cut: doc.sel,
+            took: None,
+            key: None,
+        };
         self.player.stop();
         let Some(doc) = &self.doc else { return };
         // For «Скопировать отчёт»: what the export encodes with.
@@ -2834,7 +2988,7 @@ impl App {
             let started = Instant::now();
             let result = export::run(&tools, &job, &token, move |stage| {
                 let _ = progress_tx.send(ExportMsg::Stage(stage));
-                progress_ctx.request_repaint_after(anim::PROGRESS_EVERY);
+                anim::progress_came(&progress_ctx);
             });
             crate::perf::log(format_args!(
                 "export {:?} with {:?}, {:.1} s of video: {:.2} s, {}",
@@ -2847,8 +3001,15 @@ impl App {
             let _ = tx.send(ExportMsg::Finished(result));
             ctx2.request_repaint();
         });
-        self.last_done = None;
+        // Stopped halfway, the line about the file before comes back.
+        match &mut self.done_view {
+            Some(view) => view.fold(),
+            None => self.last_done = None,
+        }
+        self.again = Some(again);
         self.trash_note = None;
+        self.log_view = None;
+        self.cancel_confirm = false;
         let estimate = self
             .time_job()
             .and_then(|j| timing::estimate(&j, &self.config.encode_speeds));
@@ -2859,6 +3020,7 @@ impl App {
             rx,
             thread,
             stage: Stage::Preparing,
+            climb: outcome::Climb::default(),
             file,
             mode: self.encoding_mode(),
             started: Instant::now(),
@@ -2941,6 +3103,7 @@ impl App {
         let ExportState::Running {
             rx,
             stage,
+            climb,
             started,
             estimate,
             ..
@@ -2952,8 +3115,19 @@ impl App {
         let mut finished = None;
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                ExportMsg::Stage(s) => *stage = s,
+                ExportMsg::Stage(s) => {
+                    climb.to(jobs::stage_fraction(&s));
+                    *stage = s;
+                }
                 ExportMsg::Finished(result) => finished = Some(result),
+            }
+        }
+        if finished.is_some() {
+            self.cancel_confirm = false;
+            let key = self.export_key();
+            if let Some(again) = &mut self.again {
+                again.took = Some(started.elapsed().as_secs_f64());
+                again.key = key;
             }
         }
         match finished {
@@ -2974,7 +3148,10 @@ impl App {
                     self.time_line = TimeLine::default();
                 }
                 self.tell_finished(ctx, std::slice::from_ref(&done.path), None);
-                if let Some(warning) = &done.warning {
+                // The full window's card says it itself.
+                if let Some(warning) = &done.warning
+                    && self.mode != Mode::Full
+                {
                     self.notice = Some((warning.clone(), false, Instant::now()));
                 }
                 // Only the finished file, under its final name.
@@ -2982,7 +3159,7 @@ impl App {
                     self.copy_to_clipboard(ctx, done.path.clone());
                 }
                 let saved = done.path.clone();
-                self.copy_report = CopyReport::of(&done.copies);
+                let report = CopyReport::of(&done.copies);
                 // «Убрать исходник в корзину»: only when every folder has the
                 // file, it is as long as asked for, and it is not the source.
                 if let Some(source) = self.doc.as_ref().map(|d| d.media.info.path.clone()) {
@@ -2998,7 +3175,7 @@ impl App {
                         enabled: self.config.trash_source_after_export,
                         source: &source,
                         results: &results,
-                        all_folders: self.copy_report.is_none(),
+                        all_folders: report.is_none(),
                         duration_ok: done.warning.is_none(),
                         made_lately: &made_lately,
                     };
@@ -3007,9 +3184,18 @@ impl App {
                     }
                     self.dispose_source(check, dialog::TrashFrom::Export);
                 }
-                // A failed folder has its own card; the compact window has «Готово».
-                if self.mode == Mode::Full && self.copy_report.is_none() {
-                    self.done_view = Some(dialog::DoneView::of(&done, &self.config));
+                if self.mode == Mode::Full {
+                    let mut view = outcome::DoneView::of(&done, &self.config, self.again.as_ref());
+                    // The question about the source is asked in the card too.
+                    view.ask = self
+                        .trash_asks
+                        .iter()
+                        .position(|a| a.from == dialog::TrashFrom::Export)
+                        .and_then(|k| self.trash_asks.remove(k));
+                    self.done_view = Some(view);
+                } else {
+                    // A failed folder has its own card, else there is «Готово».
+                    self.copy_report = report;
                 }
                 self.last_done = Some(done);
                 self.export = ExportState::Idle;
@@ -3143,7 +3329,7 @@ impl App {
     /// The taskbar button shows how far the export or the compressing is.
     fn taskbar_upkeep(&mut self, ctx: &egui::Context) {
         let progress = match &self.export {
-            ExportState::Running { stage, .. } => Some(jobs::stage_fraction(stage)),
+            ExportState::Running { climb, .. } => Some(climb.shown),
             _ => self.jobs.progress(),
         };
         self.taskbar
@@ -3166,7 +3352,6 @@ impl App {
         if let Some(dragged) = egui::DragAndDrop::take_payload::<DraggedVideo>(ctx)
             && outside
             && self.tools.is_ok()
-            && matches!(self.export, ExportState::Idle)
         {
             self.open(ctx, dragged.0.clone());
         }
@@ -3267,9 +3452,7 @@ impl App {
                 jobs::Action::OpenPrecise(path) => {
                     self.set_mode(ctx, Mode::Full);
                     self.set_export_mode(ExportMode::Precise);
-                    if matches!(self.export, ExportState::Idle) {
-                        self.open(ctx, path);
-                    }
+                    self.open(ctx, path);
                 }
                 jobs::Action::Dismiss => {
                     if self.mode == Mode::Jobs {
@@ -3434,6 +3617,10 @@ impl App {
             && self.jobs.needs_window()
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if self.hidden {
+                // Closed from the taskbar: the list comes up, to say why.
+                self.bring_up(ctx);
+            }
             self.close_window(ctx);
         }
     }
@@ -3514,20 +3701,16 @@ impl App {
     /// view keeps them, so that Play starts at once. Once it is back, they
     /// are made again: playback is prepared in the background before Play.
     fn unload_when_idle(&mut self, ctx: &egui::Context) {
-        let input = ctx.input(|i| {
-            !i.events.is_empty()
-                || i.pointer.is_moving()
-                || i.pointer.any_down()
-                || !i.raw.hovered_files.is_empty()
-                || i.viewport().minimized != Some(true)
-        });
+        // A minimized window gets no input: egui still has the events of the
+        // last frame shown, which say nothing.
+        let input = ctx.input(|i| i.viewport().minimized != Some(true));
         let working = self.player.is_playing()
             || matches!(self.export, ExportState::Running { .. })
             || self.jobs.busy()
             || self.doc.as_ref().is_some_and(|d| d.reverse.is_some());
         if input || working {
             self.last_active = Instant::now();
-            self.idle_timer.active(self.last_active, self.unloaded);
+            self.idle_timer.active(self.last_active);
             if self.unloaded {
                 // Back: playback is prepared again from the next frame, in the background.
                 self.unloaded = false;
@@ -3550,6 +3733,54 @@ impl App {
             doc.media.thumbs.unload();
         }
         self.list_thumbs.forget();
+    }
+
+    /// The window was just minimized: from now on only what must not wait
+    /// for it goes on (see [`eframe::App::logic`]).
+    fn hide(&mut self) {
+        trace!("ui: minimized");
+        self.hidden = true;
+        // Time without a frame counts from here, not from the last input.
+        self.last_active = Instant::now();
+        self.idle_timer.active(self.last_active);
+        // Playing backward shows pictures only: nobody sees them.
+        if self.shuttle.is_some_and(|s| !s.forward) {
+            self.stop_shuttle();
+        }
+    }
+
+    /// The window is back: what waited for it.
+    fn unhide(&mut self, ctx: &egui::Context) {
+        trace!("ui: back from minimized");
+        self.hidden = false;
+        // What was said meanwhile is there to read.
+        if let Some((_, _, since)) = &mut self.notice {
+            *since = Instant::now();
+        }
+        if std::mem::take(&mut self.close_due) {
+            self.close_window(ctx);
+        }
+        for command in std::mem::take(&mut self.held) {
+            self.handle_command(ctx, command);
+        }
+    }
+
+    /// Minimized: closes the window when it was to close by itself, as it
+    /// does in view.
+    fn close_hidden(&mut self, ctx: &egui::Context) {
+        if let Some((_, until, _)) = &self.done_notice {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.close_window(ctx);
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+        // The files it stayed for are done; a failed one waits to be read.
+        if self.close_due && !self.jobs.needs_window() && !self.jobs.any_failed() {
+            self.close_due = false;
+            self.close_window(ctx);
+        }
     }
 
     /// Keeps where the window is, for the next start: in the full and the
@@ -3861,6 +4092,34 @@ impl eframe::App for App {
         theme::BG.to_normalized_gamma_f32()
     }
 
+    /// eframe calls this before every [`Self::ui`], and alone while the
+    /// window is minimized: `ui` does not run then. In view everything is
+    /// done there, in its order; here is what must not wait for the window:
+    /// a finished export, the files being compressed, the taskbar button,
+    /// another launch, closing, the end of playback, letting go of memory.
+    /// Nothing may be drawn, and of the input only the window's state is new.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !anim::unseen(ctx) {
+            return;
+        }
+        if !self.hidden {
+            self.hide();
+        }
+        while let Ok(command) = self.inbox.try_recv() {
+            self.held.push(command);
+            self.bring_up(ctx);
+        }
+        self.poll_export(ctx);
+        self.poll_clipboard();
+        self.poll_jobs(ctx);
+        self.taskbar_upkeep(ctx);
+        self.handle_close_request(ctx);
+        self.close_hidden(ctx);
+        self.update_playback(ctx);
+        self.unload_when_idle(ctx);
+        self.save_config(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.zoom_applied != Some(self.config.ui_scale) {
@@ -3882,6 +4141,9 @@ impl eframe::App for App {
             ctx.request_repaint();
         } else {
             self.player.open_audio();
+        }
+        if self.hidden {
+            self.unhide(&ctx);
         }
         while let Ok(command) = self.inbox.try_recv() {
             self.handle_command(&ctx, command);
@@ -3953,7 +4215,9 @@ impl eframe::App for App {
                 self.menu_prompt(ui);
                 self.full(ui);
                 self.drop_dragged_row(&ctx);
-                self.export_dialogs(&ctx);
+                self.outcome_escape(&ctx);
+                self.outcome_upkeep(&ctx);
+                self.full_dialogs(&ctx);
                 self.info_window(&ctx);
                 self.jobs_window(&ctx);
                 self.settings_window(&ctx);
@@ -3967,6 +4231,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.card_up = card_shown;
+        self.esc_free = self.nothing_takes_esc(&ctx);
         // A panic in a background thread: the window lives on; say so once.
         self.poll_auto_update(&ctx);
         self.update_upkeep(&ctx);
@@ -4038,6 +4303,164 @@ fn cache_limit(config: &Config) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uitest::Screen;
+
+    fn screen() -> Screen {
+        let mut s = Screen::new(egui::vec2(1600.0, 900.0), Config::default());
+        s.open_video();
+        s
+    }
+
+    fn picture() -> Picture {
+        Picture {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        }
+    }
+
+    /// An export under way; what is sent comes from its thread.
+    fn exporting(s: &mut Screen) -> mpsc::Sender<ExportMsg> {
+        let (tx, rx) = mpsc::channel();
+        s.app.export = ExportState::Running {
+            cancel: CancelToken::new(),
+            rx,
+            thread: std::thread::spawn(|| {}),
+            stage: Stage::Preparing,
+            climb: outcome::Climb::default(),
+            file: String::new(),
+            mode: ExportMode::Fast,
+            started: Instant::now(),
+            estimate: None,
+        };
+        tx
+    }
+
+    #[test]
+    fn a_minimized_window_lets_go_of_its_memory() {
+        let mut s = screen();
+        // The last frame in view had input: egui keeps it while minimized.
+        s.point(egui::pos2(300.0, 300.0), false);
+        std::thread::sleep(IDLE_UNLOAD);
+        let doc = s.app.doc.as_mut().unwrap();
+        doc.pictures.push_back((0, Seek::Exact, picture()));
+        // However long nothing was done before, the time counts from here.
+        s.minimized(&[]);
+        assert!(!s.app.unloaded);
+        std::thread::sleep(IDLE_UNLOAD);
+        s.minimized(&[]);
+        assert!(s.app.unloaded);
+        assert!(s.app.doc.as_ref().unwrap().pictures.is_empty());
+        // Back: everything as before.
+        s.draw();
+        assert!(!s.app.unloaded && !s.app.hidden);
+    }
+
+    #[test]
+    fn a_minimized_window_that_works_keeps_its_memory() {
+        let mut s = screen();
+        let _export = exporting(&mut s);
+        s.minimized(&[]);
+        std::thread::sleep(IDLE_UNLOAD);
+        s.minimized(&[]);
+        assert!(!s.app.unloaded);
+    }
+
+    #[test]
+    fn an_export_ends_while_the_window_is_minimized() {
+        let mut s = screen();
+        let tx = exporting(&mut s);
+        s.minimized(&[]);
+        assert!(matches!(s.app.export, ExportState::Running { .. }));
+        let done = Done {
+            path: "no such folder/made.mp4".into(),
+            start: 0.0,
+            encoder: None,
+            fell_back: false,
+            failed_encoder: None,
+            log: PathBuf::new(),
+            fit: None,
+            copies: Vec::new(),
+            warning: Some("shorter".into()),
+        };
+        tx.send(ExportMsg::Finished(Ok(done))).unwrap();
+        s.minimized(&[]);
+        assert!(matches!(s.app.export, ExportState::Idle));
+        assert!(s.app.last_done.is_some());
+        // Its warning is there to read whenever the window comes back.
+        s.draw();
+        let view = s.app.done_view.as_ref().unwrap();
+        assert_eq!(view.warning.as_deref(), Some("shorter"));
+        assert_eq!(s.app.face(), outcome::Face::Done);
+    }
+
+    #[test]
+    fn another_launch_brings_a_minimized_window_up() {
+        let mut s = screen();
+        assert!(
+            !s.minimized(&[])
+                .contains(&ViewportCommand::Minimized(false))
+        );
+        s.commands
+            .send(Command::Quick(vec!["a.mp4".into()]))
+            .unwrap();
+        let sent = s.minimized(&[]);
+        assert!(sent.contains(&ViewportCommand::Minimized(false)));
+        assert!(sent.contains(&ViewportCommand::Focus));
+        assert!(s.app.opening.is_none(), "opened once it is up");
+        s.pass(Vec::new());
+        assert!(s.app.held.is_empty());
+        assert!(s.app.opening.is_some());
+    }
+
+    #[test]
+    fn closing_a_minimized_window_keeps_the_files_being_compressed() {
+        let close = [egui::ViewportEvent::Close];
+        let mut s = screen();
+        assert!(!s.minimized(&close).contains(&ViewportCommand::CancelClose));
+
+        let mut s = screen();
+        s.app.jobs.add(&["no such folder/big.mp4".into()], 8.0);
+        let sent = s.minimized(&close);
+        assert!(sent.contains(&ViewportCommand::CancelClose));
+        assert!(sent.contains(&ViewportCommand::Minimized(false)));
+        assert_eq!(s.app.mode, Mode::Full, "a new size only once it is up");
+        s.pass(Vec::new());
+        assert_eq!(s.app.mode, Mode::Jobs);
+    }
+
+    #[test]
+    fn the_compact_window_closes_by_itself_while_minimized() {
+        let mut s = screen();
+        s.app.done_notice = Some(("made.mp4".into(), Instant::now(), false));
+        assert!(s.minimized(&[]).contains(&ViewportCommand::Close));
+    }
+
+    #[test]
+    fn the_idle_timer_wakes_the_window_after_every_use() {
+        let ctx = egui::Context::default();
+        let (tx, woken) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = tx.send(Instant::now());
+        });
+        let after = std::time::Duration::from_millis(60);
+        let timer = IdleTimer::start(&ctx, after);
+        let long = std::time::Duration::from_secs(10);
+        for _ in 0..3 {
+            let used = Instant::now();
+            timer.active(used);
+            let at = woken.recv_timeout(long).expect("woken");
+            assert!(at.duration_since(used) >= after);
+            // Once only, until it is used again.
+            assert!(woken.recv_timeout(after * 3).is_err());
+            // egui tells of a new wish only after a frame, and asks for one
+            // more frame itself after each.
+            for _ in 0..2 {
+                let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+            }
+            while woken.try_recv().is_ok() {}
+        }
+    }
 
     #[test]
     fn play_starts_in_the_cut() {

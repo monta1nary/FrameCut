@@ -1207,12 +1207,22 @@ impl Player {
     }
 
     pub fn tick(&mut self, duration: f64) -> Option<Tick> {
-        let tick = self.advance(duration);
+        let tick = self.advance(duration, true);
         self.note_play(tick.as_ref().is_some_and(|t| t.picture.is_some()));
         tick
     }
 
-    fn advance(&mut self, duration: f64) -> Option<Tick> {
+    /// [`Self::tick`] of a window nobody sees: the sound goes on, stops and
+    /// goes round as ever, the pictures stay in the queue, so their ffmpeg
+    /// waits instead of decoding for nothing. Back in view, [`Self::tick`]
+    /// finds the picture far behind and decodes on from where the sound is.
+    pub fn tick_unseen(&mut self, duration: f64) -> Option<Tick> {
+        let tick = self.advance(duration, false);
+        self.note_play(false);
+        tick
+    }
+
+    fn advance(&mut self, duration: f64, seen: bool) -> Option<Tick> {
         self.follow_wrap();
         let wrapped = std::mem::take(&mut self.went_round);
         let until = self.bounds.map_or(duration, |b| b.until.min(duration));
@@ -1279,6 +1289,22 @@ impl Player {
         let session = self.session.as_mut()?;
         let position = position.min(until);
 
+        if !seen {
+            session.late_since.get_or_insert_with(Instant::now);
+            // How far the pictures are is not known; the clock stands still
+            // once the sound is over, so that is the end as well.
+            let (audio_done, cut_heard) = sound_over(session, audio);
+            let audio_done = session.has_audio && audio_done;
+            return Some(Tick {
+                position,
+                picture: None,
+                picture_at: position,
+                ended: !looping && (position >= until || cut_heard || audio_done),
+                wrapped,
+                late: false,
+            });
+        }
+
         // Nothing past the end of the cut is shown.
         let mut picture = None;
         let mut picture_at = position;
@@ -1343,19 +1369,7 @@ impl Player {
             session.late_since = None;
         }
 
-        let (audio_done, cut_heard) = match (session.has_audio, audio) {
-            (true, Some(a)) => {
-                let st = lock(&a.state);
-                let done = st.decoder_done && st.queue.len() < st.tracks * 2;
-                // All of the cut handed over, and out of the speakers by now.
-                let heard = st.limit.is_some_and(|l| st.played >= l)
-                    && st
-                        .last_sound
-                        .is_none_or(|t| Instant::now() >= t + Duration::from_secs_f64(st.latency));
-                (done, heard)
-            }
-            _ => (true, false),
-        };
+        let (audio_done, cut_heard) = sound_over(session, audio);
         let video_done = session.video_done && session.next.is_none();
         // With the next round waiting the callback goes on by itself.
         let ended = !looping && (position >= until || cut_heard || (video_done && audio_done));
@@ -1368,6 +1382,22 @@ impl Player {
             late,
         })
     }
+}
+
+/// Whether the session's sound is played to its end (always, when it has
+/// none), and whether all of the cut's was heard.
+fn sound_over(session: &Session, audio: Option<&AudioOutput>) -> (bool, bool) {
+    let Some(audio) = audio.filter(|_| session.has_audio) else {
+        return (true, false);
+    };
+    let st = lock(&audio.state);
+    let done = st.decoder_done && st.queue.len() < st.tracks * 2;
+    // All of the cut handed over, and out of the speakers by now.
+    let heard = st.limit.is_some_and(|l| st.played >= l)
+        && st
+            .last_sound
+            .is_none_or(|t| Instant::now() >= t + Duration::from_secs_f64(st.latency));
+    (done, heard)
 }
 
 /// A session's pictures: one ffmpeg from `start` on, into `frames`.
@@ -1783,6 +1813,112 @@ mod tests {
         // While playing or dragging it is reset: the next rest waits again.
         settle.reset();
         assert_eq!(settle.left(6.0, at(5000)), SETTLE);
+    }
+
+    /// A video of `seconds` without sound, and an output for it.
+    fn silent(path: &std::path::Path, seconds: u32) -> (Arc<MediaInfo>, Out) {
+        let json = format!(
+            r#"{{"streams":[{{"index":0,"codec_type":"video","codec_name":"h264","width":64,
+            "height":36,"avg_frame_rate":"25/1","r_frame_rate":"25/1"}}],
+            "format":{{"duration":"{seconds}"}}}}"#
+        );
+        let info = framecut_core::probe::parse(json.as_bytes(), path).unwrap();
+        let out = Out {
+            size: (64, 36),
+            scaler: framecut_core::decode::Scaler::FastBilinear,
+        };
+        (Arc::new(info), out)
+    }
+
+    /// A player that does not open the sound device.
+    fn mute() -> Player {
+        let mut player = Player::new();
+        player.audio_tried = true;
+        player
+    }
+
+    #[test]
+    fn unseen_playback_leaves_the_pictures_and_still_ends_or_goes_round() {
+        let tools = FfTools {
+            ffmpeg: "no-such-ffmpeg".into(),
+            ffprobe: "no-such-ffprobe".into(),
+        };
+        let (info, out) = silent(std::path::Path::new("no-such.mp4"), 10);
+        for again in [None, Some(0.0)] {
+            let mut player = mute();
+            let bounds = Bounds { until: 0.3, again };
+            player.play(&tools, &info, 0.0, out, &[], Some(bounds));
+            // Pictures decoded ahead, as if its ffmpeg were there.
+            let queue = FrameQueue::new(8, 25.0);
+            for k in 0..8 {
+                assert!(queue.push((k as f64 / 25.0, picture())));
+            }
+            let session = player.session.as_mut().unwrap();
+            session.frames = queue.clone();
+            session.video_done = false;
+            let started = Instant::now();
+            let tick = player.tick_unseen(info.duration).unwrap();
+            assert!(!tick.ended && !tick.wrapped);
+            let last = loop {
+                std::thread::sleep(Duration::from_millis(20));
+                let tick = player.tick_unseen(info.duration).unwrap();
+                assert!(tick.picture.is_none() && !tick.late);
+                if tick.ended || tick.wrapped {
+                    break tick;
+                }
+                assert_eq!(queue.len(), 7, "one taken to start with, no more");
+                assert!(started.elapsed() < Duration::from_secs(5));
+            };
+            assert!(started.elapsed() >= Duration::from_millis(280));
+            assert_eq!(
+                (last.ended, last.wrapped),
+                (again.is_none(), again.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn the_picture_catches_up_once_it_is_seen_again() {
+        let Ok(tools) = FfTools::locate() else {
+            eprintln!("ffmpeg/ffprobe not found, skipping");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("silent.mp4");
+        let mut make = framecut_core::process::command(
+            &tools.ffmpeg,
+            framecut_core::process::Priority::Normal,
+        );
+        make.args(["-v", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc=size=64x36:rate=25:duration=20", "-c:v", "libx264"])
+            .args(["-pix_fmt", "yuv420p", "-g", "25"])
+            .arg(&path);
+        assert!(make.status().unwrap().success());
+        let (info, out) = silent(&path, 20);
+        let mut player = mute();
+        player.play(&tools, &info, 0.0, out, &[], None);
+        let watch = |player: &mut Player, seen: bool, until: &dyn Fn(&Tick) -> bool| {
+            let started = Instant::now();
+            loop {
+                let tick = if seen {
+                    player.tick(info.duration)
+                } else {
+                    player.tick_unseen(info.duration)
+                }
+                .unwrap();
+                if until(&tick) {
+                    return tick;
+                }
+                assert!(started.elapsed() < Duration::from_secs(12));
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        watch(&mut player, true, &|t| t.picture.is_some());
+        // Longer than the pictures decoded ahead last.
+        watch(&mut player, false, &|t| t.position > 3.0);
+        watch(&mut player, true, &|t| {
+            t.picture.is_some() && t.position - t.picture_at < LATE
+        });
     }
 
     #[test]

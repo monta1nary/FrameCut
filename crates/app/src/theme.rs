@@ -168,12 +168,13 @@ pub fn hover(c: Color32) -> Color32 {
 }
 // --- Corner radii: one system.
 
-/// Buttons, tracks, the thumbnail strip, selected rows, the limit switch.
+/// Every button, whatever its kind and state; the lists and fields egui
+/// draws beside them.
+pub const R_BUTTON: u8 = 6;
+/// Tracks, the thumbnail strip, selected rows, the limit switch.
 pub const R: u8 = 6;
 /// The preview card.
 pub const R_CARD: u8 = 8;
-/// The picture inside the card.
-pub const R_FRAME: u8 = 5;
 /// Checkboxes.
 pub const R_CHECK: u8 = 3;
 /// Inner cell of the limit switch; audio rows of the compact window.
@@ -359,7 +360,7 @@ fn widget(bg: Color32, fg: Color32) -> WidgetVisuals {
         bg_fill: bg,
         weak_bg_fill: bg,
         bg_stroke: Stroke::NONE,
-        corner_radius: CornerRadius::same(R),
+        corner_radius: CornerRadius::same(R_BUTTON),
         fg_stroke: Stroke::new(1.0, fg),
         expansion: 0.0,
     }
@@ -475,12 +476,21 @@ pub const ANIM_RISE: f32 = 8.0;
 /// A block that opens («Подробности», the compressing list, a card of the
 /// export panel) grows to its height.
 pub const ANIM_REVEAL_MS: f32 = 160.0;
-/// A progress bar follows the work this far behind, at most.
-pub const ANIM_PROGRESS_MS: f32 = 180.0;
 /// A thumbnail shows over its placeholder.
 pub const ANIM_THUMB_MS: f32 = 150.0;
 /// The middle of the window when a file opens over the empty state.
 pub const ANIM_VIEW_MS: f32 = 120.0;
+/// «Экспорт» turns into the progress bar in its place.
+pub const ANIM_SWAP_MS: f32 = 120.0;
+/// The card of a finished export opens to its height...
+pub const ANIM_OPEN_MS: f32 = 180.0;
+/// ...and closes, the button coming back.
+pub const ANIM_BACK_MS: f32 = 140.0;
+/// Its lines come one after another this far apart, each in this long.
+pub const ANIM_STEP_MS: f32 = 40.0;
+pub const ANIM_ITEM_MS: f32 = 140.0;
+/// Its tick is drawn.
+pub const ANIM_TICK_MS: f32 = 300.0;
 /// egui's own fades (tooltips, menus, drop-down lists).
 pub const ANIM_EGUI_S: f32 = 0.08;
 /// The curve of every transition: fast at first, slowing to a stop.

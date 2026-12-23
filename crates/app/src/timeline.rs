@@ -1010,7 +1010,7 @@ fn wave_switch(
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::R), theme::CONTROL);
+            .rect_filled(rect, CornerRadius::same(theme::R_BUTTON), theme::CONTROL);
     }
     ui.painter().text(
         rect.center(),
@@ -1019,7 +1019,7 @@ fn wave_switch(
         theme::font(theme::MIN_TEXT),
         color,
     );
-    widgets::focus_ring(ui, &response, rect, theme::R);
+    widgets::focus_ring(ui, &response, rect, theme::R_BUTTON);
     response.on_hover_text(hint)
 }
 

@@ -163,12 +163,13 @@ impl App {
                     if !status.is_empty() {
                         widgets::text(ui, &status, theme::font(theme::SIZE_CAPTION), MUTED);
                     }
-                    widgets::tabular_text(
-                        ui,
-                        tr!("view.selected", time = length_text(doc.sel.1 - doc.sel.0)),
-                        theme::font(theme::SIZE_BODY),
-                        MUTED,
-                    );
+                    // Short of room, without the number of frames: for every
+                    // cut of this file alike.
+                    let info = &doc.media.info;
+                    let [full, _] = chosen_widths(ui, info.duration, info.video.frame_duration());
+                    let frames = full <= ui.available_width();
+                    let text = chosen_text(doc.sel.1 - doc.sel.0, frames);
+                    widgets::tabular_text(ui, text, theme::font(theme::SIZE_BODY), MUTED);
                 }
             });
         });

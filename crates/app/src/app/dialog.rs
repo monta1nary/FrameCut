@@ -1,47 +1,17 @@
-//! The dialogs of an export: its progress, the finished file, a failure, the
-//! folders a copy could not reach; and «Готово» of the compact window. One
-//! card over the dimmed window, changing in place from one state to the next.
+//! The dialogs of an export in the compact window: its progress, a failure,
+//! the folders a copy could not reach, «Готово». One card over the dimmed
+//! window, changing in place from one state to the next. The full window
+//! shows all that in its export panel instead (outcome.rs); in both, the
+//! name asked before an export and what becomes of a converted file's source.
 
 use eframe::egui::{
     Align, Align2, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Sense, Stroke, pos2, vec2,
 };
 
+use super::outcome::DoneView;
 use super::*;
 use crate::icons::{self, Icon};
 use crate::theme::DIM;
-
-/// What the finished-export card shows.
-pub(super) struct DoneView {
-    pub path: PathBuf,
-    /// Bytes of the file, if it could be read.
-    pub size: Option<u64>,
-    /// The limit it is measured against, bytes.
-    pub limit: Option<u64>,
-    /// Put on the clipboard by itself (the setting is on): «Скопировано в
-    /// буфер». Taken back if copying fails.
-    pub copied: bool,
-}
-
-impl DoneView {
-    pub fn of(done: &Done, config: &Config) -> Self {
-        let size = done
-            .fit
-            .map(|f| f.size)
-            .or_else(|| std::fs::metadata(&done.path).ok().map(|m| m.len()));
-        let limit = match done.fit {
-            Some(f) => Some(f.plan.limit_bytes),
-            None => config
-                .show_size_limit
-                .then_some((config.size_limit_mb * sizefit::MB) as u64),
-        };
-        Self {
-            path: done.path.clone(),
-            size,
-            limit,
-            copied: config.auto_copy_to_clipboard,
-        }
-    }
-}
 
 /// Where a source waiting for the Recycle Bin came from: its result says
 /// what became of it.
@@ -134,7 +104,7 @@ pub(super) fn title(ui: &mut Ui, text: &str) {
 }
 
 /// A file name in one line, cut at the end, the whole path on hover.
-fn file_line(ui: &mut Ui, name: &str, full: &str, width: f32) {
+pub(super) fn file_line(ui: &mut Ui, name: &str, full: &str, width: f32) {
     let font = theme::font(theme::SIZE_BODY);
     let shown = widgets::fit_end(ui, name, &font, width);
     widgets::text(ui, shown, font, MUTED).on_hover_text(full);
@@ -144,7 +114,7 @@ fn file_line(ui: &mut Ui, name: &str, full: &str, width: f32) {
 pub(super) fn buttons<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add_space(8.0);
     ui.allocate_ui_with_layout(
-        vec2(width, 36.0),
+        vec2(width, widgets::BUTTON_H),
         Layout::right_to_left(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -154,15 +124,20 @@ pub(super) fn buttons<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R
     .inner
 }
 
-/// The main button of a dialog: white, 36 high, as wide as its text needs.
+/// The main button of a dialog: white, as wide as its text needs.
 pub(super) fn main_button(ui: &mut Ui, label: &str) -> egui::Response {
+    main_button_if(ui, label, true)
+}
+
+/// [`main_button`], off unless `enabled`.
+pub(super) fn main_button_if(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
     let w = ui
         .painter()
         .layout_no_wrap(label.to_string(), theme::semibold(theme::SIZE_BUTTON), TEXT)
         .size()
         .x
         + 40.0;
-    widgets::primary_button(ui, label, vec2(w, 36.0), true)
+    widgets::primary_button(ui, label, vec2(w, widgets::BUTTON_H), enabled)
 }
 
 /// A round badge with an icon: green with a tick for success, neutral with
@@ -217,10 +192,31 @@ fn left_text(seconds: f64) -> String {
     }
 }
 
+/// Seconds left of an encoding, by its progress and `guess` (see
+/// [`stage_text`]); `None` while nothing tells it.
+pub(super) fn left_seconds(stage: &Stage, guess: Option<(f64, f64)>) -> Option<f64> {
+    let Stage::Encoding {
+        fraction,
+        remaining,
+        pass,
+    } = stage
+    else {
+        return None;
+    };
+    match (*remaining, guess) {
+        (Some(r), _) if *fraction >= 0.3 => Some(r),
+        (r, Some((length, gone))) if *pass == Pass::Only => {
+            framecut_core::timing::remaining(Some(length), gone, *fraction).or(r)
+        }
+        (None, Some((length, gone))) => framecut_core::timing::remaining(Some(length), gone, 0.0),
+        (r, _) => r,
+    }
+}
+
 /// The share done and what is going on, as the card says them. `guess`:
 /// the estimated length of the export and the time gone, for the time left
 /// before the progress can tell it.
-fn stage_text(
+pub(super) fn stage_text(
     stage: &Stage,
     mode: ExportMode,
     guess: Option<(f64, f64)>,
@@ -234,11 +230,7 @@ fn stage_text(
             };
             (None, text.into(), None)
         }
-        Stage::Encoding {
-            fraction,
-            remaining,
-            pass,
-        } => {
+        Stage::Encoding { fraction, pass, .. } => {
             let text = match pass {
                 Pass::Only if mode == ExportMode::Fast => t("stage.writing").to_string(),
                 Pass::Only => t("stage.encoding").to_string(),
@@ -246,17 +238,7 @@ fn stage_text(
                 Pass::Second => t("stage.pass2").to_string(),
                 Pass::Retry(n) => tr!("stage.retry", n = n, of = export::MAX_REENCODES),
             };
-            let remaining = match (*remaining, guess) {
-                (Some(r), _) if *fraction >= 0.3 => Some(r),
-                (r, Some((length, gone))) if *pass == Pass::Only => {
-                    framecut_core::timing::remaining(Some(length), gone, *fraction).or(r)
-                }
-                (None, Some((length, gone))) => {
-                    framecut_core::timing::remaining(Some(length), gone, 0.0)
-                }
-                (r, _) => r,
-            };
-            let left = Some(match remaining {
+            let left = Some(match left_seconds(stage, guess) {
                 Some(r) => tr!("stage.left", time = left_text(r)),
                 None => t("stage.estimating").to_string(),
             });
@@ -280,10 +262,10 @@ fn stage_text(
 }
 
 impl App {
-    /// Whether a dialog card is up: the export, its result, or «Готово».
+    /// Whether a dialog card is up. The full window has the export and its
+    /// result in the panel, not in a card.
     pub(super) fn wants_card(&self) -> bool {
-        !matches!(self.export, ExportState::Idle)
-            || self.done_view.is_some()
+        (self.mode != Mode::Full && !matches!(self.export, ExportState::Idle))
             || self.copy_report.is_some()
             || self.done_notice.is_some()
             || !self.trash_asks.is_empty()
@@ -518,6 +500,22 @@ impl App {
         }
     }
 
+    /// The dialogs left to the full window: the name before an export, and
+    /// the source of a conversion.
+    pub(super) fn full_dialogs(&mut self, ctx: &egui::Context) {
+        if matches!(self.export, ExportState::Running { .. }) {
+            return;
+        }
+        if self.name_ask.is_some() {
+            self.name_dialog(ctx);
+        } else if !self.trash_asks.is_empty() {
+            self.trash_dialog(ctx);
+        } else {
+            // Of an export made in the compact window.
+            self.copy_report_ui(ctx);
+        }
+    }
+
     pub(super) fn export_dialogs(&mut self, ctx: &egui::Context) {
         let mut cancel = false;
         let mut close_failure = false;
@@ -534,9 +532,7 @@ impl App {
             ExportState::Idle => {
                 confirm = false;
                 // The question about the source first; the result after it.
-                if self.trash_asks.is_empty() {
-                    self.export_done_ui(ctx);
-                } else {
+                if !self.trash_asks.is_empty() {
                     self.trash_dialog(ctx);
                     return;
                 }
@@ -750,49 +746,8 @@ impl App {
         if close_failure {
             self.export = ExportState::Idle;
         }
-        if let Some(keep) = keep_oversized
-            && let ExportState::Failed(failure) =
-                std::mem::replace(&mut self.export, ExportState::Idle)
-            && let Some(o) = failure.oversized
-        {
-            if keep {
-                match export::keep_oversized(&o) {
-                    Ok((path, copies)) => {
-                        if self.config.auto_copy_to_clipboard {
-                            self.copy_to_clipboard(ctx, path.clone());
-                        }
-                        self.copy_report = CopyReport::of(&copies);
-                        if self.mode == Mode::Full && self.copy_report.is_none() {
-                            let size = std::fs::metadata(&path).ok().map(|m| m.len());
-                            let copied = self.config.auto_copy_to_clipboard;
-                            self.done_view = Some(DoneView {
-                                path: path.clone(),
-                                size,
-                                limit: Some(o.limit_bytes),
-                                copied,
-                            });
-                        }
-                        self.last_done = Some(Done {
-                            path,
-                            start: self.doc.as_ref().map_or(0.0, |d| d.sel.0),
-                            encoder: Some(Encoder::Cpu),
-                            fell_back: false,
-                            failed_encoder: None,
-                            log: failure.log.unwrap_or_default(),
-                            fit: None,
-                            copies,
-                            warning: None,
-                        });
-                    }
-                    Err(message) => self.notice = Some((message, false, Instant::now())),
-                }
-            } else if !export::discard_oversized(&o) {
-                self.notice = Some((
-                    tr!("export.delete_by_hand", path = o.tmp.display()),
-                    false,
-                    Instant::now(),
-                ));
-            }
+        if let Some(keep) = keep_oversized {
+            self.settle_oversized(ctx, keep);
         }
         if let Some(log) = open_log {
             let _ = process::open_with_default_app(&log);
@@ -803,64 +758,49 @@ impl App {
         self.copy_report_ui(ctx);
     }
 
-    /// The finished file in the full window: a tick, its size, and what to do with it.
-    fn export_done_ui(&mut self, ctx: &egui::Context) {
-        let Some(view) = &self.done_view else { return };
-        let path = view.path.clone();
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let size = match (view.size, view.limit) {
-            (Some(s), Some(l)) => Some(tr!(
-                "done.size_of",
-                size = size_text(s),
-                limit = size_text(l)
-            )),
-            (Some(s), None) => Some(size_text(s)),
-            _ => None,
+    /// A result over the limit: kept under its name (in every folder) or
+    /// deleted.
+    pub(super) fn settle_oversized(&mut self, ctx: &egui::Context, keep: bool) {
+        let ExportState::Failed(failure) = std::mem::replace(&mut self.export, ExportState::Idle)
+        else {
+            return;
         };
-        let copied = view.copied;
-        let note = self.trash_note.clone();
-        let mut close = false;
-        let mut copy = false;
-        card(ctx, "export-dialog", |ui, w| {
-            headline(
-                ui,
-                w,
-                Icon::Check,
-                theme::OK,
-                t("done.title"),
-                Some((&name, &path.display().to_string())),
-            );
-            if let Some(size) = &size {
-                widgets::tabular_text(ui, size, theme::font(theme::SIZE_BODY), TEXT);
-            }
-            if copied {
-                copied_line(ui);
-            }
-            Self::trash_line(ui, note.as_ref());
-            buttons(ui, w, |ui| {
-                close = main_button(ui, t("common.close")).clicked();
-                copy = widgets::secondary_button(ui, t("common.copy"))
-                    .on_hover_text(t("view.copy_hint"))
-                    .clicked();
-                if widgets::secondary_button(ui, t("common.show_in_folder")).clicked() {
-                    let _ = process::reveal_in_file_manager(&path);
-                }
-            });
-            if ui.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::Escape)
-                    || i.consume_key(Modifiers::NONE, Key::Enter)
-            }) {
-                close = true;
-            }
-        });
-        if copy {
-            self.copy_to_clipboard(ctx, path);
+        let Some(o) = failure.oversized else { return };
+        if !keep {
+            self.delete_oversized(&o);
+            return;
         }
-        if close {
-            self.done_view = None;
+        match export::keep_oversized(&o) {
+            Ok((path, copies)) => {
+                if self.config.auto_copy_to_clipboard {
+                    self.copy_to_clipboard(ctx, path.clone());
+                }
+                let done = Done {
+                    path,
+                    start: self
+                        .again
+                        .as_ref()
+                        .map(|a| a.cut.0)
+                        .or(self.doc.as_ref().map(|d| d.sel.0))
+                        .unwrap_or(0.0),
+                    encoder: Some(Encoder::Cpu),
+                    fell_back: false,
+                    failed_encoder: None,
+                    log: failure.log.unwrap_or_default(),
+                    fit: None,
+                    copies,
+                    warning: None,
+                };
+                if self.mode == Mode::Full {
+                    let mut view = DoneView::of(&done, &self.config, self.again.as_ref());
+                    view.limit = Some(o.limit_bytes);
+                    self.done_view = Some(view);
+                } else {
+                    self.copy_report = CopyReport::of(&done.copies);
+                }
+                self.last_done = Some(done);
+            }
+            Err(message) => self.notice = Some((message, false, Instant::now())),
         }
     }
 

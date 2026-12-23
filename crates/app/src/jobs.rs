@@ -428,7 +428,7 @@ impl Jobs {
                                         pass: Pass::Only,
                                     };
                                     let _ = progress.send(Msg::Stage(stage));
-                                    progress_ctx.request_repaint_after(crate::anim::PROGRESS_EVERY);
+                                    crate::anim::progress_came(&progress_ctx);
                                 },
                             )
                         });
@@ -489,7 +489,7 @@ impl Jobs {
                         let progress = tx.clone();
                         export::run(&tools, &job, &token, move |stage| {
                             let _ = progress.send(Msg::Stage(stage));
-                            progress_ctx.request_repaint_after(crate::anim::PROGRESS_EVERY);
+                            crate::anim::progress_came(&progress_ctx);
                         })
                     })();
                     let _ = tx.send(Msg::Exported(result));

@@ -131,7 +131,8 @@ pub fn args(input: &Path, plan: &Plan, output: &Path) -> Vec<OsString> {
         "-loglevel",
         "level+warning",
     ]);
-    push(&["-progress", "pipe:1", "-nostats", "-i"]);
+    push(&crate::export::PROGRESS_ARGS);
+    push(&["-i"]);
     a.push(input.as_os_str().to_owned());
     let mut push = |items: &[String]| a.extend(items.iter().map(OsString::from));
     // Only the picture and the sound: no subtitles, attachments or data.

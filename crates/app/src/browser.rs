@@ -108,6 +108,26 @@ impl Browser {
         }
     }
 
+    /// `n` videos instead of what is in the folder.
+    #[cfg(test)]
+    pub fn fill(&mut self, n: usize) {
+        self.entries = (0..n)
+            .map(|k| Entry {
+                path: format!("no such folder/{k}.mp4").into(),
+                name: format!("{k}.mp4"),
+                is_dir: false,
+                size: 1,
+                modified: None,
+            })
+            .collect();
+    }
+
+    /// The folder's list is on its way.
+    #[cfg(test)]
+    pub fn loading(&self) -> bool {
+        self.reading.is_some()
+    }
+
     pub fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
     }

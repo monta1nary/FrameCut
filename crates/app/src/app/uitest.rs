@@ -13,7 +13,15 @@ pub struct Screen {
     size: Vec2,
     time: f64,
     nodes: Vec<accesskit::Node>,
-    _open: mpsc::Sender<framecut_core::instance::Command>,
+    /// The rectangles of the last frame, with their corner radii.
+    rects: Vec<(Rect, egui::CornerRadius)>,
+    /// The texts drawn in the last frame, where they are and what of them
+    /// is not cut off.
+    pub texts: Vec<(String, Rect, Rect)>,
+    /// How soon the last frame asked for the next one.
+    pub next_frame: std::time::Duration,
+    /// What other launches ask for.
+    pub commands: mpsc::Sender<framecut_core::instance::Command>,
 }
 
 /// Something on the screen: its rectangle and whether it can be used.
@@ -48,6 +56,9 @@ impl Screen {
             false,
         );
         app.config_path = None;
+        // The check of this computer's video cards ends whenever it does, and
+        // takes a line out of the panel then: its answer goes elsewhere.
+        app.encoders = Arc::new(Mutex::new(Some(Known::default())));
         Self {
             app,
             ctx,
@@ -55,19 +66,29 @@ impl Screen {
             size,
             time: 0.0,
             nodes: Vec::new(),
-            _open: tx,
+            rects: Vec::new(),
+            texts: Vec::new(),
+            next_frame: std::time::Duration::MAX,
+            commands: tx,
         }
     }
 
     /// As if ffprobe had answered about a 1080p60 file with two tracks;
     /// there is no file and no ffmpeg behind it.
     pub fn open_video(&mut self) {
+        self.open_video_of(60);
+    }
+
+    /// [`Self::open_video`] of another length.
+    pub fn open_video_of(&mut self, seconds: u32) {
         let json = r#"{"streams":[
             {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
              "avg_frame_rate":"60/1","r_frame_rate":"60/1","bit_rate":"8000000"},
             {"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"},
             {"index":2,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"48000"}],
-            "format":{"duration":"60","size":"60000000","bit_rate":"8000000"}}"#;
+            "format":{"duration":"60","size":"60000000","bit_rate":"8000000"}}"#
+            .replace("60\",\"size", &format!("{seconds}\",\"size"))
+            .replace("60000000", &format!("{seconds}000000"));
         let path = PathBuf::from("no such folder/clip.mp4");
         let info = framecut_core::probe::parse(json.as_bytes(), &path).unwrap();
         self.app.tools = Ok(FfTools {
@@ -85,10 +106,41 @@ impl Screen {
         });
         self.draw();
         assert!(self.app.doc.is_some());
+        // The file list comes from a thread too.
+        for _ in 0..1000 {
+            if !self.app.browser.loading() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.pass(Vec::new());
+        }
+        self.draw();
     }
 
-    fn pass(&mut self, events: Vec<egui::Event>) {
+    pub fn context(&self) -> egui::Context {
+        self.ctx.clone()
+    }
+
+    pub fn pass(&mut self, events: Vec<egui::Event>) {
         self.frame_after(0.1, events);
+    }
+
+    /// What eframe does for a minimized window that asked for a frame: only
+    /// the app's `logic`, without a pass. Returns what it told the window.
+    pub fn minimized(&mut self, events: &[egui::ViewportEvent]) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput {
+            focused: false,
+            ..Default::default()
+        };
+        let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.minimized = Some(true);
+        window.focused = Some(false);
+        window.events = events.to_vec();
+        let (app, frame) = (&mut self.app, &mut self.frame);
+        let mut out = self.ctx.run_logic(&input, |ctx| app.logic(ctx, frame));
+        out.viewport_commands
+            .remove(&egui::ViewportId::ROOT)
+            .unwrap_or_default()
     }
 
     /// One frame, `secs` after the one before.
@@ -101,8 +153,32 @@ impl Screen {
             ..Default::default()
         };
         let (app, frame) = (&mut self.app, &mut self.frame);
-        let mut out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
+        let mut out = self.ctx.run_ui(input, |ui| {
+            app.logic(ui.ctx(), frame);
+            app.ui(ui, frame);
+        });
         out.textures_delta.clear();
+        self.next_frame = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        self.texts = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    let rect = t.visual_bounding_rect();
+                    let text = t.galley.text().to_string();
+                    Some((text, rect, rect.intersect(s.clip_rect)))
+                }
+                _ => None,
+            })
+            .collect();
+        self.rects = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) => Some((r.rect, r.corner_radius)),
+                _ => None,
+            })
+            .collect();
         if let Some(update) = out.platform_output.accesskit_update {
             self.nodes = update.nodes.into_iter().map(|(_, n)| n).collect();
         }
@@ -132,6 +208,107 @@ impl Screen {
         self.press(at);
         self.pass(vec![egui::Event::PointerGone]);
         self.draw();
+    }
+
+    /// The mouse comes to `at`; `down`: its button is pressed there, and let
+    /// go elsewhere by the next [`Self::leave`].
+    pub fn point(&mut self, at: Pos2, down: bool) {
+        let mut events = vec![egui::Event::PointerMoved(at)];
+        if down {
+            events.push(Self::button(at, true));
+        }
+        self.pass(events);
+        self.pass(Vec::new());
+    }
+
+    /// A key pressed and let go; the frame after it too.
+    pub fn key(&mut self, key: egui::Key) {
+        for pressed in [true, false] {
+            self.pass(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    }
+
+    pub fn leave(&mut self, down: bool) {
+        let away = pos2(self.size.x - 1.0, self.size.y - 1.0);
+        self.pass(vec![egui::Event::PointerMoved(away)]);
+        if down {
+            self.pass(vec![Self::button(away, false)]);
+        }
+        self.pass(vec![egui::Event::PointerGone]);
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// The wheel over `at`, down to the end of what scrolls there.
+    pub fn scroll_down(&mut self, at: Pos2) {
+        self.pass(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -20_000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..20 {
+            self.pass(Vec::new());
+        }
+        self.pass(vec![egui::Event::PointerGone]);
+    }
+
+    /// The names and places of the buttons on the screen.
+    pub fn buttons(&self) -> Vec<(String, Rect)> {
+        self.nodes
+            .iter()
+            .filter(|n| n.role() == Role::Button)
+            .filter_map(|n| {
+                let b = n.bounds()?;
+                let rect = Rect::from_min_max(
+                    pos2(b.x0 as f32, b.y0 as f32),
+                    pos2(b.x1 as f32, b.y1 as f32),
+                );
+                Some((n.label().unwrap_or_default().to_string(), rect))
+            })
+            .collect()
+    }
+
+    /// Corner radii of what is drawn over `rect`, `out` wider on each side.
+    pub fn corners(&self, rect: Rect, out: f32) -> Vec<egui::CornerRadius> {
+        let rect = rect.expand(out);
+        let same = |a: Pos2, b: Pos2| (a - b).abs().max_elem() <= 0.75;
+        self.rects
+            .iter()
+            .filter(|(r, _)| same(r.min, rect.min) && same(r.max, rect.max))
+            .map(|(_, c)| *c)
+            .collect()
+    }
+
+    /// The smallest rectangle drawn around `inner` with corners of `radius`.
+    pub fn around(&self, inner: Rect, radius: u8) -> Option<Rect> {
+        self.rects
+            .iter()
+            .filter(|(r, c)| r.contains_rect(inner) && *c == egui::CornerRadius::same(radius))
+            .map(|(r, _)| *r)
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+    }
+
+    /// The window gets another size, in points.
+    pub fn resize(&mut self, size: Vec2) {
+        self.size = size;
     }
 
     /// Tab; what has the keyboard after it.
@@ -166,6 +343,33 @@ impl Screen {
                     ),
                     enabled: !n.is_disabled(),
                 })
+            })
+            .collect()
+    }
+
+    /// Everything that can be pressed or typed in, by its name, and where.
+    pub fn places(&self) -> Vec<(String, Rect)> {
+        let still = [
+            Role::Button,
+            Role::CheckBox,
+            Role::ComboBox,
+            Role::Link,
+            Role::RadioButton,
+            Role::Slider,
+            Role::SpinButton,
+            Role::TextInput,
+        ];
+        self.nodes
+            .iter()
+            .filter(|n| still.contains(&n.role()))
+            .filter_map(|n| {
+                let b = n.bounds()?;
+                let rect = Rect::from_min_max(
+                    pos2(b.x0 as f32, b.y0 as f32),
+                    pos2(b.x1 as f32, b.y1 as f32),
+                );
+                let name = n.label().or(n.value()).unwrap_or_default();
+                Some((format!("{:?} {name}", n.role()), rect))
             })
             .collect()
     }

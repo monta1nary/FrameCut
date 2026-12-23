@@ -1,4 +1,4 @@
-//! Self-update (beta): downloads a release's zip and its checksum, unpacks
+//! Self-update: downloads a release's zip and its checksum, unpacks
 //! it into a temporary folder, and — only after the user said so — puts the
 //! new program in place of the running one, keeping the old one as
 //! `framecut.old.exe` to go back to.

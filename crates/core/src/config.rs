@@ -379,7 +379,7 @@ pub struct Config {
     pub update_available: Option<UpdateNote>,
     /// A newer release is downloaded and unpacked in the background as soon
     /// as it is found; it replaces this one only after «Перезапустить и
-    /// обновить» and the confirmation (beta).
+    /// обновить» and the confirmation.
     pub auto_download_updates: bool,
     /// The version «Что нового» was last shown for (or the first one run):
     /// a later one shows it once. None before the first start.
@@ -1156,6 +1156,27 @@ impl Config {
         true
     }
 
+    /// Exports go to `to` instead of `from`, which could not be written to:
+    /// `to` is added when it is not in the list and ticked, `from` unticked.
+    pub fn replace_export_dir(&mut self, from: Option<&Path>, to: PathBuf) {
+        if let Some(from) = from
+            && !same_dir(from, &to)
+        {
+            for d in &mut self.export_dirs {
+                if same_dir(&d.path, from) {
+                    d.selected = false;
+                }
+            }
+        }
+        match self.export_dirs.iter_mut().find(|d| same_dir(&d.path, &to)) {
+            Some(d) => d.selected = true,
+            None => self.export_dirs.push(ExportDir {
+                path: to,
+                selected: true,
+            }),
+        }
+    }
+
     /// Removes a folder; if it was the only ticked one, the first other
     /// folder that exists is ticked instead.
     pub fn remove_export_dir(&mut self, index: usize) {
@@ -1788,6 +1809,40 @@ mod tests {
         assert_eq!(config.selected_export_dirs(), std::slice::from_ref(&b));
         config.remove_export_dir(7);
         assert_eq!(config.export_dirs.len(), 2);
+    }
+
+    #[test]
+    fn another_folder_takes_the_place_of_a_failed_one() {
+        let ticked = |c: &Config| -> Vec<(PathBuf, bool)> {
+            let dirs = c.export_dirs.iter();
+            dirs.map(|d| (d.path.clone(), d.selected)).collect()
+        };
+        let (a, b, c) = (Path::new("D:/a"), Path::new("D:/b"), Path::new("D:/c"));
+        let mut config = Config {
+            export_dirs: vec![
+                ExportDir {
+                    path: a.into(),
+                    selected: true,
+                },
+                ExportDir {
+                    path: b.into(),
+                    selected: false,
+                },
+            ],
+            ..Config::default()
+        };
+        // One from the list, a new one, and the failed one itself.
+        config.replace_export_dir(Some(a), b.into());
+        assert_eq!(ticked(&config), [(a.into(), false), (b.into(), true)]);
+        config.replace_export_dir(Some(b), c.into());
+        assert_eq!(
+            ticked(&config),
+            [(a.into(), false), (b.into(), false), (c.into(), true)]
+        );
+        config.replace_export_dir(Some(c), c.into());
+        assert!(config.export_dirs[2].selected);
+        config.replace_export_dir(None, a.into());
+        assert!(config.export_dirs[0].selected && config.export_dirs[2].selected);
     }
 
     #[test]

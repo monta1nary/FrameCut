@@ -169,7 +169,7 @@ this section, and network errors only go to the journal. The repository is the
 `monta1nary/FrameCut`; a fork that sets its owner to `OWNER` has no check at
 all. `FRAMECUT_UPDATE_REPO` overrides it for testing.
 
-**Self-update (beta).** "Update now" asks for a confirmation ("the app will
+**Self-update.** "Update now" asks for a confirmation ("the app will
 restart"), downloads `FrameCut-X.Y.Z.zip` and `FrameCut-X.Y.Z.zip.sha256` of
 the release with a progress bar and Cancel, checks the SHA-256 and unpacks the
 zip into `%TEMP%\FrameCut-update-<random>`. A mismatch or a missing file
@@ -183,7 +183,7 @@ previous version was restored"). "Roll back to the previous version" brings
 back `framecut.old.exe` (the program only; ffmpeg stays as it is). Nothing
 happens during an export, nothing is replaced without the confirmation, and a
 folder that cannot be written to (Program Files) gets the release page
-instead. "Download updates automatically (beta)" (off by default,
+instead. "Download updates automatically" (off by default,
 `auto_download_updates`) downloads a found release in the background; it is
 installed only after "Restart and update". Every step goes to the journal with
 an `updater:` tag.
@@ -230,7 +230,7 @@ question, unblock the zip before unpacking (file properties → "Unblock", or
 administrator rights are needed. Check the file against `checksums.txt`:
 
 ```powershell
-Get-FileHash .\FrameCut-0.6.3.zip -Algorithm SHA256
+Get-FileHash .\FrameCut-0.6.4.zip -Algorithm SHA256
 ```
 
 ### Installing with a script (for development)
@@ -324,12 +324,24 @@ the list.
 
 ### Panel sizes
 
+While the ends of the cut are dragged, nothing else moves: "Selected 43.9 s
+(2633 frames)" has the room of the longest cut of the file (in a narrow window
+the number of frames goes first), and the notes under the settings keep the
+height of the longest one possible.
+
+A card of the "Export" panel folds by its title. Folded, it says what is chosen
+in it on the right of the title: the format; the mode and codec; the
+resolution, frame rate and bitrate; the size limit; how the sound is mixed and
+how many tracks are on; the expected size and the folder. A sign before it
+means a warning, which is said on hover.
+
 Panel borders are dragged with the mouse; a double click returns the default.
 The left panel (files and fragments), the "Export" panel and the timeline
 keep the sizes you set; the least sizes come from the width of their content
 in the program's font. In a narrow window the side panels shrink, then hide
 (left first), and come back when the window is wider. Without side panels a
-bottom row holds the mode, size, folder and "Export".
+bottom row holds the mode, size, folder and "Export"; what is said below about
+the button's place is true of that row too.
 
 ### Export folders
 
@@ -341,8 +353,8 @@ The "Export" panel has a list of export folders, each with a tick, its path and
   "Folder not found", and loses its tick. The list is checked again every two
   seconds in the background; the window is redrawn only when something changed.
 - The video is encoded **once**, into the first ticked folder, then copied
-  into the others; a failure in one folder does not stop the rest, and a card
-  "Saved to 2 of 3 folders" lists the reasons.
+  into the others; a failure in one folder does not stop the rest, and the
+  result says "Saved to 2 of 3 folders" and lists the reasons.
 - The clipboard gets the file in the first ticked folder.
 
 ### Export modes
@@ -466,6 +478,33 @@ pass as the keyframes and kept in the cache; until then the file's average
 bitrate is used ("refining…"). **Fit to size** uses its plan (within 1 %), and
 **Precise** the bitrates times the length (about 1 % on noisy footage; simple
 pictures come out smaller).
+
+### The export's progress and result
+
+In the full window all of it is shown where the "Export" button is; the compact
+window and the compression from Explorer have their own cards.
+
+- **Saving.** The button turns into a bar "Saving 62%" of the same size with a
+  cross (or Esc) that cancels; past 50 % it asks first. The time left is shown
+  above it. The bar never goes back, even when the video card gives up and the
+  processor starts over. ffmpeg tells how far it is 5 times a second and the
+  bar flows from one share to the next at an even speed, 60 frames a second, a
+  fraction of a second behind and never ahead; behind other windows it takes 4
+  steps a second. The cut and settings can be changed meanwhile, but another
+  file cannot be opened.
+- **Saved.** The name, size, length and how long it took; "Show in folder",
+  "Open" and "Copy"; what the source's fate is, or the question about it; a
+  warning when the length is off. The cross or Esc closes it.
+- **Something changed since.** "Export" is back, with the last file and "Show in
+  folder" under it. Opening another file clears that. An unanswered question
+  about the source then leaves the source where it is.
+- **Failed.** The reason, "Try again", "Choose a folder" (it takes the place of
+  the folder that failed), "Open the log" and "Copy report". A file that came
+  out over the limit is kept or deleted there; until then no new export starts,
+  and opening another file or closing the window deletes it.
+
+The transitions take 120 to 300 ms and are left out when animations are off in
+Windows or in the settings. At rest nothing is redrawn.
 
 ### When the export is done
 
@@ -638,7 +677,7 @@ touched.
   thread. A crash adds its message, place and backtrace and shows a window with
   "Copy report", "Open the journal folder" and "Close"; running ffmpeg
   processes are stopped and unfinished files removed. "Copy report" (also in
-  the export error window and Settings → About) puts on the clipboard the
+  the card of a failed export and Settings → About) puts on the clipboard the
   versions of FrameCut, Windows and ffmpeg, the encoder, the last ffmpeg
   command with the end of its stderr and the last journal lines, with the
   Windows user name in paths replaced by `%USERPROFILE%`.
@@ -700,7 +739,7 @@ this workflow may write (`contents: write`), with the token GitHub gives the
 run; no secrets are stored. To release:
 
 ```powershell
-git tag v0.6.3
+git tag v0.6.4
 git push --tags
 ```
 

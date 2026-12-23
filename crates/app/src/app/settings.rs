@@ -159,8 +159,6 @@ pub(super) struct Row {
     /// Shown only when this holds: a row that depends on the one above it,
     /// drawn moved in.
     pub when: Option<fn(&Config) -> bool>,
-    /// A small mark after the name: «Бета».
-    pub badge: bool,
 }
 
 /// How a setting is changed.
@@ -278,7 +276,6 @@ fn toggle(
         control: Control::Toggle { get, set },
         extra: None,
         when: None,
-        badge: false,
     }
 }
 
@@ -305,7 +302,6 @@ fn choice(
         },
         extra: None,
         when: None,
-        badge: false,
     }
 }
 
@@ -326,7 +322,6 @@ fn custom(
         control: Control::Custom { draw, width, reset },
         extra: None,
         when: None,
-        badge: false,
     }
 }
 
@@ -342,11 +337,6 @@ impl Row {
     }
 
     /// Shown only while `when` holds, moved in under the row above.
-    fn badge(mut self) -> Self {
-        self.badge = true;
-        self
-    }
-
     fn depends(mut self, when: fn(&Config) -> bool) -> Self {
         self.when = Some(when);
         self
@@ -572,7 +562,6 @@ pub(super) fn rows() -> Vec<Row> {
             },
             extra: None,
             when: None,
-            badge: false,
         },
         custom(
             Export,
@@ -848,7 +837,6 @@ pub(super) fn rows() -> Vec<Row> {
         control: Control::Shortcut(action),
         extra: None,
         when: None,
-        badge: false,
     }));
     rows.extend([
         // Appearance.
@@ -929,9 +917,7 @@ pub(super) fn rows() -> Vec<Row> {
             },
             extra: None,
             when: None,
-            badge: false,
-        }
-        .badge(),
+        },
         toggle(
             About,
             "about.auto_check",
@@ -1415,18 +1401,7 @@ impl App {
             top + (base_h - text_h) / 2.0
         };
         let name_h = name_g.size().y;
-        let name_w = name_g.size().x;
         p.galley(pos2(text_left, text_top), name_g, TEXT);
-        if row.badge {
-            let at =
-                Rect::from_min_size(pos2(text_left + name_w + 8.0, text_top), vec2(60.0, name_h));
-            let mut b = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(at)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            super::updater::beta_badge(&mut b);
-        }
         if let Some(g) = desc_g {
             p.galley(pos2(text_left, text_top + name_h + 3.0), g, theme::DESC);
         }
@@ -2368,7 +2343,7 @@ fn chip_cross(ui: &mut Ui, chip: Rect, enabled: bool, hint: &str) -> bool {
     let lit = resp.hovered() && enabled;
     let p = ui.painter();
     if lit {
-        p.rect_filled(rect, CornerRadius::same(theme::R_INNER), theme::TAB_HOVER);
+        p.rect_filled(rect, CornerRadius::same(theme::R_BUTTON), theme::TAB_HOVER);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let color = if lit {
@@ -2762,10 +2737,12 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let (_tx, rx) = mpsc::channel();
-        // No file list: nothing is read from the disk or decoded.
+        // No file list: nothing is read from the disk or decoded. Nor from
+        // the network: the answer would change the settings halfway.
         let config = Config {
             show_browser: false,
             list_thumbs: false,
+            check_updates: false,
             ..Config::default()
         };
         let mut app = App::new(

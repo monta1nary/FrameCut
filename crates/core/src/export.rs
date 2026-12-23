@@ -348,6 +348,12 @@ fn plan_audio(info: &MediaInfo, settings: &Settings) -> AudioPlan {
     plan
 }
 
+/// ffmpeg says how far it is on its stdout, 5 times a second instead of its
+/// usual 2, so that a progress bar has something to follow. `-stats_period`
+/// is there since ffmpeg 4.4.
+pub(crate) const PROGRESS_ARGS: [&str; 5] =
+    ["-progress", "pipe:1", "-stats_period", "0.2", "-nostats"];
+
 /// Audio tracks the result will have.
 pub fn audio_outputs(info: &MediaInfo, settings: &Settings) -> usize {
     plan_audio(info, settings).outputs.len()
@@ -671,7 +677,7 @@ fn build(
         "-loglevel",
         "level+warning",
     ]);
-    push(&["-progress", "pipe:1", "-nostats"]);
+    push(&PROGRESS_ARGS);
     // Precise: seek straight to the start; ffmpeg decodes and drops what is
     // before it. Fast: `start` is a keyframe. Seeking the input right to it is
     // unreliable: for formats like Matroska with B-frames ffmpeg backs off 3/23 s
@@ -946,6 +952,15 @@ pub fn field_list(other: bool) -> String {
         .map(|(ru, en)| if russian { *ru } else { *en })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Whether names made by `template` change with the cut.
+pub fn names_the_cut(template: &str) -> bool {
+    let cut = ["{start}", "{end}", "{dur}"];
+    NAME_ALIASES
+        .iter()
+        .filter(|(_, en)| cut.contains(en))
+        .any(|(ru, en)| template.contains(ru) || template.contains(en))
 }
 
 /// A full path of a finished file stays within this many characters: older
@@ -1449,18 +1464,18 @@ pub struct Oversized {
     pub tmp: PathBuf,
     pub size: u64,
     pub limit_bytes: u64,
-    dir: PathBuf,
+    pub dir: PathBuf,
     /// The name it gets, without its extension.
-    base: String,
+    pub base: String,
     /// Folders the file goes to once kept, and those that failed before.
-    copy_to: Vec<PathBuf>,
-    failed: Vec<Copied>,
+    pub copy_to: Vec<PathBuf>,
+    pub failed: Vec<Copied>,
     /// Every folder asked for, in order: the copies are reported in it.
-    order: Vec<PathBuf>,
+    pub order: Vec<PathBuf>,
     /// MP4, WebM or GIF: the name it gets ends so.
-    container: Container,
+    pub container: Container,
     /// A file of that name in `dir` is replaced (see [`Job::overwrite`]).
-    overwrite: bool,
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1681,13 +1696,13 @@ pub(crate) fn run_ffmpeg(
     };
     let stderr = proc.stderr.take().map(|pipe| log_writer(pipe, log));
     if let Some(stdout) = proc.stdout.take() {
+        let mut furthest = 0.0;
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             if let Some(us) = line.strip_prefix("out_time_us=") {
-                let Ok(us) = us.trim().parse::<f64>() else {
+                let Some(own) = reached(us, duration, &mut furthest) else {
                     continue;
                 };
-                let own = (us / 1e6 / duration).clamp(0.0, 1.0);
                 let fraction = span.offset + own * span.share;
                 let elapsed = span.started.elapsed().as_secs_f64();
                 let remaining = (fraction > 0.02).then(|| elapsed * (1.0 - fraction) / fraction);
@@ -1721,6 +1736,16 @@ pub(crate) fn run_ffmpeg(
         ok: status.success(),
         log_text,
     })
+}
+
+/// The share of `duration` a run has reached, from ffmpeg's `out_time_us`;
+/// `None` before anything is written ("N/A"). It names now the picture's
+/// time, now the sound's, so it may be a little less than before: the
+/// furthest so far counts.
+fn reached(us: &str, duration: f64, furthest: &mut f64) -> Option<f64> {
+    let us: f64 = us.trim().parse().ok()?;
+    *furthest = (us / 1e6 / duration).clamp(0.0, 1.0).max(*furthest);
+    Some(*furthest)
 }
 
 /// Moves the finished temporary file to its final name in `dir`. Someone may
@@ -2710,6 +2735,41 @@ mod tests {
         args.windows(2).any(|w| w == pair)
     }
 
+    #[test]
+    fn a_run_never_goes_back() {
+        // As ffmpeg 9.1 told it at the end of a 30 s cut.
+        let mut furthest = 0.0;
+        let told = [
+            "N/A", "-21333", "15000000", "29760000", "29400000", "30000000",
+        ];
+        let seen: Vec<_> = told
+            .iter()
+            .map(|us| reached(us, 30.0, &mut furthest).map(|f| (f * 1000.0).round()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                None,
+                Some(0.0),
+                Some(500.0),
+                Some(992.0),
+                Some(992.0),
+                Some(1000.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn ffmpeg_tells_its_progress_five_times_a_second() {
+        let s = settings(ExportMode::Precise, AudioMode::Mix, &[(true, 1.0)]);
+        let a = args(&info(&[1]), &s, 5.0);
+        assert!(has(&a, ["-progress", "pipe:1"]), "{a:?}");
+        assert!(has(&a, ["-stats_period", "0.2"]), "{a:?}");
+        // Options of the whole run: before the input.
+        let at = |x: &str| a.iter().position(|y| y == x).unwrap();
+        assert!(at("-stats_period") < at("-i"));
+    }
+
     /// Every video encoder name the program ever uses.
     const VIDEO_ENCODERS: &[&str] = &[
         "libx264",
@@ -3047,6 +3107,22 @@ mod tests {
             );
         });
     }
+    #[test]
+    fn templates_with_the_cuts_times_are_told_apart() {
+        for with in [
+            "{name}_{start}",
+            "{end}",
+            "{имя} {длит}",
+            "{начало}-{конец}",
+        ] {
+            assert!(names_the_cut(with), "{with}");
+        }
+        for without in ["", "{name}_cut", "{имя} {номер} {дата} {время}", "start"]
+        {
+            assert!(!names_the_cut(without), "{without}");
+        }
+    }
+
     #[test]
     fn an_oversized_result_is_kept_or_discarded_on_request() {
         let dir = tempfile::tempdir().unwrap();

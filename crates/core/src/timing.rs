@@ -155,7 +155,7 @@ pub fn learn(corrections: &mut BTreeMap<String, f64>, estimate: &Estimate, actua
 /// Seconds left of an export under way: its share done tells, once there is
 /// enough of it; before that, the estimate less the time gone.
 pub fn remaining(estimate: Option<f64>, elapsed: f64, fraction: f64) -> Option<f64> {
-    let from_progress = (fraction > 0.05).then(|| elapsed * (1.0 - fraction) / fraction);
+    let from_progress = (fraction > 0.05).then_some(elapsed * (1.0 - fraction) / fraction);
     let from_estimate = estimate.map(|e| (e - elapsed).max(1.0));
     match (from_progress, from_estimate) {
         // Moving from the guess to what the progress shows.

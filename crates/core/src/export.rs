@@ -1705,7 +1705,7 @@ pub(crate) fn run_ffmpeg(
                 };
                 let fraction = span.offset + own * span.share;
                 let elapsed = span.started.elapsed().as_secs_f64();
-                let remaining = (fraction > 0.02).then(|| elapsed * (1.0 - fraction) / fraction);
+                let remaining = (fraction > 0.02).then_some(elapsed * (1.0 - fraction) / fraction);
                 if own >= 0.999 && span.last() {
                     on_progress(Stage::Finishing);
                 } else {

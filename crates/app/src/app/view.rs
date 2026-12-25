@@ -457,6 +457,7 @@ impl App {
             hold_thumbs,
             wave: self.config.wave_mode,
             volume_unit: self.config.volume_unit,
+            smooth: self.config.smooth_timeline,
         };
         let fixed = EDITOR_FIXED_H;
         let editor_low = self.doc.as_ref().map_or(0.0, |doc| {
@@ -2048,6 +2049,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::uitest::Screen;
     use super::*;
 
     fn area() -> Rect {
@@ -2193,5 +2195,556 @@ mod tests {
             }
         }
         assert!(!before);
+    }
+
+    /// The window with an open file and what of the timeline is drawn.
+    fn timeline_screen(smooth: bool, animations: bool) -> Screen {
+        let config = Config {
+            smooth_timeline: smooth,
+            mode: ExportMode::Precise,
+            ..Config::default()
+        };
+        let mut s = Screen::new(vec2(1600.0, 900.0), config);
+        s.app.config.animations = animations;
+        s.open_video();
+        s
+    }
+
+    /// The frame around the cut, and what of it is not cut off.
+    fn cut_outline(s: &Screen) -> (Rect, Rect) {
+        let accent: Vec<_> = s
+            .outlines
+            .iter()
+            .filter(|(_, line, _)| line.color == theme::ACC_DEFAULT)
+            .collect();
+        let [(frame, line, shown)] = accent[..] else {
+            panic!("one frame: {accent:?}");
+        };
+        assert_eq!(line.width, 2.0);
+        (*frame, *shown)
+    }
+
+    /// The handles at rest, left and right, and their colour.
+    fn sticks(s: &Screen) -> Vec<(f32, egui::Color32)> {
+        let size = vec2(3.0, 18.0);
+        s.fills
+            .iter()
+            .filter(|(r, _)| (r.size() - size).abs().max_elem() < 0.01)
+            .map(|(r, color)| (r.center().x, *color))
+            .collect()
+    }
+
+    /// Where the cut's length is written over the frame.
+    fn length_plate(s: &Screen) -> Option<Rect> {
+        let sel = s.app.doc.as_ref().unwrap().sel;
+        let (frame, _) = cut_outline(s);
+        let length = timecode(sel.1 - sel.0);
+        let over = |r: &Rect| r.bottom() < frame.top() && r.bottom() > frame.top() - 30.0;
+        let text = s.texts.iter().find(|(t, r, shown)| {
+            *t == length && over(r) && (shown.width() - r.width()).abs() < 0.01
+        })?;
+        let plate = s.fills.iter().find(|(r, color)| {
+            *color == theme::ACC_DEFAULT && r.contains_rect(text.1.shrink(1.0))
+        })?;
+        Some(plate.0)
+    }
+
+    fn sel(s: &Screen) -> (f64, f64) {
+        s.app.doc.as_ref().unwrap().sel
+    }
+
+    #[test]
+    fn one_frame_goes_round_the_picture_and_every_sound() {
+        let mut s = timeline_screen(false, false);
+        let (all, shown) = cut_outline(&s);
+        assert_eq!(all, shown, "whole at the file's ends too");
+        assert_eq!(sel(&s), (0.0, 60.0));
+        let column = (all.left() - 140.0)..all.left();
+        let named = |(text, r, _): &&(String, Rect, Rect)| {
+            text == t("timeline.video") && column.contains(&r.left()) && r.top() > all.top()
+        };
+        let (_, name, _) = s.texts.iter().find(named).expect("the picture's row");
+        assert!(name.bottom() < all.bottom());
+        // As high as the picture and the two sounds with their gaps.
+        assert!(all.height() >= 32.0 + 2.0 * (40.0 + theme::TRACK_GAP) + 4.0);
+        assert_eq!(
+            sticks(&s),
+            [
+                (all.left() + 6.0, theme::TEXT),
+                (all.right() - 6.0, theme::TEXT)
+            ]
+        );
+        // 40 pixels wide: the handles are outside, in the accent.
+        let second = f64::from(all.width()) / 60.0;
+        s.app.doc.as_mut().unwrap().sel = (30.0, 30.0 + 40.0 / second);
+        s.draw();
+        let (frame, _) = cut_outline(&s);
+        assert!((frame.width() - 40.0).abs() < 0.01);
+        let out = sticks(&s);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!((out[0].0 - (frame.left() - 6.0)).abs() < 0.01 && out[0].1 == theme::ACC_DEFAULT);
+        assert!((out[1].0 - (frame.right() + 6.0)).abs() < 0.01 && out[1].1 == theme::ACC_DEFAULT);
+        // At the file's very end they are whole too.
+        s.app.doc.as_mut().unwrap().sel = (60.0 - 20.0 / second, 60.0);
+        s.draw();
+        assert_eq!(sticks(&s).len(), 2);
+    }
+
+    /// Another accent: nothing of the timeline or the panels stays in the
+    /// old one, and what is on it is read.
+    #[test]
+    fn the_accent_is_everywhere_the_chosen_one() {
+        let blue = theme::rgb(theme::ACCENTS[13].1);
+        let mut s = timeline_screen(false, false);
+        s.app.config.show_panels = true;
+        s.app.doc.as_mut().unwrap().sel = (30.0, 31.0);
+        s.draw();
+        let count = |s: &Screen, of: egui::Color32| {
+            let fills = s.fills.iter().filter(|(_, c)| *c == of).count();
+            let lines = s.outlines.iter().filter(|(_, l, _)| l.color == of).count();
+            (fills, lines)
+        };
+        // The strip and both handles outside the narrow cut; its frame.
+        assert_eq!(count(&s, theme::ACC_DEFAULT), (3, 1));
+        s.app.config.accent = theme::ACCENTS[13].1;
+        s.draw();
+        assert_eq!(count(&s, theme::ACC_DEFAULT), (0, 0));
+        assert_eq!(count(&s, blue), (3, 1));
+        // The plate with the length while an end is dragged.
+        let (frame, _) = {
+            let of = |(_, l, _): &&(Rect, egui::Stroke, Rect)| l.color == blue;
+            let &(frame, _, shown) = s.outlines.iter().find(of).unwrap();
+            (frame, shown)
+        };
+        s.point(pos2(frame.right() + 6.0, frame.center().y), true);
+        let (plates, _) = count(&s, blue);
+        assert_eq!(plates, 3, "the strip, a handle and the plate");
+        assert_eq!(count(&s, theme::hover(blue)).0, 1, "the one dragged");
+        assert_eq!(count(&s, theme::ACC_DEFAULT), (0, 0));
+        s.leave(true);
+    }
+
+    #[test]
+    fn the_handles_glide_out_once() {
+        let mut s = timeline_screen(false, true);
+        let (all, _) = cut_outline(&s);
+        let second = f64::from(all.width()) / 60.0;
+        s.app.doc.as_mut().unwrap().sel = (30.0, 30.0 + 53.0 / second);
+        for _ in 0..30 {
+            s.frame_after(1.0 / 60.0, Vec::new());
+        }
+        let offset = |s: &Screen| {
+            let (frame, _) = cut_outline(s);
+            sticks(s)[0].0 - frame.left()
+        };
+        assert!((offset(&s) - 6.0).abs() < 0.01);
+        // Narrower than the border, then about it: out, and it stays there.
+        let mut last = offset(&s);
+        for k in 0..60 {
+            let width = if k % 2 == 0 { 51.0 } else { 53.0 };
+            s.app.doc.as_mut().unwrap().sel.1 = 30.0 + width / second;
+            s.frame_after(1.0 / 60.0, Vec::new());
+            let now = offset(&s);
+            assert!(now <= last + 0.01, "back at {k}: {last} {now}");
+            last = now;
+        }
+        assert!((last + 6.0).abs() < 0.01, "{last}");
+    }
+
+    /// How large the handles are drawn, left and right.
+    fn stick_sizes(s: &Screen) -> [egui::Vec2; 2] {
+        let (frame, _) = cut_outline(s);
+        let size = |x: f32| {
+            let is = |r: &Rect| {
+                let off = r.center() - pos2(x, frame.center().y);
+                // Not its dark edge, a point wider on each side.
+                let own = (r.height() - r.width() * 6.0).abs() < 0.01;
+                off.abs().max_elem() < 8.0 && r.width() < 5.0 && own
+            };
+            let mut found = s.fills.iter().filter(|(r, _)| is(r));
+            let (r, _) = found.next().expect("a handle");
+            assert!(found.next().is_none());
+            r.size()
+        };
+        [size(frame.left()), size(frame.right())]
+    }
+
+    #[test]
+    fn a_handle_grows_and_shrinks_smoothly() {
+        const FRAME: f64 = 1.0 / 60.0;
+        let (small, large) = (vec2(3.0, 18.0), vec2(4.0, 24.0));
+        // Wide: the handles are inside the frame; 40 points: outside.
+        for wide in [true, false] {
+            for side in [0, 1] {
+                let mut s = timeline_screen(false, true);
+                let (all, _) = cut_outline(&s);
+                let second = f64::from(all.width()) / 60.0;
+                let width = if wide { 300.0 } else { 40.0 };
+                s.app.doc.as_mut().unwrap().sel = (30.0, 30.0 + width / second);
+                rest(&mut s);
+                let (frame, _) = cut_outline(&s);
+                let sign = if wide == (side == 0) { 1.0 } else { -1.0 };
+                let end = [frame.left(), frame.right()][side];
+                let on = pos2(end + sign * 6.0, frame.center().y);
+                let off = pos2(on.x, all.bottom() + 60.0);
+                let of = |s: &Screen| {
+                    let sizes = stick_sizes(s);
+                    assert_eq!(sizes[1 - side], small, "the other one stays");
+                    sizes[side]
+                };
+                let to = |s: &mut Screen, at: egui::Pos2| {
+                    s.frame_after(FRAME, vec![egui::Event::PointerMoved(at)]);
+                };
+                // All the way in about 120 ms, one way only, slower at its end.
+                let runs = |s: &mut Screen, from: egui::Vec2, goal: egui::Vec2| {
+                    let mut seen = vec![of(s).y];
+                    while of(s) != goal {
+                        assert!(s.next_frame < std::time::Duration::MAX, "goes on");
+                        s.frame_after(FRAME, Vec::new());
+                        seen.push(of(s).y);
+                        assert!(seen.len() <= 10, "{seen:?}");
+                    }
+                    assert!(seen.len() >= 7, "{seen:?}");
+                    assert!((seen[0] - from.y).abs() < 2.0, "{seen:?}");
+                    let steps: Vec<f32> = seen.windows(2).map(|w| w[1] - w[0]).collect();
+                    let way = (goal.y - from.y).signum();
+                    assert!(steps.iter().all(|d| d * way >= 0.0), "{seen:?}");
+                    let (first, last) = (steps[1].abs(), steps[steps.len() - 1].abs());
+                    assert!(first > last, "ease-out: {seen:?}");
+                };
+                assert_eq!(of(&s), small);
+                to(&mut s, on);
+                runs(&mut s, small, large);
+                rest(&mut s);
+                to(&mut s, off);
+                runs(&mut s, large, small);
+                rest(&mut s);
+                // Dragged: large, also where the mouse is not on it.
+                to(&mut s, on);
+                runs(&mut s, small, large);
+                s.frame_after(FRAME, vec![Screen::button(on, true)]);
+                for at in [off, on, off, on] {
+                    for _ in 0..3 {
+                        to(&mut s, at);
+                        assert_eq!(of(&s), large);
+                    }
+                }
+                // Let go of on it: it stays so. Let go of beside it: it shrinks.
+                s.frame_after(FRAME, vec![Screen::button(on, false)]);
+                for _ in 0..5 {
+                    assert_eq!(of(&s), large);
+                    s.frame_after(FRAME, Vec::new());
+                }
+                s.frame_after(FRAME, vec![Screen::button(on, true)]);
+                to(&mut s, off);
+                s.frame_after(FRAME, vec![Screen::button(off, false)]);
+                runs(&mut s, large, small);
+                rest(&mut s);
+            }
+        }
+    }
+
+    #[test]
+    fn a_handle_changes_at_once_without_animations() {
+        let mut s = timeline_screen(false, false);
+        let (all, _) = cut_outline(&s);
+        let on = pos2(all.left() + 6.0, all.center().y);
+        let mut to = |at| {
+            s.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(at)]);
+            // Hovered or not is known from the frame before.
+            s.frame_after(1.0 / 60.0, Vec::new());
+            stick_sizes(&s)[0]
+        };
+        assert_eq!(to(on), vec2(4.0, 24.0));
+        assert_eq!(to(pos2(on.x, all.bottom() + 60.0)), vec2(3.0, 18.0));
+    }
+
+    /// Where a handle can be grabbed is the same before, while and after it grows.
+    #[test]
+    fn a_growing_handle_is_grabbed_where_it_was() {
+        let mut s = timeline_screen(false, true);
+        let (all, _) = cut_outline(&s);
+        let resize = egui::CursorIcon::ResizeHorizontal;
+        for (dx, grabs) in [(8.5, true), (9.5, false)] {
+            let at = pos2(all.left() + dx, all.center().y);
+            for k in 0..12 {
+                // From the handle itself, at each stage of its growth.
+                s.point(pos2(all.right() - 200.0, at.y), false);
+                rest(&mut s);
+                let on = pos2(all.left() + 6.0, at.y);
+                for _ in 0..k {
+                    s.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(on)]);
+                }
+                s.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(at)]);
+                s.frame_after(1.0 / 60.0, Vec::new());
+                assert_eq!(s.cursor == resize, grabs, "{dx} at {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dragged_end_follows_the_mouse_and_tells_the_length() {
+        let mut s = timeline_screen(true, true);
+        let (all, _) = cut_outline(&s);
+        let y = all.center().y;
+        let second = f64::from(all.width()) / 60.0;
+        let grip = pos2(all.right() - 6.0, y);
+        // Pressed on the stick, not moved: nothing changes but the length shows.
+        assert_eq!(length_plate(&s), None);
+        s.point(grip, true);
+        assert_eq!(sel(&s), (0.0, 60.0));
+        let plate = length_plate(&s).expect("the length");
+        assert!(plate.right() <= all.right() && plate.left() >= all.left());
+        // Moved: at once, by as much as the mouse.
+        s.frame_after(
+            1.0 / 60.0,
+            vec![egui::Event::PointerMoved(grip - vec2(300.0, 0.0))],
+        );
+        assert!(
+            (sel(&s).1 - (60.0 - 300.0 / second)).abs() < 1e-3,
+            "{:?}",
+            sel(&s)
+        );
+        let (frame, _) = cut_outline(&s);
+        let plate = length_plate(&s).expect("the length");
+        assert!((plate.center().x - frame.right()).abs() < 1.0);
+        // Back past the edge: exactly the file's end.
+        s.frame_after(
+            1.0 / 60.0,
+            vec![egui::Event::PointerMoved(grip + vec2(10.0, 0.0))],
+        );
+        assert_eq!(sel(&s).1, 60.0);
+        assert!(length_plate(&s).unwrap().right() <= all.right());
+        s.pass(vec![Screen::button(grip, false)]);
+        s.draw();
+        assert_eq!(length_plate(&s), None);
+        // Elsewhere a press moves the playhead, the cut stays.
+        s.click(pos2(all.left() + 200.0, y));
+        assert_eq!(sel(&s), (0.0, 60.0));
+        let cursor = s.app.doc.as_ref().unwrap().cursor;
+        assert!((cursor - 200.0 / second).abs() < 0.02, "{cursor}");
+    }
+
+    #[test]
+    fn the_whole_cut_is_dragged_by_its_strip() {
+        let mut s = timeline_screen(false, false);
+        let (all, _) = cut_outline(&s);
+        let second = f64::from(all.width()) / 60.0;
+        s.app.doc.as_mut().unwrap().sel = (20.0, 30.0);
+        s.draw();
+        let strip = |s: &Screen| {
+            let low = |r: &Rect| (r.height() - 8.0).abs() < 0.01 && r.bottom() < all.top();
+            let lit = [theme::ACC_DEFAULT, theme::hover(theme::ACC_DEFAULT)];
+            let mut found = s.fills.iter().filter(|(r, c)| lit.contains(c) && low(r));
+            let (r, _) = found.next().expect("the strip");
+            assert!(found.next().is_none());
+            *r
+        };
+        let at = strip(&s);
+        assert!((f64::from(at.width()) - 10.0 * second).abs() < 0.1);
+        // A hand over it, also a little above and below; none beside it.
+        for y in [at.top() - 3.0, at.center().y, at.bottom() + 7.0] {
+            s.point(pos2(at.center().x, y), false);
+            assert_eq!(s.cursor, egui::CursorIcon::Grab, "{y}");
+        }
+        s.point(pos2(at.right() + 30.0, at.center().y), false);
+        assert_eq!(s.cursor, egui::CursorIcon::Default);
+        // Pressed: nothing moves, neither the cut nor the playhead.
+        let cursor = s.app.doc.as_ref().unwrap().cursor;
+        let grip = pos2(at.left() + 5.0, at.bottom() + 5.0);
+        s.point(grip, true);
+        assert_eq!(sel(&s), (20.0, 30.0));
+        assert_eq!(s.cursor, egui::CursorIcon::Grabbing);
+        // Moved: at once, as long as it was, its length over its right end.
+        let to = |s: &mut Screen, dx: f32| {
+            let at = grip + vec2(dx, 40.0);
+            s.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(at)]);
+            let (from, to) = sel(s);
+            assert!((to - from - 10.0).abs() < 1e-9, "{from} {to}");
+            let (frame, _) = cut_outline(s);
+            let plate = length_plate(s).expect("the length");
+            assert!(plate.right() <= all.right() + 0.01);
+            assert!(plate.contains(pos2(frame.right() - 1.0, plate.center().y)));
+            from
+        };
+        assert!((to(&mut s, 100.0) - (20.0 + 100.0 / second)).abs() < 1e-3);
+        // It stops at the file's ends and comes back with the mouse.
+        assert_eq!(to(&mut s, -(25.0 * second) as f32), 0.0);
+        assert_eq!(to(&mut s, (30.5 * second) as f32), 50.0);
+        assert_eq!(sel(&s).1, 60.0);
+        assert!((to(&mut s, 50.0) - (20.0 + 50.0 / second)).abs() < 1e-3);
+        s.pass(vec![Screen::button(grip + vec2(50.0, 40.0), false)]);
+        s.draw();
+        assert_eq!(length_plate(&s), None);
+        assert_eq!(s.app.doc.as_ref().unwrap().cursor, cursor);
+        // The rest of the strip does nothing; the ruler still scrubs.
+        let kept = sel(&s);
+        s.click(pos2(all.right() - 20.0, at.center().y));
+        assert_eq!(
+            (sel(&s), s.app.doc.as_ref().unwrap().cursor),
+            (kept, cursor)
+        );
+        s.click(pos2(all.right() - 20.0, at.bottom() + 20.0));
+        assert_eq!(sel(&s), kept);
+        assert!(s.app.doc.as_ref().unwrap().cursor > 50.0);
+        // A cut of a tenth of a second can still be taken.
+        s.app.doc.as_mut().unwrap().sel = (40.0, 40.1);
+        s.draw();
+        s.point(strip(&s).center() + vec2(4.0, 6.0), false);
+        assert_eq!(s.cursor, egui::CursorIcon::Grab);
+    }
+
+    /// Without ffprobe the keyframes are asked for once, not in every frame:
+    /// the window comes to rest.
+    #[test]
+    fn keyframes_that_cannot_be_read_do_not_keep_the_window_busy() {
+        let config = Config {
+            mode: ExportMode::Fast,
+            show_keyframes: true,
+            ..Config::default()
+        };
+        let mut s = Screen::new(vec2(1600.0, 900.0), config);
+        s.open_video();
+        rest(&mut s);
+    }
+
+    fn wheel(lines: f32, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, lines),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers,
+        }
+    }
+
+    fn views(s: &Screen) -> [[f64; 2]; 2] {
+        s.app.doc.as_ref().unwrap().timeline.views()
+    }
+
+    /// Goes on until nothing is drawn any more. Threads of the open file ask
+    /// for a frame once each, whenever they end.
+    fn rest(s: &mut Screen) {
+        let media = &s.app.doc.as_ref().unwrap().media;
+        media.first_frame_shown();
+        media.thumbs.stop();
+        let mut quiet = 0;
+        for _ in 0..200 {
+            s.pass(Vec::new());
+            let rests = s.next_frame == std::time::Duration::MAX;
+            quiet = if rests { quiet + 1 } else { 0 };
+            if quiet == 12 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let why = s.context().repaint_causes();
+        panic!("{:?} {why:?}", s.next_frame);
+    }
+
+    #[test]
+    fn the_wheel_glides_only_when_asked_and_ends_in_the_same_place() {
+        let frame = 1.0 / 60.0;
+        let turns = [
+            (3.0, egui::Modifiers::NONE),
+            (2.0, egui::Modifiers::COMMAND),
+            (-2.0, egui::Modifiers::SHIFT),
+            (-1.0, egui::Modifiers::NONE),
+        ];
+        // The setting and the animations, each on and off.
+        let mut ends: Vec<Vec<[f64; 2]>> = Vec::new();
+        for (smooth, animations) in [(false, true), (true, false), (true, true)] {
+            let glides = smooth && animations;
+            let mut s = timeline_screen(smooth, animations);
+            let (all, _) = cut_outline(&s);
+            let at = pos2(all.left() + 0.3 * all.width(), all.center().y);
+            s.point(at, false);
+            rest(&mut s);
+            let frac = f64::from((at.x - all.left()) / all.width());
+            let under = |[start, span]: [f64; 2]| start + frac * span;
+            let mut seen = Vec::new();
+            for (lines, modifiers) in turns {
+                let before = views(&s)[0];
+                let mut events = vec![wheel(lines, modifiers)];
+                if modifiers.shift {
+                    events.insert(0, egui::Event::ModifiersChanged(modifiers));
+                }
+                s.frame_after(frame, events);
+                if glides {
+                    let mut frames = 1;
+                    while views(&s)[0] != views(&s)[1] {
+                        assert_ne!(views(&s)[0], before, "under way with the first frame");
+                        if !modifiers.shift {
+                            let moved = (under(views(&s)[0]) - under(before)).abs();
+                            assert!(moved < 1e-9, "{lines}: {moved}");
+                            let wait = s.next_frame.as_secs_f64();
+                            let why = s.context().repaint_causes();
+                            assert!(
+                                (wait - frame).abs() < 1e-6,
+                                "{wait} {lines} {frames} {why:?}"
+                            );
+                        }
+                        s.frame_after(frame, Vec::new());
+                        frames += 1;
+                    }
+                    assert!((6..=9).contains(&frames), "{frames}");
+                } else {
+                    let [now, goal] = views(&s);
+                    assert_eq!(now, goal);
+                }
+                if modifiers.shift {
+                    s.pass(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+                }
+                for _ in 0..40 {
+                    s.frame_after(frame, Vec::new());
+                }
+                seen.push(views(&s)[0]);
+            }
+            rest(&mut s);
+            ends.push(seen);
+        }
+        for seen in &ends[1..] {
+            for (a, b) in ends[0].iter().zip(seen) {
+                let off = (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
+                assert!(off < 1e-3, "{ends:?}");
+            }
+        }
+        // They were turns indeed.
+        assert!(ends[0][0][1] < 59.0 && ends[0][1][1] < ends[0][0][1]);
+        assert!(ends[0][2][0] > ends[0][1][0]);
+    }
+
+    #[test]
+    fn what_is_dragged_stays_under_the_mouse_while_the_view_glides() {
+        let mut s = timeline_screen(true, true);
+        let (all, _) = cut_outline(&s);
+        let y = all.center().y;
+        let grip = pos2(all.right() - 6.0, y);
+        s.point(grip, true);
+        let to = pos2(all.center().x, y);
+        s.pass(vec![egui::Event::PointerMoved(to)]);
+        s.frame_after(1.0 / 60.0, vec![wheel(3.0, egui::Modifiers::NONE)]);
+        let mut glided = 0;
+        while views(&s)[0] != views(&s)[1] {
+            let (frame, _) = cut_outline(&s);
+            assert!(
+                (frame.right() - (to.x + 6.0)).abs() < 0.05,
+                "{frame:?} {to:?}"
+            );
+            s.frame_after(1.0 / 60.0, Vec::new());
+            glided += 1;
+        }
+        assert!(glided > 3);
+        s.pass(vec![Screen::button(to, false)]);
+        // Following the playhead glides too, and gets there.
+        s.app.doc.as_mut().unwrap().timeline.follow(59.0);
+        let [now, goal] = views(&s);
+        assert_ne!(now, goal);
+        for _ in 0..10 {
+            s.frame_after(1.0 / 60.0, Vec::new());
+        }
+        let [now, goal] = views(&s);
+        assert_eq!(now, goal);
+        assert!(now[0] <= 59.0 && now[0] + now[1] >= 59.0);
     }
 }

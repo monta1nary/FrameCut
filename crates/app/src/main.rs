@@ -5,6 +5,7 @@ mod anim;
 mod app;
 mod bench;
 mod browser;
+mod colorpick;
 mod crash;
 mod hwdecode;
 mod icons;

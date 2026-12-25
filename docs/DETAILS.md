@@ -230,7 +230,7 @@ question, unblock the zip before unpacking (file properties → "Unblock", or
 administrator rights are needed. Check the file against `checksums.txt`:
 
 ```powershell
-Get-FileHash .\FrameCut-0.6.4.zip -Algorithm SHA256
+Get-FileHash .\FrameCut-0.6.5.zip -Algorithm SHA256
 ```
 
 ### Installing with a script (for development)
@@ -302,7 +302,7 @@ The taskbar button shows the progress of the whole list.
    a thumbnail, length, size and age; it follows the folder by itself, so new
    recordings and cuts appear without a restart. Tab hides the side panels.
 2. Click the timeline to place the playhead, drag to scrub.
-3. The yellow handles set the start and the end: drag them, or press I and O
+3. The ends of the frame are the start and the end: drag them, or press I and O
    at the playhead.
 4. Press "Export" (Ctrl+E). The first time, FrameCut asks for a folder.
 
@@ -559,12 +559,27 @@ A mono track (usually the microphone) goes to both channels at full volume.
   "Normalized / Normal" for all tracks (also in Settings → Appearance). The
   sound is not changed. Thin red marks at the top and bottom of a track show
   where its sound, at its volume, reaches full scale and will clip.
-- The "[" and "]" handles are grabbed only on themselves (±8 points across).
-  Everywhere else over the tracks and the ruler scrubs.
-- Play and Space play the selection: from "[" if the playhead is outside it or
-  on "]", else from the playhead. Playback stops at "]"; with "Loop" it goes on
-  from "[" without a pause. Settings → Playback → "Where playback starts" can make it
-  always "[" or always the playhead. With "Play the selection" off (on by
+- The selection is a frame around the picture and all sound tracks, with a
+  handle inside each end. Narrower than 52 points, the handles step outside the
+  frame and take its colour; they go back in at 60, so nothing flickers in
+  between. A handle grows in 120 ms under the mouse and shrinks after it; while
+  dragged it stays large. The handles are grabbed only about their ends (±9 points, 12
+  outwards when they stand outside) and keep their distance to the mouse: a
+  click alone moves nothing. The accent part of the thin strip over the ruler
+  (there while the left panel is) drags the whole selection: its length stays,
+  and in Fast its start snaps to keyframes. While the selection or an end is
+  dragged, its length is shown over its right end. Everywhere else over the
+  tracks and the ruler scrubs.
+- "Smooth timeline scrolling" (Settings → Appearance, beta, off by default):
+  zooming with the wheel, scrolling and following the playhead glide into place
+  in 120 ms, at most 60 frames a second; the point under the mouse stays there
+  while zooming. What is dragged follows the mouse at once. Needs "Interface
+  animations".
+- Play and Space play the selection: from its start if the playhead is outside
+  it or on its end, else from the playhead. Playback stops at the end; with
+  "Loop" it goes on from the start without a pause. Settings → Playback →
+  "Where playback starts" can make it always the start or always the playhead.
+  With "Play the selection" off (on by
   default) the whole file plays from the playhead.
 - Moving the playhead while playing keeps playing from the new place
   ("Keep playing after seeking", on by default).
@@ -594,15 +609,27 @@ A mono track (usually the microphone) goes to both channels at full volume.
   next step: 52 ms a step on 4K HEVC instead of 427 ms, 9 ms on 720p H.264
   instead of 78 ms. Hardware decoding is not used: for single frames it was
   slower (671 ms against 382 ms on 4K HEVC).
-- "Keyframes" marks the keyframes once zoomed in enough.
+- "Keyframes" marks the keyframes once zoomed in enough. A file whose frames
+  ffprobe cannot read is not asked about again until it changes on the disk or
+  is opened anew.
+
+### Accent color
+
+Settings → Appearance → "Accent color": 24 colors, or any other with "Custom
+color" (a square of shades, a bar of hues, or a code such as `#e9b44c`). It
+colors the frame of the selection, its handles outside, its part of the strip
+over the ruler, the plate with its length and the number of the fragment, at
+once. A color too dark to be seen on the window is shown lighter, in the same
+hue; the settings file (`accent` in `config.toml`) keeps the one that was
+chosen. Warnings, "fits" and the marks of clipping keep their own colors.
 
 ### Settings window
 
 The ⚙ button or Ctrl+, (can be changed). Sections on the left: General, Export,
 Playback, Hotkeys, Appearance, About; a search at the top (Ctrl+F) over names,
 descriptions and key combinations. ↑/↓ switch sections; Esc closes the window
-(or first cancels a key being recorded, a replace question or a
-confirmation). A changed row has "Reset". General → Data has the cache and
+(or first closes an open list or the color picker, cancels a key being
+recorded, a replace question or a confirmation). A changed row has "Reset". General → Data has the cache and
 "Reset all settings" (with a confirmation): it resets the rows of the settings
 window and the hotkeys, and keeps the language, export folders, mode, presets,
 recent files and panel sizes. Changes are written to `config.toml` 0.4 s after
@@ -739,7 +766,7 @@ this workflow may write (`contents: write`), with the token GitHub gives the
 run; no secrets are stored. To release:
 
 ```powershell
-git tag v0.6.4
+git tag v0.6.5
 git push --tags
 ```
 

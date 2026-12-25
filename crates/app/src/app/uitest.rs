@@ -6,6 +6,9 @@ use eframe::egui::{Pos2, Rect, Role, Vec2, accesskit, pos2};
 
 use super::*;
 
+/// A circle drawn: its middle, radius, fill, line and what cuts it off.
+pub type Circle = (Pos2, f32, egui::Color32, egui::Stroke, Rect);
+
 pub struct Screen {
     pub app: App,
     ctx: egui::Context,
@@ -15,6 +18,15 @@ pub struct Screen {
     nodes: Vec<accesskit::Node>,
     /// The rectangles of the last frame, with their corner radii.
     rects: Vec<(Rect, egui::CornerRadius)>,
+    /// The outlines of the last frame: the rectangle, its line and what of
+    /// it is not cut off.
+    pub outlines: Vec<(Rect, egui::Stroke, Rect)>,
+    /// The filled rectangles of the last frame.
+    pub fills: Vec<(Rect, egui::Color32)>,
+    /// The circles of the last frame.
+    pub circles: Vec<Circle>,
+    /// The mouse cursor asked for by the last frame.
+    pub cursor: egui::CursorIcon,
     /// The texts drawn in the last frame, where they are and what of them
     /// is not cut off.
     pub texts: Vec<(String, Rect, Rect)>,
@@ -67,6 +79,10 @@ impl Screen {
             time: 0.0,
             nodes: Vec::new(),
             rects: Vec::new(),
+            outlines: Vec::new(),
+            fills: Vec::new(),
+            circles: Vec::new(),
+            cursor: egui::CursorIcon::Default,
             texts: Vec::new(),
             next_frame: std::time::Duration::MAX,
             commands: tx,
@@ -146,18 +162,20 @@ impl Screen {
     /// One frame, `secs` after the one before.
     pub fn frame_after(&mut self, secs: f64, events: Vec<egui::Event>) {
         self.time += secs;
-        let input = egui::RawInput {
+        let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             ..Default::default()
         };
         let (app, frame) = (&mut self.app, &mut self.frame);
+        app.raw_input_hook(&self.ctx, &mut input);
         let mut out = self.ctx.run_ui(input, |ui| {
             app.logic(ui.ctx(), frame);
             app.ui(ui, frame);
         });
         out.textures_delta.clear();
+        self.cursor = out.platform_output.cursor_icon;
         self.next_frame = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         self.texts = out
             .shapes
@@ -168,6 +186,28 @@ impl Screen {
                     let text = t.galley.text().to_string();
                     Some((text, rect, rect.intersect(s.clip_rect)))
                 }
+                _ => None,
+            })
+            .collect();
+        let boxes = || {
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) => Some((r, s.clip_rect)),
+                _ => None,
+            })
+        };
+        self.outlines = boxes()
+            .filter(|(r, _)| !r.stroke.is_empty())
+            .map(|(r, clip)| (r.rect, r.stroke, r.rect.intersect(clip)))
+            .collect();
+        self.fills = boxes()
+            .filter(|(r, _)| r.fill != egui::Color32::TRANSPARENT)
+            .map(|(r, _)| (r.rect, r.fill))
+            .collect();
+        self.circles = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) => Some((c.center, c.radius, c.fill, c.stroke, s.clip_rect)),
                 _ => None,
             })
             .collect();
@@ -243,7 +283,7 @@ impl Screen {
         self.pass(vec![egui::Event::PointerGone]);
     }
 
-    fn button(pos: Pos2, pressed: bool) -> egui::Event {
+    pub fn button(pos: Pos2, pressed: bool) -> egui::Event {
         egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,

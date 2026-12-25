@@ -418,7 +418,7 @@ impl App {
                     ui,
                     t("name_ask.exists"),
                     theme::font(theme::SIZE_CAPTION),
-                    theme::ACC,
+                    theme::WARN,
                 );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -439,7 +439,7 @@ impl App {
                         ui,
                         tr!("name_ask.sure", file = target_name),
                         theme::font(theme::SIZE_CAPTION),
-                        theme::ACC,
+                        theme::WARN,
                     );
                 }
             }

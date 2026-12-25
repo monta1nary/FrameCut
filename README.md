@@ -35,7 +35,7 @@ Needs Windows 10 or 11.
 ## How to use
 
 1. Open a video or drag it into the window.
-2. Drag the yellow handles, or press `I` and `O` where you want the start and
+2. Drag the ends of the frame, or press `I` and `O` where you want the start and
    the end.
 3. Press `Ctrl+E`.
 

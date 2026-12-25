@@ -2368,7 +2368,7 @@ impl App {
         }
 
         let t = doc.override_time.unwrap_or(doc.cursor);
-        let held = doc.scrubbing || matches!(doc.timeline.drag, timeline::Drag::Handle(_));
+        let held = doc.scrubbing || doc.timeline.drag.moves_cut();
         // Keyframes while the mouse moves; the exact frame once it has rested
         // 200 ms in one place, still held.
         if doc.rest.0 != ms(t) {
@@ -4086,6 +4086,13 @@ impl Drop for FrameTimer {
 }
 
 impl eframe::App for App {
+    /// The wheel over a gliding timeline goes to the timeline alone.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(doc) = &mut self.doc {
+            doc.timeline.take_wheel(ctx, input);
+        }
+    }
+
     /// Under everything, and what shows while the window is resized: the
     /// window's background, as the title bar above it (winframe.rs).
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -4127,6 +4134,7 @@ impl eframe::App for App {
             ctx.set_zoom_factor(self.config.ui_scale.clamp(50, 200) as f32 / 100.0);
         }
         self.set_motion(&ctx, frame.info().cpu_usage);
+        theme::set_accent(&ctx, self.config.accent);
         // How long frames take while something is dragged (sliders, handles).
         let dragging = crate::trace::on() && ctx.input(|i| i.pointer.any_down());
         let _frame_timer = dragging.then(FrameTimer::start);

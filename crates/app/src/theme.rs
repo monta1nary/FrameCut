@@ -10,6 +10,7 @@ use eframe::egui::{
     pos2,
     style::WidgetVisuals,
 };
+use framecut_core::config::{DEFAULT_ACCENT, Rgb};
 
 // --- Colors. The greys are one ramp of tokens, darkest first; every other
 // grey of the program is one of them under the name of what it is for.
@@ -69,8 +70,14 @@ pub const ROW_SEL: Color32 = SELECTED;
 // Text that cannot be used now is [`MUTED`] at 0.45: a disabled `Ui` paints
 // at egui's `disabled_alpha` (0.45, set below), so inside one draw [`MUTED`].
 
-/// The one accent: the cut's edges and the selected fragment, nothing else.
-pub const ACC: Color32 = Color32::from_rgb(0xe9, 0xb4, 0x4c);
+/// The accent when none was chosen; [`acc`] is the one in use.
+pub const ACC_DEFAULT: Color32 = rgb(DEFAULT_ACCENT);
+/// Text and marks on the accent: every accent is light enough for them
+/// ([`readable`]).
+pub const ON_ACC: Color32 = BG;
+/// Something to look at: a file that will be replaced, a value that cannot be
+/// taken, a warning. A status, so it does not follow the accent.
+pub const WARN: Color32 = Color32::from_rgb(0xe9, 0xb4, 0x4c);
 /// Only for "fits in the limit".
 pub const OK: Color32 = Color32::from_rgb(0x62, 0xc2, 0x7d);
 
@@ -91,7 +98,8 @@ pub const SHADE: Color32 = Color32::from_black_alpha(148);
 pub const BACKDROP: Color32 = Color32::from_black_alpha(128);
 /// Under the duration on a thumbnail: black at 0.7.
 pub const BADGE: Color32 = Color32::from_black_alpha(179);
-/// Notes over the picture (a bracket's frame, an error, a file dragged over).
+/// Notes over the picture (the frame at an end of the cut, an error, a file
+/// dragged over).
 pub const OVER_PICTURE: Color32 = Color32::from_black_alpha(170);
 /// The seam between thumbnails on the picture row.
 pub const SEAM: Color32 = Color32::from_black_alpha(120);
@@ -166,6 +174,133 @@ pub fn hover(c: Color32) -> Color32 {
     let lift = |v: u8| v.saturating_add(((255 - v) as f32 * 0.05).round() as u8 + 2);
     Color32::from_rgb(lift(c.r()), lift(c.g()), lift(c.b()))
 }
+
+// --- The accent: the frame of the cut, its handles outside, its part of the
+// strip over the ruler, the plate with its length, the number of the selected
+// fragment. Chosen in the settings; kept in egui's memory, so a change is seen
+// with the next frame.
+
+pub const fn rgb(c: Rgb) -> Color32 {
+    let [r, g, b] = c.0;
+    Color32::from_rgb(r, g, b)
+}
+
+/// The accents offered in the settings, by name, in their order there.
+pub const ACCENTS: [(&str, Rgb); 24] = [
+    ("color.amber", DEFAULT_ACCENT),
+    ("color.yellow", Rgb([0xf2, 0xd1, 0x4b])),
+    ("color.orange", Rgb([0xf0, 0x94, 0x45])),
+    ("color.tangerine", Rgb([0xee, 0x74, 0x40])),
+    ("color.coral", Rgb([0xea, 0x77, 0x64])),
+    ("color.red", Rgb([0xe5, 0x58, 0x5c])),
+    ("color.raspberry", Rgb([0xe2, 0x56, 0x7f])),
+    ("color.pink", Rgb([0xea, 0x79, 0xae])),
+    ("color.fuchsia", Rgb([0xd8, 0x69, 0xc9])),
+    ("color.purple", Rgb([0xb8, 0x73, 0xdc])),
+    ("color.violet", Rgb([0x9b, 0x7f, 0xe8])),
+    ("color.lavender", Rgb([0xa9, 0xa4, 0xec])),
+    ("color.indigo", Rgb([0x76, 0x86, 0xec])),
+    ("color.blue", Rgb([0x5a, 0x95, 0xee])),
+    ("color.sky", Rgb([0x5c, 0xb3, 0xea])),
+    ("color.turquoise", Rgb([0x47, 0xc4, 0xd4])),
+    ("color.sea", Rgb([0x40, 0xc2, 0xae])),
+    ("color.mint", Rgb([0x6f, 0xd0, 0xa4])),
+    ("color.green", Rgb([0x62, 0xc2, 0x7d])),
+    ("color.light_green", Rgb([0x9c, 0xcc, 0x5f])),
+    ("color.lime", Rgb([0xc5, 0xd6, 0x50])),
+    ("color.sand", Rgb([0xd3, 0xb9, 0x8c])),
+    ("color.gray", Rgb([0xa0, 0xa6, 0xae])),
+    ("color.white", Rgb([0xe9, 0xe9, 0xe9])),
+];
+
+/// An accent has at least this contrast with [`BG`]: seen on it, and
+/// [`ON_ACC`] is read on the accent.
+pub const ACC_CONTRAST: f32 = 4.5;
+
+fn acc_id() -> egui::Id {
+    egui::Id::unique("accent")
+}
+
+/// Set at the start of each frame: the accent as chosen, made lighter when
+/// it is too dark.
+pub fn set_accent(ctx: &egui::Context, chosen: Rgb) {
+    let kept = ctx.data(|d| d.get_temp::<(Rgb, Color32)>(acc_id()));
+    if kept.is_none_or(|(of, _)| of != chosen) {
+        let shown = readable(rgb(chosen));
+        ctx.data_mut(|d| d.insert_temp(acc_id(), (chosen, shown)));
+    }
+}
+
+/// The one accent: the cut's edges and the selected fragment, nothing else.
+pub fn acc(ctx: &egui::Context) -> Color32 {
+    ctx.data(|d| d.get_temp::<(Rgb, Color32)>(acc_id()))
+        .map_or(ACC_DEFAULT, |(_, shown)| shown)
+}
+
+/// `c`, or when it is too dark to be seen on the window, the nearest lighter
+/// one of its hue: brighter first, then paler.
+pub fn readable(c: Color32) -> Color32 {
+    let seen = |c: Color32| contrast(c, BG) >= ACC_CONTRAST;
+    if seen(c) {
+        return c;
+    }
+    let [h, s, v] = to_hsv(c);
+    let steps = |from: f32, to: f32| (0..=255).map(move |k| from + (to - from) * k as f32 / 255.0);
+    let brighter = steps(v, 1.0).map(|v| from_hsv([h, s, v]));
+    let paler = steps(s, 0.0).map(|s| from_hsv([h, s, 1.0]));
+    brighter
+        .chain(paler)
+        .find(|c| seen(*c))
+        .unwrap_or(Color32::WHITE)
+}
+
+/// Hue, saturation and value of `c`, each 0 to 1.
+pub fn to_hsv(c: Color32) -> [f32; 3] {
+    let [r, g, b] = [c.r(), c.g(), c.b()].map(|v| f32::from(v) / 255.0);
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+    let d = most - least;
+    if d <= 0.0 {
+        return [0.0, 0.0, most];
+    }
+    let h = if most == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if most == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    [h / 6.0, d / most, most]
+}
+
+pub fn from_hsv([h, s, v]: [f32; 3]) -> Color32 {
+    let channel = |n: f32| {
+        let k = (n + h * 6.0).rem_euclid(6.0);
+        let v = v * (1.0 - s * k.min(4.0 - k).clamp(0.0, 1.0));
+        (v * 255.0).round() as u8
+    };
+    Color32::from_rgb(channel(5.0), channel(3.0), channel(1.0))
+}
+
+/// WCAG contrast of `fg` over `bg` (`fg` blended over `bg` first).
+pub fn contrast(fg: Color32, bg: Color32) -> f32 {
+    let lin = |v: f32| {
+        let v = v / 255.0;
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = |c: [f32; 3]| 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+    // Premultiplied: what shows is fg + bg * (1 - a).
+    let a = fg.a() as f32 / 255.0;
+    let shown = [fg.r(), fg.g(), fg.b()].map(f32::from);
+    let under = [bg.r(), bg.g(), bg.b()].map(f32::from);
+    let mixed = [0, 1, 2].map(|k| shown[k] + under[k] * (1.0 - a));
+    let (l1, l2) = (lum(mixed), lum(under));
+    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+}
+
 // --- Corner radii: one system.
 
 /// Every button, whatever its kind and state; the lists and fields egui
@@ -179,8 +314,8 @@ pub const R_CARD: u8 = 8;
 pub const R_CHECK: u8 = 3;
 /// Inner cell of the limit switch; audio rows of the compact window.
 pub const R_INNER: u8 = 4;
-/// Cut brackets.
-pub const R_BRACKET: f32 = 1.5;
+/// The frame around the cut: [`R`] of the tracks inside it and its line.
+pub const R_CUT: u8 = 8;
 
 // --- Grid.
 
@@ -213,7 +348,7 @@ pub const SIZE_BUTTON: f32 = 15.0;
 pub const SIZE_BODY: f32 = 13.0;
 /// Captions, notes and hints.
 pub const SIZE_CAPTION: f32 = 12.0;
-/// The «Бета» mark (SemiBold, in a frame): the one text below
+/// The «бета» mark (SemiBold, in a frame): the one text below
 /// [`MIN_TEXT`], a single short word.
 pub const SIZE_BADGE: f32 = 11.0;
 /// The least size of any text.
@@ -491,6 +626,11 @@ pub const ANIM_STEP_MS: f32 = 40.0;
 pub const ANIM_ITEM_MS: f32 = 140.0;
 /// Its tick is drawn.
 pub const ANIM_TICK_MS: f32 = 300.0;
+/// The timeline glides to where the wheel takes it (a setting).
+pub const ANIM_SCROLL_MS: f32 = 120.0;
+/// The handles of a narrow cut step out of its frame, and back in; a handle
+/// grows under the mouse, and shrinks after it.
+pub const ANIM_HANDLES_MS: f32 = 120.0;
 /// egui's own fades (tooltips, menus, drop-down lists).
 pub const ANIM_EGUI_S: f32 = 0.08;
 /// The curve of every transition: fast at first, slowing to a stop.
@@ -792,24 +932,46 @@ mod tests {
         );
     }
 
-    /// WCAG contrast of `fg` over `bg` (`fg` blended over `bg` first).
-    fn contrast(fg: Color32, bg: Color32) -> f32 {
-        let lin = |v: f32| {
-            let v = v / 255.0;
-            if v <= 0.040_45 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
+    #[test]
+    fn every_accent_is_seen_and_read_on() {
+        for (name, c) in ACCENTS {
+            assert_eq!(readable(rgb(c)), rgb(c), "{name} is shown as it is");
+        }
+        // Any colour at all, by its steps of 15.
+        let level = |k: u32| (k * 15) as u8;
+        for k in 0..18 * 18 * 18 {
+            let c = Color32::from_rgb(level(k % 18), level(k / 18 % 18), level(k / 324));
+            let shown = readable(c);
+            assert!(contrast(shown, BG) >= ACC_CONTRAST, "{c:?} {shown:?}");
+            assert!(contrast(ON_ACC, shown) >= ACC_CONTRAST, "{c:?} {shown:?}");
+            assert!(contrast(ON_ACC, hover(shown)) >= ACC_CONTRAST);
+            if contrast(c, BG) >= ACC_CONTRAST {
+                assert_eq!(shown, c);
             }
-        };
-        let lum = |c: [f32; 3]| 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
-        // Premultiplied: what shows is fg + bg * (1 - a).
-        let a = fg.a() as f32 / 255.0;
-        let shown = [fg.r(), fg.g(), fg.b()].map(f32::from);
-        let under = [bg.r(), bg.g(), bg.b()].map(f32::from);
-        let mixed = [0, 1, 2].map(|k| shown[k] + under[k] * (1.0 - a));
-        let (l1, l2) = (lum(mixed), lum(under));
-        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        }
+        // A dark one keeps its hue; black has none.
+        let [hue, ..] = to_hsv(readable(Color32::from_rgb(0, 0, 0x40)));
+        assert!((hue - 2.0 / 3.0).abs() < 0.01);
+        let gray = readable(Color32::BLACK);
+        assert!(gray.r() == gray.g() && gray.g() == gray.b());
+        // The statuses do not follow it.
+        let ctx = egui::Context::default();
+        assert_eq!(acc(&ctx), ACC_DEFAULT);
+        set_accent(&ctx, Rgb([0x5a, 0x95, 0xee]));
+        assert_eq!(acc(&ctx), Color32::from_rgb(0x5a, 0x95, 0xee));
+        assert_eq!(WARN, Color32::from_rgb(0xe9, 0xb4, 0x4c));
+        assert_eq!(OK, Color32::from_rgb(0x62, 0xc2, 0x7d));
+        assert_eq!(CLIP, Color32::from_rgb(0xe5, 0x48, 0x4d));
+    }
+
+    #[test]
+    fn colours_go_to_hsv_and_back() {
+        for k in 0..18 * 18 * 18_u32 {
+            let level = |k: u32| (k * 15) as u8;
+            let c = Color32::from_rgb(level(k % 18), level(k / 18 % 18), level(k / 324));
+            assert_eq!(from_hsv(to_hsv(c)), c);
+        }
+        assert_eq!(from_hsv([1.0, 1.0, 1.0]), Color32::from_rgb(255, 0, 0));
     }
 
     #[test]

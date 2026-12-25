@@ -1,9 +1,10 @@
-//! The timeline: ruler, thumbnails, waveforms, playhead and the two cut
-//! brackets, all on one time axis, with a column of track names on the left.
+//! The timeline: ruler, thumbnails, waveforms, playhead and the frame around
+//! the cut with a handle at each end, all on one time axis, with a column of
+//! track names on the left.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Mesh, Pos2, Rect, RichText, Sense, Shape,
-    Stroke, Ui, UiBuilder, pos2, vec2,
+    Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use framecut_core::config::WaveMode;
 use framecut_core::export::TrackSetting;
@@ -13,21 +14,36 @@ use framecut_core::timefmt::{ruler_step, tick_label, timecode};
 use framecut_core::tr;
 use framecut_core::waveform;
 
+use crate::anim::{self, Glide};
 use crate::media::{Media, ThumbKey, ThumbStore};
-use crate::theme::{self, ACC, BG, DIM, MUTED, SHADE, TEXT};
+use crate::theme::{self, BG, DIM, MUTED, SHADE, TEXT};
 use crate::widgets;
 
-/// How far left and right of its bar (pixels) a bracket can be grabbed: as
-/// wide as its grip under the mouse.
+/// How far left and right of its end of the cut (pixels) a handle can be
+/// grabbed, and how far outwards once it stands outside the frame.
 const HANDLE_HIT: f32 = 9.0;
-/// Brackets stand out this far above and below the tracks.
+const HANDLE_HIT_OUT: f32 = 12.0;
+/// The handles can be grabbed this far above and below the tracks too.
 const OVERHANG: f32 = 6.0;
-const SHELF: f32 = 12.0;
-const BAR: f32 = 3.0;
-/// The grip on a bracket' s bar: width, height, and both under the mouse.
-const GRIP: (f32, f32) = (14.0, 26.0);
-const GRIP_ACTIVE: (f32, f32) = (18.0, 32.0);
-const GRIP_RADIUS: u8 = 4;
+/// The line of the frame around the cut; it lies outside the tracks above
+/// and below them, and on their ends at the sides.
+const FRAME: f32 = 2.0;
+/// A handle is a short stick: its middle is this far from its end of the cut.
+const STICK_OFF: f32 = 6.0;
+/// Its width and height, and both under the mouse: it grows from one to the
+/// other. Only the look: where it can be grabbed stays the same.
+const STICK: (f32, f32) = (3.0, 18.0);
+const STICK_ACTIVE: (f32, f32) = (4.0, 24.0);
+/// A cut narrower than this has its handles outside the frame...
+const HANDLES_OUT: f32 = 52.0;
+/// ...until it is wider than this: between the two they stay where they are,
+/// so that they do not jump back and forth about one width.
+const HANDLES_IN: f32 = 60.0;
+/// The thin strip of the whole file over the ruler, and how far above and
+/// below it the cut on it can be taken; never narrower than this.
+const STRIP: f32 = 8.0;
+const STRIP_GRAB: (f32, f32) = (4.0, 8.0);
+const STRIP_GRAB_W: f32 = 12.0;
 /// Ruler labels are at least this far apart.
 const LABEL_GAP: f64 = 80.0;
 /// Ticks on the ruler: long ones with a label, short ones between them.
@@ -36,7 +52,7 @@ const MINOR_TICK: f32 = 4.0;
 /// The waveform is sampled every this many pixels.
 const WAVE_STEP: f32 = 2.0;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Handle {
     Start,
     End,
@@ -48,6 +64,15 @@ pub enum Drag {
     None,
     Scrub,
     Handle(Handle),
+    /// The whole cut, by its part of the strip over the ruler.
+    Whole,
+}
+
+impl Drag {
+    /// The cut or an end of it is dragged.
+    pub fn moves_cut(self) -> bool {
+        matches!(self, Drag::Handle(_) | Drag::Whole)
+    }
 }
 
 #[derive(Default)]
@@ -55,9 +80,10 @@ pub struct Output {
     /// The user clicked or dragged the playhead here.
     pub seek: Option<f64>,
     pub scrubbing: bool,
-    /// A bracket is being dragged and sits here.
+    /// A handle is being dragged and its end of the cut is here; or the whole
+    /// cut is, and it starts here.
     pub handle_moved: Option<f64>,
-    /// A drag (playhead or bracket) has just ended.
+    /// A drag (playhead or handle) has just ended.
     pub drag_ended: bool,
     pub tracks_changed: bool,
     /// The waveform switch by a track's name was clicked.
@@ -81,6 +107,9 @@ pub struct Look {
     pub wave: WaveMode,
     /// Track volumes in decibels or percent.
     pub volume_unit: framecut_core::gain::Unit,
+    /// The view glides to where the wheel or the playhead takes it (the
+    /// setting; only while windows may move, see [`anim::Gate`]).
+    pub smooth: bool,
 }
 
 /// The lowest and the natural height of the timeline with `audio` tracks.
@@ -93,10 +122,34 @@ pub fn heights(look: Look, audio: usize) -> (f32, f32) {
     (low.height(audio), dims.height(audio))
 }
 
+/// How a handle was taken: it keeps its distance to the mouse, and a press
+/// alone moves nothing.
+#[derive(Clone, Copy, Default)]
+struct Grab {
+    /// The mouse, less the end of the cut, when pressed.
+    offset: f32,
+    x: f32,
+    view: [f64; 2],
+    /// The time under the mouse and the cut, when pressed.
+    time: f64,
+    cut: (f64, f64),
+    moved: bool,
+}
+
 pub struct Timeline {
-    pub view_start: f64,
-    pub view_span: f64,
+    /// The part of the file in view: its start and its length, seconds.
+    view: Glide,
+    /// [`Look::smooth`] as last drawn, if it could be.
+    smooth: bool,
+    /// The pass the mouse was last over the tracks in.
+    hovered_in: Option<u64>,
+    /// The wheel's turns taken from egui ([`Self::take_wheel`]).
+    wheel: Vec<egui::Event>,
     pub drag: Drag,
+    grab: Grab,
+    /// The handles stand outside the frame, and how far out they are (0–1).
+    handles_out: bool,
+    handles: Glide,
     /// Each track's waveform as last drawn: made again only when the view,
     /// the track or what is read of the sound changes.
     waves: Vec<(WaveKey, std::sync::Arc<Mesh>)>,
@@ -105,7 +158,7 @@ pub struct Timeline {
     rooms_ppp: f32,
     /// The clock the widths were measured for (frames or milliseconds).
     rooms_clock: framecut_core::timefmt::Clock,
-    /// The times under the brackets as text, for the cut they were made of.
+    /// The times under the frame as text, for the cut they were made of.
     times: Option<((u64, u64), [String; 3])>,
 }
 
@@ -150,7 +203,7 @@ impl Dims {
         } else {
             Self {
                 header_w: 132.0,
-                strip_h: if look.fragments { 8.0 + 12.0 } else { 0.0 },
+                strip_h: if look.fragments { STRIP + 12.0 } else { 0.0 },
                 ruler_h: 22.0,
                 video_h: 48.0,
                 audio_h: 40.0,
@@ -161,7 +214,7 @@ impl Dims {
         }
     }
 
-    /// From the top of the ruler to the first track: room for the brackets' tops.
+    /// From the top of the ruler to the first track: room for the handles' tops.
     fn tracks_top(&self) -> f32 {
         self.strip_h + self.ruler_h + OVERHANG + 2.0
     }
@@ -223,48 +276,6 @@ fn shade(painter: &egui::Painter, track: Rect, x: std::ops::RangeInclusive<f32>,
     );
 }
 
-/// A cut bracket `[` or `]` at `x`, from `top` to `bottom`, with a grip on
-/// the middle of its bar: a rounded insert with 2 × 3 dots. Under the mouse
-/// and while dragged the bar and the grip are larger.
-fn bracket(painter: &egui::Painter, handle: Handle, x: f32, top: f32, bottom: f32, active: bool) {
-    let color = if active { theme::hover(ACC) } else { ACC };
-    let bar_w = if active { BAR + 1.0 } else { BAR };
-    let bar = Rect::from_x_y_ranges((x - bar_w / 2.0)..=(x + bar_w / 2.0), top..=bottom);
-    let rounding = CornerRadius::same(theme::R_BRACKET.round() as u8);
-    painter.rect_filled(bar, rounding, color);
-    let (from, to) = match handle {
-        Handle::Start => (bar.left(), bar.left() + SHELF),
-        Handle::End => (bar.right() - SHELF, bar.right()),
-    };
-    for y in [top, bottom - BAR] {
-        painter.rect_filled(
-            Rect::from_x_y_ranges(from..=to, y..=(y + BAR)),
-            rounding,
-            color,
-        );
-    }
-    let grip = grip_rect(x, top, bottom, active);
-    painter.rect_filled(grip, CornerRadius::same(GRIP_RADIUS), color);
-    let (dx, dy, r) = if active {
-        (3.0, 6.0, 1.25)
-    } else {
-        (2.5, 5.0, 1.0)
-    };
-    for col in [-dx, dx] {
-        for row in [-dy, 0.0, dy] {
-            painter.circle_filled(grip.center() + vec2(col, row), r, BG);
-        }
-    }
-}
-
-/// Where a bracket's grip is: centred on its bar, never taller than the bar
-/// between its two shelves.
-fn grip_rect(x: f32, top: f32, bottom: f32, active: bool) -> Rect {
-    let (w, h) = if active { GRIP_ACTIVE } else { GRIP };
-    let h = h.min((bottom - top - 2.0 * BAR).max(0.0));
-    Rect::from_center_size(pos2(x, (top + bottom) / 2.0), vec2(w, h))
-}
-
 /// The waveform's outline: per column the loudest level either way, times
 /// `gain`, within 0..=1, averaged with its neighbours (3 points) to smooth
 /// it. `None` where the sound is not read yet.
@@ -324,12 +335,63 @@ fn wave_mesh(
     }
     mesh
 }
+
+/// The part of the file from `start`, `span` long, within the file and not
+/// closer than it can be zoomed in.
+fn clamp_view([start, span]: [f64; 2], duration: f64, width: f32, frame: f64) -> [f64; 2] {
+    // Zoomed in fully, a frame is about 60 pixels wide.
+    let min_span = (frame * width as f64 / 60.0).max(frame * 4.0).min(duration);
+    let span = span.clamp(min_span, duration);
+    [start.clamp(0.0, (duration - span).max(0.0)), span]
+}
+
+/// What wheel events scroll and zoom by, all at once: as egui counts them
+/// ([`egui::InputState::smooth_scroll_delta`] and `zoom_delta`), without
+/// spreading them over the next frames.
+fn wheel_sum(events: &[egui::Event], options: &egui::InputOptions, page: f32) -> (egui::Vec2, f32) {
+    let (mut scroll, mut zoom) = (egui::Vec2::ZERO, 1.0);
+    for event in events {
+        let egui::Event::MouseWheel {
+            unit,
+            delta,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let delta = match unit {
+            egui::MouseWheelUnit::Point => *delta,
+            egui::MouseWheelUnit::Line => options.line_scroll_speed * *delta,
+            egui::MouseWheelUnit::Page => page * *delta,
+        };
+        let both = delta.x + delta.y;
+        if modifiers.matches_any(options.zoom_modifier) {
+            zoom *= (options.scroll_zoom_speed * both).exp();
+            continue;
+        }
+        let across = modifiers.matches_any(options.horizontal_scroll_modifier);
+        let down = modifiers.matches_any(options.vertical_scroll_modifier);
+        scroll += match (across, down) {
+            (true, false) => vec2(both, 0.0),
+            (false, true) => vec2(0.0, both),
+            _ => delta,
+        };
+    }
+    (scroll, zoom)
+}
+
 impl Timeline {
     pub fn new(duration: f64) -> Self {
         Self {
-            view_start: 0.0,
-            view_span: duration,
+            view: Glide::still([0.0, duration]),
+            smooth: false,
+            hovered_in: None,
+            wheel: Vec::new(),
             drag: Drag::None,
+            grab: Grab::default(),
+            handles_out: false,
+            handles: Glide::still([0.0; 2]),
             waves: Vec::new(),
             label_rooms: Vec::new(),
             rooms_ppp: 0.0,
@@ -339,28 +401,51 @@ impl Timeline {
     }
 
     pub fn fit(&mut self, duration: f64) {
-        self.view_start = 0.0;
-        self.view_span = duration;
+        self.view.jump([0.0, duration]);
     }
 
-    fn clamp(&mut self, duration: f64, width: f32, frame: f64) {
-        // Zoomed in fully, a frame is about 60 pixels wide.
-        let min_span = (frame * width as f64 / 60.0).max(frame * 4.0).min(duration);
-        self.view_span = self.view_span.clamp(min_span, duration);
-        self.view_start = self
-            .view_start
-            .clamp(0.0, (duration - self.view_span).max(0.0));
+    /// The part of the file in view, as drawn, and where it is going.
+    #[cfg(test)]
+    pub fn views(&self) -> [[f64; 2]; 2] {
+        [self.view.now(), self.view.target()]
+    }
+
+    /// The view goes to `to`: gliding there, or at once.
+    fn head_for(&mut self, to: [f64; 2]) {
+        if self.smooth {
+            self.view.go(to);
+        } else {
+            self.view.jump(to);
+        }
     }
 
     /// Scrolls so that `t` is visible, used to follow playback.
     pub fn follow(&mut self, t: f64) {
-        if t < self.view_start || t > self.view_start + self.view_span {
-            self.view_start = t - self.view_span * 0.05;
+        let [start, span] = self.view.target();
+        if t < start || t > start + span {
+            self.head_for([t - span * 0.05, span]);
         }
     }
 
-    /// The timeline: ruler, the picture row and a row per audio track, the cut
-    /// brackets with their times under them, and the track names on the left.
+    /// Before egui sees a frame's input: takes the wheel's turns over the
+    /// timeline while it glides. egui would spread each over 0.1 s by itself
+    /// and draw as often as the screen can meanwhile.
+    pub fn take_wheel(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.wheel.clear();
+        // Drawn with the mouse over it in the pass before this one.
+        let over = self
+            .hovered_in
+            .is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr());
+        if !self.smooth || !over {
+            return;
+        }
+        let wheel = |e: &mut egui::Event| matches!(e, egui::Event::MouseWheel { .. });
+        self.wheel.extend(input.events.extract_if(.., wheel));
+    }
+
+    /// The timeline: ruler, the picture row and a row per audio track, the
+    /// frame around the cut with its times under it, and the track names on
+    /// the left.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -389,20 +474,27 @@ impl Timeline {
         let left = rect.left() + dims.header_w;
         let tracks_top = rect.top() + dims.tracks_top();
         let tracks_bottom = tracks_top + dims.tracks_height(audio_rows);
-        // Where the mouse scrubs: ruler and tracks. The brackets' zones lie on
-        // top of it, only as high as the brackets themselves.
+        // Where the mouse scrubs: ruler and tracks. The handles' zones lie on
+        // top of it, a little higher and lower than the tracks.
         let lanes = Rect::from_x_y_ranges(
             lanes_x.clone(),
             (rect.top() + dims.strip_h)..=(tracks_bottom + OVERHANG),
         );
-        self.clamp(duration, width, frame);
+        let fit = |view: [f64; 2]| clamp_view(view, duration, width, frame);
+        self.smooth = look.smooth && anim::gate(ui.ctx()).windows;
+        self.view.within(fit);
 
         // Wheel: zoom around the mouse; Shift+wheel or a horizontal swipe: scroll.
+        let wheel = std::mem::take(&mut self.wheel);
+        self.hovered_in = None;
         if ui.rect_contains_pointer(lanes) {
+            self.hovered_in = Some(ui.ctx().cumulative_pass_nr());
+            let options = ui.ctx().options(|o| o.input_options);
             let (scroll, zoom, shift, hover) = ui.input(|i| {
+                let (taken, zoomed) = wheel_sum(&wheel, &options, i.viewport_rect().height());
                 (
-                    i.smooth_scroll_delta,
-                    i.zoom_delta(),
+                    i.smooth_scroll_delta + taken,
+                    i.zoom_delta() * zoomed,
                     i.modifiers.shift,
                     i.pointer.hover_pos(),
                 )
@@ -414,32 +506,54 @@ impl Timeline {
                 factor *= (scroll.y as f64 * 0.004).exp();
                 scroll.x
             };
+            let mut to = self.view.target();
             if (factor - 1.0).abs() > 1e-6 {
                 let x = hover.map_or(lanes.center().x, |p| p.x.clamp(lanes.left(), lanes.right()));
                 let frac = ((x - left) / width) as f64;
-                let anchor = self.view_start + frac * self.view_span;
-                self.view_span /= factor;
-                self.clamp(duration, width, frame);
-                self.view_start = anchor - frac * self.view_span;
+                // What is under the mouse now stays there, all the way: both
+                // ends of the way have it there, and between them the start
+                // and the length change in step.
+                let [start, span] = self.view.now();
+                let anchor = start + frac * span;
+                to[1] = fit([to[0], to[1] / factor])[1];
+                to[0] = anchor - frac * to[1];
             }
             if pan_px != 0.0 {
-                self.view_start -= pan_px as f64 / width as f64 * self.view_span;
+                to[0] -= pan_px as f64 / width as f64 * to[1];
             }
-            self.clamp(duration, width, frame);
+            self.head_for(fit(to));
+        }
+        let now = ui.input(|i| i.time);
+        let scroll_secs = if self.smooth {
+            theme::ANIM_SCROLL_MS / 1000.0
+        } else {
+            0.0
+        };
+        if self.view.step(now, scroll_secs) {
+            ui.ctx()
+                .request_repaint_after(anim::frame_interval(ui.ctx()));
         }
 
-        // Pointer: two kinds of places. The brackets can be grabbed only on
-        // themselves (their bar ±8 points, from the top of their overhang to
-        // its bottom); everywhere else over the ruler and the tracks a press
-        // moves the playhead. Each is a widget of its own; the brackets come
-        // after the scrub area, so egui gives a press on them to them.
-        let t2x = |s: &Self, t: f64| left + ((t - s.view_start) / s.view_span) as f32 * width;
-        let x2t = |s: &Self, x: f32| s.view_start + ((x - left) / width) as f64 * s.view_span;
-        let (pressed, down, pointer) = ui.input(|i| {
+        // Pointer: two kinds of places. The handles can be grabbed only about
+        // their ends of the cut (see `handle_zones`); everywhere else over the
+        // ruler and the tracks a press moves the playhead. Each is a widget of
+        // its own; the handles come after the scrub area, so egui gives a
+        // press on them to them. Dragging goes by the view as it is drawn,
+        // also while it glides, so what is dragged stays under the mouse.
+        let t2x = |s: &Self, t: f64| {
+            let [start, span] = s.view.now();
+            left + ((t - start) / span) as f32 * width
+        };
+        let x2t = |s: &Self, x: f32| {
+            let [start, span] = s.view.now();
+            start + ((x - left) / width) as f64 * span
+        };
+        let (pressed, down, pointer, origin) = ui.input(|i| {
             (
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
                 i.pointer.interact_pos(),
+                i.pointer.press_origin(),
             )
         });
         let scrub = ui.interact(
@@ -448,11 +562,9 @@ impl Timeline {
             Sense::click_and_drag(),
         );
         let (b_top, b_bottom) = (tracks_top - OVERHANG, tracks_bottom + OVERHANG);
-        let grips = handle_zones(
-            (t2x(self, sel.0), t2x(self, sel.1)),
-            (b_top, b_bottom),
-            (left - HANDLE_HIT)..=(rect.right()),
-        );
+        let ends = (t2x(self, sel.0), t2x(self, sel.1));
+        self.handles_out = handles_out(self.handles_out, ends.1 - ends.0);
+        let grips = handle_zones(ends, (b_top, b_bottom), lanes.x_range(), self.handles_out);
         let grips: Vec<(Handle, egui::Response)> = grips
             .into_iter()
             .filter_map(|(handle, zone)| {
@@ -464,6 +576,14 @@ impl Timeline {
                 Some((handle, ui.interact(zone, id, Sense::click_and_drag())))
             })
             .collect();
+        // The cut on the strip of the whole file moves whole.
+        let strip = Rect::from_x_y_ranges(lanes_x.clone(), rect.top()..=(rect.top() + STRIP));
+        let whole = strip_zone(ends, strip)
+            .filter(|_| look.fragments)
+            .map(|zone| {
+                let id = ui.scope_id().with("timeline-whole");
+                ui.interact(zone, id, Sense::click_and_drag())
+            });
         // A press (or a click quicker than a frame) picks what it moves.
         if self.drag == Drag::None {
             // The left button only, as before.
@@ -472,37 +592,81 @@ impl Timeline {
             };
             if let Some((handle, _)) = grips.iter().find(|(_, r)| grabbed(r)) {
                 self.drag = Drag::Handle(*handle);
+            } else if whole.as_ref().is_some_and(grabbed) {
+                self.drag = Drag::Whole;
             } else if grabbed(&scrub) {
                 self.drag = Drag::Scrub;
             }
+            let end = match self.drag {
+                Drag::Handle(Handle::End) => ends.1,
+                _ => ends.0,
+            };
+            let x = origin.or(pointer).map_or(end, |p| p.x);
+            self.grab = Grab {
+                offset: x - end,
+                x,
+                view: self.view.now(),
+                time: x2t(self, x),
+                cut: *sel,
+                moved: false,
+            };
+        }
+        let whole_lit = self.drag == Drag::Whole
+            || (self.drag == Drag::None && whole.as_ref().is_some_and(|r| r.hovered()));
+        if whole_lit {
+            ui.ctx().set_cursor_icon(if self.drag == Drag::Whole {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            });
         }
         let hovered_handle = grips
             .iter()
             .find(|(_, r)| r.hovered())
             .map(|(handle, _)| *handle)
             .filter(|_| self.drag == Drag::None);
-        if hovered_handle.is_some() || matches!(self.drag, Drag::Handle(_)) {
+        let held = matches!(self.drag, Drag::Handle(_));
+        if hovered_handle.is_some() || held {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
         if self.drag != Drag::None {
             // A quick click can press and release within one frame: it still counts.
             match pointer.filter(|_| down || pressed) {
                 Some(p) => {
+                    let handle = matches!(self.drag, Drag::Handle(_));
+                    let x = if handle { p.x - self.grab.offset } else { p.x };
+                    self.grab.moved |= p.x != self.grab.x || self.view.now() != self.grab.view;
                     // Dragging past an edge scrolls the view.
-                    let edge = if p.x < lanes.left() {
-                        p.x - lanes.left()
-                    } else if p.x > lanes.right() {
-                        p.x - lanes.right()
+                    let edge = if x < lanes.left() {
+                        x - lanes.left()
+                    } else if x > lanes.right() {
+                        x - lanes.right()
                     } else {
                         0.0
                     };
-                    if edge != 0.0 {
-                        self.view_start += edge as f64 / width as f64 * self.view_span * 0.15;
-                        self.clamp(duration, width, frame);
+                    if edge != 0.0 && (self.drag == Drag::Scrub || self.grab.moved) {
+                        let [start, span] = self.view.now();
+                        let by = edge as f64 / width as f64 * span * 0.15;
+                        self.view.jump(fit([start + by, span]));
                         ui.ctx().request_repaint();
                     }
-                    let t = x2t(self, p.x.clamp(lanes.left(), lanes.right())).clamp(0.0, duration);
+                    let t = x2t(self, x.clamp(lanes.left(), lanes.right())).clamp(0.0, duration);
                     match self.drag {
+                        // Pressed and not moved yet: the cut stays as it is.
+                        Drag::Handle(h) if !self.grab.moved => {
+                            out.handle_moved = Some(match h {
+                                Handle::Start => sel.0,
+                                Handle::End => sel.1,
+                            });
+                        }
+                        Drag::Whole => {
+                            if self.grab.moved {
+                                let (from, to) = self.grab.cut;
+                                let start = from + t - self.grab.time;
+                                *sel = place_whole(media, start, to - from, duration, frame, fast);
+                            }
+                            out.handle_moved = Some(sel.0);
+                        }
                         Drag::Scrub => {
                             out.seek = Some(t);
                             out.scrubbing = true;
@@ -525,10 +689,21 @@ impl Timeline {
             }
         }
 
-        let (vs, span) = (self.view_start, self.view_span);
+        // The handle to draw large: the one dragged, wherever the mouse is;
+        // let go of, the one the mouse is on, in that very frame already, or
+        // it would shrink a little and grow again.
+        let large = match self.drag {
+            Drag::Handle(handle) => Some(handle),
+            _ if held => grips
+                .iter()
+                .find(|(_, r)| r.contains_pointer())
+                .map(|(handle, _)| *handle),
+            _ => hovered_handle,
+        };
+
+        let [vs, span] = self.view.now();
         let ve = vs + span;
         let x_of = |t: f64| left + ((t - vs) / span) as f32 * width;
-        let strip = Rect::from_x_y_ranges(lanes_x.clone(), rect.top()..=(rect.top() + 8.0));
         let ruler = Rect::from_x_y_ranges(
             lanes_x.clone(),
             (rect.top() + dims.strip_h)..=(rect.top() + dims.strip_h + dims.ruler_h),
@@ -542,6 +717,7 @@ impl Timeline {
         let painter = ui.painter_at(rect);
         let (hs, he) = (x_of(sel.0), x_of(sel.1));
 
+        let accent = theme::acc(ui.ctx());
         // Fragments: the whole file, the selected one in the accent.
         if look.fragments {
             let file = Rect::from_x_y_ranges(
@@ -554,7 +730,12 @@ impl Timeline {
                 strip.y_range(),
             );
             if active.width() > 0.0 {
-                painter.rect_filled(active, CornerRadius::same(4), ACC);
+                let color = if whole_lit {
+                    theme::hover(accent)
+                } else {
+                    accent
+                };
+                painter.rect_filled(active, CornerRadius::same(4), color);
             }
         }
 
@@ -569,7 +750,7 @@ impl Timeline {
             self.rooms_ppp = ctx.pixels_per_point();
             self.rooms_clock = clock;
             self.label_rooms.clear();
-            // The times under the brackets are written anew too.
+            // The times under the frame are written anew too.
             self.times = None;
         }
         let rooms = std::cell::RefCell::new(std::mem::take(&mut self.label_rooms));
@@ -634,7 +815,7 @@ impl Timeline {
             &mut media.thumbs,
             &info,
             video,
-            (vs, span),
+            [(vs, span), self.view.target().into()],
             duration,
             look.hold_thumbs,
         );
@@ -735,7 +916,8 @@ impl Timeline {
 
         // Keyframe marks once zoomed in enough to tell them apart.
         if look.keyframes && span <= 600.0 {
-            media.need_index(vs, ve);
+            let [from, length] = self.view.target();
+            media.need_index(from, from + length);
             let index = lock(&media.index);
             let keys = index.keyframes_between(vs, ve);
             if (keys.len() as f32) < width / 5.0 {
@@ -774,16 +956,45 @@ impl Timeline {
             }
         }
 
-        // Brackets.
-        for (handle, x) in [(Handle::Start, hs), (Handle::End, he)] {
-            if x < lanes.left() - SHELF || x > lanes.right() + SHELF {
-                continue;
+        // The frame around the cut, open where the cut goes on out of view,
+        // and its handles.
+        self.handles_out = handles_out(self.handles_out, he - hs);
+        self.handles
+            .go([f64::from(u8::from(self.handles_out)), 0.0]);
+        let handles_secs = anim::secs(ui.ctx(), anim::Kind::Window, theme::ANIM_HANDLES_MS);
+        if self.handles.step(now, handles_secs) {
+            ui.ctx()
+                .request_repaint_after(anim::frame_interval(ui.ctx()));
+        }
+        let out_by = self.handles.now()[0] as f32;
+        // Both every frame, in view or not: neither is left halfway.
+        let grown = [Handle::Start, Handle::End].map(|handle| {
+            let id = ui.scope_id().with(("timeline-stick", handle));
+            let to = f32::from(u8::from(large == Some(handle)));
+            let ms = theme::ANIM_HANDLES_MS;
+            anim::value(ui.ctx(), id, to, ms, anim::Kind::Window)
+        });
+        let tall = (tracks_top - FRAME)..=(tracks_bottom + FRAME);
+        if let Some((frame, clip)) = cut_frame((hs, he), tall, lanes.x_range()) {
+            let radius = f32::from(theme::R_CUT).min(frame.width() / 2.0) as u8;
+            ui.painter_at(clip).rect_stroke(
+                frame,
+                CornerRadius::same(radius),
+                Stroke::new(FRAME, accent),
+                StrokeKind::Inside,
+            );
+            let around = ui.painter_at(rect.expand2(vec2(HANDLE_HIT_OUT, 0.0)));
+            let ends = [(Handle::Start, hs), (Handle::End, he)];
+            for ((handle, x), grown) in ends.into_iter().zip(grown) {
+                if !in_view(x, lanes.x_range()) {
+                    continue;
+                }
+                let sizes = [false, true].map(|large| stick_rect(handle, x, frame, out_by, large));
+                stick(&around, sizes, out_by, grown);
             }
-            let active = self.drag == Drag::Handle(handle) || hovered_handle == Some(handle);
-            bracket(&painter, handle, x, b_top, b_bottom, active);
         }
 
-        // Start and end under the brackets, the length between them.
+        // Start and end under the frame, the length between them.
         let times_y = b_bottom + dims.times_h / 2.0 + 2.0;
         let cut = (sel.0.to_bits(), sel.1.to_bits());
         if self.times.as_ref().is_none_or(|(at, _)| *at != cut) {
@@ -813,15 +1024,15 @@ impl Timeline {
         ));
         let (sw, ew, lw) = (start_g.size().x, end_g.size().x, len_g.size().x);
         let (min_x, max_x) = (lanes.left(), lanes.right());
-        // Normally the start's text begins at its bracket and the end's text ends at its own.
+        // Normally the start's text begins at its end of the frame and the end's text ends at its own.
         // Not `clamp`: lanes narrower than the texts would make it panic.
         let within = |x: f32, low: f32, high: f32| x.min(high).max(low);
-        let mut start_x = within(hs - BAR / 2.0, min_x, max_x - sw);
-        let mut end_x = within(he + BAR / 2.0 - ew, min_x, max_x - ew);
+        let mut start_x = within(hs, min_x, max_x - sw);
+        let mut end_x = within(he - ew, min_x, max_x - ew);
         if start_x + sw + 12.0 > end_x {
             // Too close: the times move outwards.
-            start_x = within(hs + BAR / 2.0 - sw, min_x, max_x - sw - ew - 12.0);
-            end_x = within(he - BAR / 2.0, start_x + sw + 12.0, max_x - ew);
+            start_x = within(hs - sw, min_x, max_x - sw - ew - 12.0);
+            end_x = within(he, start_x + sw + 12.0, max_x - ew);
         }
         let row_top = |g: &std::sync::Arc<egui::Galley>| times_y - g.size().y / 2.0;
         let len_x = within((hs + he) / 2.0 - lw / 2.0, min_x, max_x - lw);
@@ -850,6 +1061,20 @@ impl Timeline {
                 1.2,
                 TEXT,
             );
+        }
+
+        // While the cut or an end is dragged, its length over its right end.
+        if self.drag.moves_cut() {
+            let text = painter.layout_job(theme::tabular(
+                ui.ctx(),
+                &self.times.as_ref().expect("made above").1[2],
+                theme::semibold(theme::SIZE_CAPTION),
+                theme::ON_ACC,
+            ));
+            let size = text.size() + 2.0 * PLATE_PAD;
+            let plate = plate_rect(he, size, lanes.x_range(), rect.top()..=tracks_top - FRAME);
+            painter.rect_filled(plate, CornerRadius::same(theme::R_INNER), accent);
+            painter.galley(plate.min + PLATE_PAD, text, theme::ON_ACC);
         }
 
         // Track names: a click mutes; under each audio name its volume.
@@ -1023,31 +1248,144 @@ fn wave_switch(
     response.on_hover_text(hint)
 }
 
-/// Where each bracket can be grabbed: its bar `x` ±[`HANDLE_HIT`] across, `y`
-/// (top of the overhang to its bottom) down, cut to `clip` across. Brackets
-/// closer than two zones split the room between them in the middle, so the
-/// two never overlap. `None`: the bracket is out of sight.
+/// Where each handle can be grabbed: its end of the cut `x` ±[`HANDLE_HIT`]
+/// across (further outwards when it stands `out`side the frame), `y` (a
+/// little over the tracks to a little under them) down, cut across to the
+/// `lanes` with as much room beside them. Handles closer than two zones split
+/// the room between them in the middle, so the two never overlap. `None`: the
+/// handle is out of sight.
 fn handle_zones(
     x: (f32, f32),
     y: (f32, f32),
-    clip: std::ops::RangeInclusive<f32>,
+    lanes: egui::Rangef,
+    out: bool,
 ) -> [(Handle, Option<Rect>); 2] {
     let (hs, he) = x;
     let mid = (hs + he) / 2.0;
+    let reach = if out { HANDLE_HIT_OUT } else { HANDLE_HIT };
     let zone = |from: f32, to: f32| {
-        let (from, to) = (from.max(*clip.start()), to.min(*clip.end()));
+        let (from, to) = (from.max(lanes.min - reach), to.min(lanes.max + reach));
         (to > from).then(|| Rect::from_x_y_ranges(from..=to, y.0..=y.1))
     };
     [
-        (
-            Handle::Start,
-            zone(hs - HANDLE_HIT, (hs + HANDLE_HIT).min(mid)),
-        ),
-        (
-            Handle::End,
-            zone((he - HANDLE_HIT).max(mid), he + HANDLE_HIT),
-        ),
+        (Handle::Start, zone(hs - reach, (hs + HANDLE_HIT).min(mid))),
+        (Handle::End, zone((he - HANDLE_HIT).max(mid), he + reach)),
     ]
+}
+
+/// Where the whole cut, its ends at `x`, can be taken on the `strip` of the
+/// file: higher than the strip itself, and wide enough for a short cut too.
+/// `None`: the cut is out of view.
+fn strip_zone((hs, he): (f32, f32), strip: Rect) -> Option<Rect> {
+    let (from, to) = (hs.max(strip.left()), he.min(strip.right()));
+    if to < from {
+        return None;
+    }
+    let more = (STRIP_GRAB_W - (to - from)).max(0.0) / 2.0;
+    let (up, down) = STRIP_GRAB;
+    Some(Rect::from_x_y_ranges(
+        (from - more)..=(to + more),
+        (strip.top() - up)..=(strip.bottom() + down),
+    ))
+}
+
+/// Whether the handles of a cut `width` pixels wide stand outside its frame,
+/// having stood there or not (`was`).
+fn handles_out(was: bool, width: f32) -> bool {
+    width < if was { HANDLES_IN } else { HANDLES_OUT }
+}
+
+/// Whether an end of the cut at `x` is in view, its line on the edge too.
+fn in_view(x: f32, lanes: egui::Rangef) -> bool {
+    x >= lanes.min - 0.5 && x <= lanes.max + 0.5
+}
+
+/// The frame around the cut from `hs` to `he`, `y` high, and what of it is
+/// drawn: an end out of view leaves it open there. Never narrower than its
+/// two lines. `None`: the cut is out of view.
+fn cut_frame(
+    (hs, he): (f32, f32),
+    y: std::ops::RangeInclusive<f32>,
+    lanes: egui::Rangef,
+) -> Option<(Rect, Rect)> {
+    if he < lanes.min - 0.5 || hs > lanes.max + 0.5 {
+        return None;
+    }
+    // Ends far out of view are not told apart by pixels: near is enough.
+    let far = 4.0 * f32::from(theme::R_CUT);
+    let (from, to) = (hs.max(lanes.min - far), he.min(lanes.max + far));
+    let short = (2.0 * FRAME - (to - from)).max(0.0) / 2.0;
+    let frame = Rect::from_x_y_ranges((from - short)..=(to + short), y);
+    let mut clip = frame.expand(1.0);
+    if !in_view(hs, lanes) {
+        clip.min.x = lanes.min;
+    }
+    if !in_view(he, lanes) {
+        clip.max.x = lanes.max;
+    }
+    Some((frame, clip))
+}
+
+/// A handle of the cut's end at `x`: a stick in the middle of the frame's
+/// height, inside the frame (`out` 0), outside it (1) or on its way.
+fn stick_rect(handle: Handle, x: f32, frame: Rect, out: f32, large: bool) -> Rect {
+    let inwards = match handle {
+        Handle::Start => 1.0,
+        Handle::End => -1.0,
+    };
+    let (w, h) = if large { STICK_ACTIVE } else { STICK };
+    let h = h.min((frame.height() - 4.0 * FRAME).max(0.0));
+    let x = x + inwards * STICK_OFF * (1.0 - 2.0 * out);
+    Rect::from_center_size(pos2(x, frame.center().y), vec2(w, h))
+}
+
+/// Draws a handle: light with a dark edge on the picture, in the accent
+/// outside the frame. It is as large as the first of `sizes` (`grown` 0), as
+/// the second (1) or on its way.
+fn stick(painter: &egui::Painter, sizes: [Rect; 2], out: f32, grown: f32) {
+    let fill = |around: f32, color: Color32| {
+        let [small, large] = sizes.map(|r| r.expand(around));
+        let still = grown <= 0.0 || grown >= 1.0;
+        let rect = if grown <= 0.0 {
+            small
+        } else if still {
+            large
+        } else {
+            // Rectangles are drawn on whole pixels, and this one grows by a
+            // few of them only: it would go in jerks. So it goes between them,
+            // from where the small one is drawn to where the large one is.
+            let [small, large] = [small, large].map(|r| theme::snap(painter.ctx(), r));
+            small.lerp_towards(&large, grown)
+        };
+        let round = CornerRadius::same((rect.width() / 2.0).round() as u8);
+        let shape = egui::epaint::RectShape::filled(rect, round, color);
+        painter.add(if still {
+            shape
+        } else {
+            shape.with_round_to_pixels(false)
+        });
+    };
+    let accent = theme::acc(painter.ctx());
+    let accent = anim::mix(accent, theme::hover(accent), grown);
+    fill(1.0, BG.gamma_multiply(0.7 * (1.0 - out)));
+    fill(0.0, anim::mix(TEXT, accent, out));
+}
+
+/// The room around the length on its plate.
+const PLATE_PAD: egui::Vec2 = vec2(6.0, 1.5);
+
+/// Where the plate with the cut's length goes: over the cut's right end `x`,
+/// just above the bottom of `room`, whole within the `lanes`.
+fn plate_rect(
+    x: f32,
+    size: egui::Vec2,
+    lanes: egui::Rangef,
+    room: std::ops::RangeInclusive<f32>,
+) -> Rect {
+    // Not `clamp`: lanes narrower than the plate would make it panic.
+    let left = (x - size.x / 2.0).min(lanes.max - size.x).max(lanes.min);
+    let top = (room.end() - 3.0 - size.y).max(*room.start());
+    Rect::from_min_size(pos2(left, top), size)
 }
 
 /// The start of the cut. In the fast mode it sticks to keyframes, because a copy
@@ -1069,30 +1407,51 @@ fn place_start(media: &Media, t: f64, end: f64, frame: f64, fast: bool) -> f64 {
     s.max(0.0)
 }
 
+/// The whole cut, `length` long, moved to `start`: within the file, as long
+/// as it was; in the fast mode its start sticks to keyframes.
+fn place_whole(
+    media: &Media,
+    start: f64,
+    length: f64,
+    duration: f64,
+    frame: f64,
+    fast: bool,
+) -> (f64, f64) {
+    // The start may be anywhere up to the last place the cut fits in.
+    let last = (duration - length).max(0.0);
+    let start = place_start(media, start.max(0.0), last + frame, frame, fast).min(last);
+    (start, (start + length).min(duration))
+}
+
 fn draw_thumbnails(
     painter: &egui::Painter,
     thumbs: &mut ThumbStore,
     info: &framecut_core::MediaInfo,
     lane: Rect,
-    (vs, span): (f64, f64),
+    // The view, and where it will stop when it glides: only the thumbnails
+    // there are asked for.
+    [(vs, span), goal]: [(f64, f64); 2],
     duration: f64,
     hold: bool,
 ) {
     let (tw, th) = thumbs.size;
     let thumb_w = tw as f32 * lane.height() / th as f32;
-    let pps = lane.width() as f64 / span;
     let fps = info.video.fps();
-    let mut step_frames: u64 = 1;
-    while (step_frames as f64 / fps) * pps < thumb_w as f64 {
-        step_frames *= 2;
-    }
-    let slot = step_frames as f64 / fps;
-    // Coarse grids show the nearest earlier keyframe: much faster to decode.
-    let exact = slot < 4.0;
-    let first = (vs / slot).floor().max(0.0) as u64;
-    let last = ((vs + span).min(duration - 1e-6) / slot).floor().max(0.0) as u64;
-    let center = vs + span / 2.0;
-    let mut wanted: Vec<ThumbKey> = (first..=last).map(|i| (i * step_frames, exact)).collect();
+    let grid = |(vs, span): (f64, f64)| {
+        let pps = lane.width() as f64 / span;
+        let mut step_frames: u64 = 1;
+        while (step_frames as f64 / fps) * pps < thumb_w as f64 {
+            step_frames *= 2;
+        }
+        let slot = step_frames as f64 / fps;
+        let first = (vs / slot).floor().max(0.0) as u64;
+        let last = ((vs + span).min(duration - 1e-6) / slot).floor().max(0.0) as u64;
+        // Coarse grids show the nearest earlier keyframe: much faster to decode.
+        (step_frames, slot, first..=last, slot < 4.0)
+    };
+    let (step_frames, _, slots, exact) = grid(goal);
+    let center = goal.0 + goal.1 / 2.0;
+    let mut wanted: Vec<ThumbKey> = slots.map(|i| (i * step_frames, exact)).collect();
     wanted.sort_by(|a, b| {
         let da = (a.0 as f64 / fps - center).abs();
         let db = (b.0 as f64 / fps - center).abs();
@@ -1105,7 +1464,8 @@ fn draw_thumbnails(
     }
 
     let x_of = |t: f64| lane.left() + ((t - vs) / span) as f32 * lane.width();
-    for i in first..=last {
+    let (step_frames, slot, slots, exact) = grid((vs, span));
+    for i in slots {
         let n = i * step_frames;
         // While a thumbnail loads, show one from a coarser grid.
         let texture = (0..8).find_map(|k| {
@@ -1141,6 +1501,7 @@ mod tests {
             hold_thumbs: false,
             wave: WaveMode::default(),
             volume_unit: Default::default(),
+            smooth: false,
         }
     }
 
@@ -1163,38 +1524,140 @@ mod tests {
     }
 
     #[test]
-    fn brackets_are_grabbed_only_on_themselves() {
+    fn handles_are_grabbed_only_about_their_ends() {
         let y = (40.0, 150.0);
-        let lanes = 100.0..=900.0;
-        // Far apart: ±9 around each bar, from the overhang's top to its bottom.
-        let [(_, start), (_, end)] = handle_zones((300.0, 600.0), y, lanes.clone());
-        assert_eq!(
-            start,
-            Some(Rect::from_x_y_ranges(291.0..=309.0, 40.0..=150.0))
-        );
-        assert_eq!(
-            end,
-            Some(Rect::from_x_y_ranges(591.0..=609.0, 40.0..=150.0))
-        );
-        // At least 12 wide, and the grip under the mouse is inside the zone.
-        let s = start.unwrap();
-        assert!(s.width() >= 12.0);
-        assert!(s.contains_rect(grip_rect(300.0, 40.0, 150.0, true)));
-        // Close together: they split the room in the middle and never overlap.
-        for gap in [0.0, 1.0, 5.0, 17.9] {
-            let [(_, s), (_, e)] = handle_zones((500.0, 500.0 + gap), y, lanes.clone());
+        let lanes = egui::Rangef::new(100.0, 900.0);
+        let frame = Rect::from_x_y_ranges(300.0..=600.0, 44.0..=146.0);
+        // Far apart: ±9 about each end, a little higher and lower than the tracks.
+        let [(_, start), (_, end)] = handle_zones((300.0, 600.0), y, lanes, false);
+        let (start, end) = (start.unwrap(), end.unwrap());
+        assert_eq!(start, Rect::from_x_y_ranges(291.0..=309.0, 40.0..=150.0));
+        assert_eq!(end, Rect::from_x_y_ranges(591.0..=609.0, 40.0..=150.0));
+        // The sticks, larger under the mouse, are inside their zones.
+        assert!(start.contains_rect(stick_rect(Handle::Start, 300.0, frame, 0.0, true)));
+        assert!(end.contains_rect(stick_rect(Handle::End, 600.0, frame, 0.0, true)));
+        // Close together: they split the room in the middle and never overlap;
+        // each still has its stick, and no less room than about a wide cut.
+        for gap in [0.0, 1.0, 5.0, 17.9, 40.0] {
+            let x = (500.0, 500.0 + gap);
+            let zones = handle_zones(x, y, lanes, true);
+            let [(_, near), (_, far)] = handle_zones(x, y, lanes, false);
+            let [(_, s), (_, e)] = zones;
             let (s, e) = (s.unwrap(), e.unwrap());
             assert!(s.right() <= e.left(), "{gap}: {s:?} {e:?}");
-            assert!(s.contains(pos2(499.0, 60.0)) && e.contains(pos2(501.0 + gap, 60.0)));
+            assert!(s.contains_rect(near.unwrap()) && e.contains_rect(far.unwrap()));
+            assert!(s.contains_rect(stick_rect(Handle::Start, x.0, frame, 1.0, true)));
+            assert!(e.contains_rect(stick_rect(Handle::End, x.1, frame, 1.0, true)));
         }
         // Scrolled out of sight: nothing to grab.
-        let [(_, s), (_, e)] = handle_zones((-50.0, 2000.0), y, lanes);
+        let [(_, s), (_, e)] = handle_zones((-50.0, 2000.0), y, lanes, false);
         assert!(s.is_none() && e.is_none());
     }
 
     #[test]
+    fn handles_step_out_of_a_narrow_cut_without_flicker() {
+        // Out below 52, in again only from 60.
+        assert!(!handles_out(false, 52.0) && handles_out(false, 51.9));
+        assert!(handles_out(true, 52.0) && handles_out(true, 59.9));
+        assert!(!handles_out(true, 60.0));
+        // A width trembling about either border changes them once at most.
+        for middle in [HANDLES_OUT, HANDLES_IN] {
+            for mut out in [false, true] {
+                let mut changes = 0;
+                for k in 0..100 {
+                    let now = handles_out(out, middle + if k % 2 == 0 { 3.0 } else { -3.0 });
+                    changes += u32::from(now != out);
+                    out = now;
+                }
+                assert!(changes <= 1, "{middle}: {changes}");
+            }
+        }
+        // Inside they do not touch each other or the frame's line.
+        let frame = Rect::from_x_y_ranges(100.0..=100.0 + HANDLES_OUT, 40.0..=150.0);
+        let s = stick_rect(Handle::Start, frame.left(), frame, 0.0, true);
+        let e = stick_rect(Handle::End, frame.right(), frame, 0.0, true);
+        assert!(s.left() > frame.left() + FRAME && e.right() < frame.right() - FRAME);
+        assert!(s.right() < e.left());
+        // Outside they are clear of it.
+        let s = stick_rect(Handle::Start, frame.left(), frame, 1.0, true);
+        let e = stick_rect(Handle::End, frame.right(), frame, 1.0, true);
+        assert!(s.right() < frame.left() && e.left() > frame.right());
+    }
+
+    #[test]
+    fn the_frame_is_open_where_the_cut_leaves_the_view() {
+        let lanes = egui::Rangef::new(100.0, 900.0);
+        let cut = |hs: f32, he: f32| cut_frame((hs, he), 40.0..=150.0, lanes);
+        // All of it in view, also from edge to edge: whole.
+        for (hs, he) in [(300.0, 600.0), (100.0, 900.0)] {
+            let (frame, clip) = cut(hs, he).unwrap();
+            assert_eq!((frame.left(), frame.right()), (hs, he));
+            assert!(clip.contains_rect(frame));
+        }
+        // An end out of view: its side of the frame and its corners are too.
+        let r = f32::from(theme::R_CUT);
+        let (frame, clip) = cut(-5000.0, 600.0).unwrap();
+        assert_eq!((clip.left(), frame.right()), (100.0, 600.0));
+        assert!(frame.left() + r < clip.left() && clip.right() >= 600.0);
+        let (frame, clip) = cut(300.0, 1e7).unwrap();
+        assert!(frame.right() - r > clip.right() && clip.right() == 900.0);
+        // A cut shorter than a pixel still has both its lines.
+        let (frame, _) = cut(500.0, 500.2).unwrap();
+        assert!((frame.width() - 2.0 * FRAME).abs() < 1e-3);
+        assert!(cut(0.0, 90.0).is_none() && cut(950.0, 990.0).is_none());
+    }
+
+    #[test]
+    fn the_length_stays_within_the_timeline() {
+        let lanes = egui::Rangef::new(100.0, 900.0);
+        let size = vec2(80.0, 18.0);
+        for compact in [false, true] {
+            let look = Look { compact, ..look() };
+            let d = Dims::new(look);
+            let room = 0.0..=d.tracks_top() - FRAME;
+            for x in [-50.0, 100.0, 120.0, 500.0, 890.0, 900.0, 5000.0] {
+                let plate = plate_rect(x, size, lanes, room.clone());
+                assert!(
+                    plate.left() >= 100.0 && plate.right() <= 900.0,
+                    "{x}: {plate:?}"
+                );
+                assert!(
+                    plate.top() >= 0.0 && plate.bottom() < *room.end(),
+                    "{plate:?}"
+                );
+            }
+            let middle = plate_rect(500.0, size, lanes, room);
+            assert_eq!(middle.center().x, 500.0);
+        }
+    }
+
+    #[test]
+    fn the_wheel_counts_as_egui_counts_it() {
+        let options = egui::InputOptions::default();
+        let turn = |unit, delta, modifiers| egui::Event::MouseWheel {
+            unit,
+            delta,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers,
+        };
+        use egui::{Modifiers, MouseWheelUnit::*};
+        let events = [
+            turn(Line, vec2(0.0, 1.0), Modifiers::NONE),
+            turn(Point, vec2(3.0, 5.0), Modifiers::NONE),
+            turn(Line, vec2(0.0, -2.0), Modifiers::SHIFT),
+        ];
+        let (scroll, zoom) = wheel_sum(&events, &options, 700.0);
+        assert_eq!((scroll, zoom), (vec2(3.0 - 80.0, 45.0), 1.0));
+        let events = [turn(Line, vec2(0.0, 1.0), Modifiers::COMMAND)];
+        let (scroll, zoom) = wheel_sum(&events, &options, 700.0);
+        assert_eq!(scroll, egui::Vec2::ZERO);
+        assert!((zoom - (40.0f32 / 200.0).exp()).abs() < 1e-6);
+    }
+
+    #[test]
     fn the_ruler_always_scrubs() {
-        // Above the brackets' tops there is room left for scrubbing in every
+        // Above the handles' tops there is room left for scrubbing in every
         // look, the lowest window included.
         for compact in [false, true] {
             for fragments in [false, true] {
@@ -1205,9 +1668,9 @@ mod tests {
                 };
                 let d = Dims::new(look).fit(Some(0.0), 2);
                 let scrub_top = d.strip_h;
-                let brackets_top = d.tracks_top() - OVERHANG;
+                let handles_top = d.tracks_top() - OVERHANG;
                 assert!(
-                    brackets_top - scrub_top >= d.ruler_h,
+                    handles_top - scrub_top >= d.ruler_h,
                     "{compact} {fragments}"
                 );
             }
@@ -1215,20 +1678,16 @@ mod tests {
     }
 
     #[test]
-    fn the_grip_sits_in_the_middle_of_the_bar() {
-        let g = grip_rect(300.0, 40.0, 150.0, false);
-        assert_eq!(
-            (g.center(), g.size()),
-            (pos2(300.0, 95.0), vec2(14.0, 26.0))
-        );
-        let g = grip_rect(300.0, 40.0, 150.0, true);
-        assert_eq!(
-            (g.center(), g.size()),
-            (pos2(300.0, 95.0), vec2(18.0, 32.0))
-        );
-        // A short bar: the grip stays between the shelves.
-        let g = grip_rect(300.0, 40.0, 60.0, true);
-        assert!(g.top() >= 40.0 + BAR && g.bottom() <= 60.0 - BAR);
+    fn a_handle_sits_in_the_middle_of_the_frame() {
+        let frame = Rect::from_x_y_ranges(300.0..=600.0, 40.0..=150.0);
+        let g = stick_rect(Handle::Start, 300.0, frame, 0.0, false);
+        assert_eq!((g.center(), g.size()), (pos2(306.0, 95.0), vec2(3.0, 18.0)));
+        let g = stick_rect(Handle::End, 600.0, frame, 1.0, true);
+        assert_eq!((g.center(), g.size()), (pos2(606.0, 95.0), vec2(4.0, 24.0)));
+        // A low frame: the stick stays between its lines.
+        let low = Rect::from_x_y_ranges(300.0..=600.0, 40.0..=60.0);
+        let g = stick_rect(Handle::Start, 300.0, low, 0.0, true);
+        assert!(g.top() >= 40.0 + FRAME && g.bottom() <= 60.0 - FRAME);
     }
 
     #[test]

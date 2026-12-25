@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use framecut_core::cache::{self, MediaCache};
@@ -48,6 +48,118 @@ impl Gate {
             .wait_timeout_while(guard, at_most, |open| !*open)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard
+    }
+}
+
+/// A file's size and time of its last change; `None`: it is not there.
+type FileStamp = Option<(u64, Option<SystemTime>)>;
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// What ffprobe could not tell of the frames of the open file: it is not
+/// asked again until the file changes. (Opened anew, a file has a new one.)
+#[derive(Debug, Default)]
+struct Unread {
+    /// The file it could not read.
+    stamp: FileStamp,
+    /// ffprobe failed: it is not asked about any part of the file.
+    failed: bool,
+    /// Parts where it found no frames to begin with (the latest ones).
+    parts: Vec<(f64, f64)>,
+    /// When the file was last looked at for a change.
+    looked: Option<Instant>,
+}
+
+impl Unread {
+    /// The file is looked at for a change this often at most, and only while
+    /// something wants its frames.
+    const LOOK_EVERY: Duration = Duration::from_secs(2);
+    const PARTS: usize = 64;
+
+    fn has(&self, (from, to): (f64, f64)) -> bool {
+        self.failed || self.parts.iter().any(|&(a, b)| a <= from && to <= b)
+    }
+
+    /// Whether the thread is to be woken for `part` now: always when nothing
+    /// is known against it, else to look whether the file has changed.
+    fn wakes(&mut self, part: (f64, f64), now: Instant) -> bool {
+        if !self.has(part) {
+            return true;
+        }
+        let due = self
+            .looked
+            .is_none_or(|at| now.saturating_duration_since(at) >= Self::LOOK_EVERY);
+        if due {
+            self.looked = Some(now);
+        }
+        due
+    }
+
+    /// Whether ffprobe is to be asked about `part` of the file as it is now
+    /// (`stamp`): a changed one starts anew.
+    fn asks(&mut self, part: (f64, f64), stamp: FileStamp) -> bool {
+        if self.stamp != stamp {
+            *self = Self {
+                stamp,
+                ..Self::default()
+            };
+        }
+        !self.has(part)
+    }
+
+    /// ffprobe was asked about `part` and failed.
+    fn fail(&mut self, now: Instant) {
+        self.failed = true;
+        self.looked = Some(now);
+    }
+
+    /// It answered, but `part` is not known after it either.
+    fn nothing_in(&mut self, part: (f64, f64), now: Instant) {
+        if self.parts.len() == Self::PARTS {
+            self.parts.remove(0);
+        }
+        self.parts.push(part);
+        self.looked = Some(now);
+    }
+}
+
+/// The thread that reads the frame index around the places the user looks
+/// at, with `read`; `shown` after each read.
+fn read_windows(
+    windows: &Latest<(f64, f64)>,
+    index: &Mutex<FrameIndex>,
+    unread: &Mutex<Unread>,
+    path: &std::path::Path,
+    cancel: &CancelToken,
+    mut read: impl FnMut(f64, f64) -> anyhow::Result<frames::Window>,
+    shown: impl Fn(),
+) {
+    while let Some(part) = windows.take() {
+        let (from, to) = part;
+        if lock(index).is_covered(from, to) || !lock(unread).asks(part, file_stamp(path)) {
+            continue;
+        }
+        match read(from, to) {
+            Ok(w) => {
+                let known = {
+                    let mut index = lock(index);
+                    index.insert(&w.packets, w.range);
+                    index.is_covered(from, to)
+                };
+                if !known {
+                    lock(unread).nothing_in(part, Instant::now());
+                }
+            }
+            Err(_) if cancel.is_cancelled() => return,
+            Err(e) => {
+                trace!("index: {from:.1}-{to:.1} s not read, not asked again: {e}");
+                lock(unread).fail(Instant::now());
+            }
+        }
+        shown();
     }
 }
 
@@ -581,6 +693,13 @@ impl ThumbStore {
         self.last_wanted.clear();
     }
 
+    /// No thumbnails are made any more, so none asks for a frame.
+    #[cfg(test)]
+    pub fn stop(&self) {
+        lock(&self.queue.0).quit = true;
+        self.queue.1.notify_all();
+    }
+
     pub fn get(&mut self, key: ThumbKey) -> Option<egui::TextureId> {
         let (texture, used) = self.textures.get_mut(&key)?;
         *used = self.clock;
@@ -615,6 +734,7 @@ pub struct Media {
     pub frames: FrameService,
     pub thumbs: ThumbStore,
     windows: Arc<Latest<(f64, f64)>>,
+    unread: Arc<Mutex<Unread>>,
     cancel: CancelToken,
     /// Opens with the first picture shown: the waveform, the frame index and
     /// the frame pacing wait for it (at most [`AFTER_FIRST_FRAME`]).
@@ -723,27 +843,27 @@ impl Media {
 
         // Index windows around the places the user looks at.
         let windows: Arc<Latest<(f64, f64)>> = Latest::new();
+        let unread = Arc::new(Mutex::new(Unread::default()));
         {
-            let (tools, info, index, windows, cancel, ctx) = (
+            let (tools, info, index, windows, unread, cancel, ctx) = (
                 tools.clone(),
                 info.clone(),
                 index.clone(),
                 windows.clone(),
+                unread.clone(),
                 cancel.clone(),
                 ctx.clone(),
             );
             std::thread::spawn(move || {
-                while let Some((from, to)) = windows.take() {
-                    if lock(&index).is_covered(from, to) {
-                        continue;
-                    }
-                    match frames::read_window(&tools, &info, from, to, &cancel) {
-                        Ok(w) => lock(&index).insert(&w.packets, w.range),
-                        Err(_) if cancel.is_cancelled() => return,
-                        Err(_) => {}
-                    }
-                    ctx.request_repaint();
-                }
+                read_windows(
+                    &windows,
+                    &index,
+                    &unread,
+                    &info.path,
+                    &cancel,
+                    |from, to| frames::read_window(&tools, &info, from, to, &cancel),
+                    || ctx.request_repaint(),
+                );
             });
         }
 
@@ -762,6 +882,7 @@ impl Media {
             waveform,
             status,
             windows,
+            unread,
             cancel,
             first_frame,
             opened,
@@ -780,11 +901,14 @@ impl Media {
         self.first_frame.open();
     }
 
-    /// Makes sure the frame index covers `[from, to]` soon.
+    /// Makes sure the frame index covers `[from, to]` soon, unless ffprobe
+    /// could not read it (see [`Unread`]).
     pub fn need_index(&self, from: f64, to: f64) {
         let from = from.max(0.0);
         let to = to.min(self.info.duration);
-        if !lock(&self.index).is_covered(from, to) {
+        if !lock(&self.index).is_covered(from, to)
+            && lock(&self.unread).wakes((from, to), Instant::now())
+        {
             self.windows.put((from, to));
         }
     }
@@ -1012,6 +1136,85 @@ mod tests {
             in_flight: HashSet::new(),
             quit: false,
         }
+    }
+
+    #[test]
+    fn a_file_ffprobe_cannot_read_is_asked_about_once() {
+        let mut u = Unread::default();
+        let (file, other) = (Some((10, None)), Some((11, None)));
+        let now = Instant::now();
+        let at = |secs| now + Duration::from_secs(secs);
+        assert!(u.wakes((0.0, 5.0), now) && u.asks((0.0, 5.0), file));
+        u.fail(now);
+        // No other part either; every two seconds a look at the file.
+        assert!(!u.wakes((0.0, 5.0), at(1)) && !u.wakes((7.0, 9.0), at(1)));
+        assert!(u.wakes((7.0, 9.0), at(2)) && !u.asks((7.0, 9.0), file));
+        assert!(!u.wakes((7.0, 9.0), at(3)) && u.wakes((7.0, 9.0), at(4)));
+        // Changed (or gone): asked again, all of it.
+        assert!(u.asks((7.0, 9.0), other));
+        assert!(u.wakes((0.0, 5.0), at(4)) && u.asks((0.0, 5.0), other));
+        u.fail(at(5));
+        assert!(!u.asks((0.0, 5.0), other) && u.asks((0.0, 5.0), None));
+        // Nothing found in one part says nothing about the others.
+        let mut u = Unread::default();
+        assert!(u.asks((50.0, 60.0), file));
+        u.nothing_in((50.0, 60.0), now);
+        assert!(!u.wakes((50.0, 60.0), at(1)) && !u.wakes((52.0, 58.0), at(1)));
+        assert!(u.wakes((40.0, 60.0), at(1)) && u.asks((40.0, 60.0), file));
+    }
+
+    #[test]
+    fn the_index_thread_does_not_repeat_what_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, b"broken").unwrap();
+        let (windows, index) = (Latest::new(), Mutex::new(FrameIndex::default()));
+        let (unread, cancel) = (Mutex::new(Unread::default()), CancelToken::new());
+        let (tx, asked) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let read = |from, to| {
+                    let _ = tx.send((from, to));
+                    if std::fs::read(&path).unwrap() == b"broken" {
+                        return Err(anyhow::anyhow!("not a video"));
+                    }
+                    Ok(frames::Window {
+                        packets: Vec::new(),
+                        range: if from < 50.0 { (from, to) } else { (to, to) },
+                    })
+                };
+                read_windows(&windows, &index, &unread, &path, &cancel, read, || {});
+            });
+            let wait = Duration::from_secs(10);
+            // Whether the thread asks ffprobe about a part; the part after it
+            // shows that it has got past this one.
+            let taken = || {
+                let started = Instant::now();
+                while lock(&windows.state).pending.is_some() {
+                    assert!(started.elapsed() < wait);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            windows.put((0.0, 5.0));
+            assert_eq!(asked.recv_timeout(wait), Ok((0.0, 5.0)));
+            for part in [(0.0, 5.0), (7.0, 9.0), (0.0, 5.0)] {
+                windows.put(part);
+                taken();
+            }
+            assert!(asked.recv_timeout(Duration::from_millis(100)).is_err());
+            // Another file under the same name: read, and known from then on.
+            std::fs::write(&path, b"whole again").unwrap();
+            windows.put((0.0, 5.0));
+            assert_eq!(asked.recv_timeout(wait), Ok((0.0, 5.0)));
+            windows.put((50.0, 60.0));
+            assert_eq!(asked.recv_timeout(wait), Ok((50.0, 60.0)));
+            assert!(lock(&index).is_covered(0.0, 5.0));
+            // No frames there: once is enough as well.
+            windows.put((50.0, 60.0));
+            taken();
+            assert!(asked.recv_timeout(Duration::from_millis(100)).is_err());
+            windows.quit();
+        });
     }
 
     #[test]

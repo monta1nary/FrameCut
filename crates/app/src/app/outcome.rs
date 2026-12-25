@@ -999,7 +999,7 @@ impl App {
             });
         }
         if let Some(warning) = &view.warning {
-            line(ui, &mut |ui| noted(ui, Icon::Warning, theme::ACC, warning));
+            line(ui, &mut |ui| noted(ui, Icon::Warning, theme::WARN, warning));
         }
         if let Some(note) = &self.trash_note {
             line(ui, &mut |ui| {
@@ -1298,10 +1298,7 @@ mod tests {
         let config = Config {
             show_panels: panel,
             auto_copy_to_clipboard: false,
-            // Keyframes are asked of ffprobe, which is not there, again and
-            // again.
             mode: ExportMode::Precise,
-            show_keyframes: false,
             ..Config::default()
         };
         let mut s = Screen::new(vec2(1600.0, 900.0), config);

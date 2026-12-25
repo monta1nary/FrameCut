@@ -18,6 +18,49 @@ pub enum ExportMode {
     FitSize,
 }
 
+/// A colour, written `"#e9b44c"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgb(pub [u8; 3]);
+
+/// The accent colour of the program unless another one is chosen: amber.
+pub const DEFAULT_ACCENT: Rgb = Rgb([0xe9, 0xb4, 0x4c]);
+
+impl Rgb {
+    /// Six hexadecimal digits, `#` before them or not.
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = text.trim();
+        let digits = digits.strip_prefix('#').unwrap_or(digits);
+        if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+        Some(Self([r, g, b]))
+    }
+}
+
+impl std::fmt::Display for Rgb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [r, g, b] = self.0;
+        write!(f, "#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+impl Serialize for Rgb {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+/// The accent as the settings file has it; the default for anything that is
+/// not a colour, so that the other settings are still read.
+fn accent_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rgb, D::Error> {
+    let value = toml::Value::deserialize(d)?;
+    Ok(value
+        .as_str()
+        .and_then(Rgb::parse)
+        .unwrap_or(DEFAULT_ACCENT))
+}
+
 /// A size limit offered in the limit switch, such as a chat's upload limit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Preset {
@@ -275,6 +318,12 @@ pub struct Config {
     /// Short transitions of the interface (hover, tabs, dialogs). Off: all
     /// at once. The first start takes it from Windows' own setting.
     pub animations: bool,
+    /// The timeline glides when the wheel zooms or scrolls it (beta); only
+    /// with `animations` on. Off by default, also in older settings.
+    pub smooth_timeline: bool,
+    /// The accent colour as it was chosen; older settings have the default.
+    #[serde(deserialize_with = "accent_or_default")]
+    pub accent: Rgb,
     /// Keyboard shortcuts.
     pub keybinds: Keybinds,
     /// Files opened lately, the newest first; older settings have none.
@@ -914,6 +963,8 @@ impl Default for Config {
             loop_playback: false,
             play_start: PlayStart::default(),
             animations: true,
+            smooth_timeline: false,
+            accent: DEFAULT_ACCENT,
             keybinds: Keybinds::default(),
             recent: Vec::new(),
             language: None,
@@ -1426,9 +1477,54 @@ mod tests {
     }
 
     #[test]
+    fn the_accent_is_kept_and_a_broken_one_costs_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            Config::load(&path)
+        };
+        // A file from before the accent could be chosen.
+        let old = load("size_limit_mb = 25.0\nanimations = false\n");
+        assert_eq!(old.accent, DEFAULT_ACCENT);
+        assert_eq!(old.accent.to_string(), "#e9b44c");
+        assert!(!old.animations && old.size_limit_mb == 25.0);
+        // Chosen: written as text and read back.
+        let mine = Config {
+            accent: Rgb([0x0a, 0x0b, 0xfc]),
+            ..old
+        };
+        let text = toml::to_string_pretty(&mine).unwrap();
+        assert!(text.contains("accent = \"#0a0bfc\"\n"), "{text}");
+        assert_eq!(load(&text), mine);
+        // Not a colour: the default, and the rest of the file is still read.
+        for odd in [
+            "\"blue\"",
+            "\"#12345\"",
+            "\"#+12345\"",
+            "\"\"",
+            "7",
+            "[1, 2, 3]",
+        ] {
+            let c = load(&format!("accent = {odd}\nsize_limit_mb = 25.0\n"));
+            assert_eq!((c.accent, c.size_limit_mb), (DEFAULT_ACCENT, 25.0), "{odd}");
+        }
+        assert_eq!(Rgb::parse(" E9B44C "), Some(DEFAULT_ACCENT));
+    }
+
+    #[test]
     fn the_new_settings_read_from_old_files_with_their_defaults() {
         let old: Config = toml::from_str("size_limit_mb = 25.0\nanimations = false\n").unwrap();
         assert!(old.remux_audio_to_aac, "on by default");
+        assert!(!old.smooth_timeline, "off by default: a beta");
+        assert!(!Config::default().smooth_timeline);
+        let on: Config = toml::from_str("smooth_timeline = true\n").unwrap();
+        let back: Config = toml::from_str(&toml::to_string_pretty(&on).unwrap()).unwrap();
+        assert!(
+            on.smooth_timeline && back.smooth_timeline,
+            "kept when turned on"
+        );
+        assert_eq!(old.accent, DEFAULT_ACCENT, "no accent in older files");
         assert!(!old.trash_source_after_export, "off by default");
         assert!(!old.trash_source_after_remux, "off by default");
         assert!(old.trash_confirm, "asks by default");

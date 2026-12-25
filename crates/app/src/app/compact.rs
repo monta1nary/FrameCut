@@ -51,6 +51,7 @@ impl App {
                 hold_thumbs: self.thumbs_held(&ctx),
                 wave: self.config.wave_mode,
                 volume_unit: self.config.volume_unit,
+                smooth: self.config.smooth_timeline,
             };
             egui::Panel::bottom("compact-timeline")
                 .frame(frame(BG, pad, 10.0, 0.0))

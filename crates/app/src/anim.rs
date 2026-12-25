@@ -5,8 +5,9 @@
 //! What may move is decided once per frame ([`set_gate`]): nothing with the
 //! setting off, after slow frames, or while the window is not in front; and
 //! nothing in lists, tabs and buttons while a video plays or a file is being
-//! encoded. Then every transition is instant. The player, the timeline, its
-//! handles and dragging never go through here: they always follow at once.
+//! encoded. Then every transition is instant. The player and whatever is
+//! dragged never go through here: they always follow at once. The timeline's
+//! view glides only when a setting says so ([`Glide`]).
 //!
 //! State is kept by the widget's id in egui's memory, never re-created per
 //! frame. A running transition asks for the next frame; once it is over
@@ -231,6 +232,82 @@ pub fn value(ctx: &Context, id: Id, target: f32, ms: f32, kind: Kind) -> f32 {
         ctx.request_repaint();
     }
     here
+}
+
+/// Two numbers that go together (the timeline's start and length) on their
+/// way to a target: in step with each other, so that whatever is the same in
+/// between at both ends stays the same all the way. Kept by its owner, not in
+/// egui's memory: its owner moves it once a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glide {
+    here: [f64; 2],
+    from: [f64; 2],
+    to: [f64; 2],
+    /// Not set until the first frame of the way.
+    since: Option<f64>,
+}
+
+impl Glide {
+    pub fn still(at: [f64; 2]) -> Self {
+        Self {
+            here: at,
+            from: at,
+            to: at,
+            since: None,
+        }
+    }
+
+    /// Where it is.
+    pub fn now(&self) -> [f64; 2] {
+        self.here
+    }
+
+    /// Where it will be.
+    pub fn target(&self) -> [f64; 2] {
+        self.to
+    }
+
+    /// There at once.
+    pub fn jump(&mut self, to: [f64; 2]) {
+        *self = Self::still(to);
+    }
+
+    /// Heads for `to` from wherever it is.
+    pub fn go(&mut self, to: [f64; 2]) {
+        if to != self.to {
+            self.from = self.here;
+            self.to = to;
+            self.since = None;
+        }
+    }
+
+    /// Keeps it and its target within what `fit` allows.
+    pub fn within(&mut self, fit: impl Fn([f64; 2]) -> [f64; 2]) {
+        self.here = fit(self.here);
+        self.from = fit(self.from);
+        self.to = fit(self.to);
+    }
+
+    /// Moves it to where it is at `now` on a way of `secs` seconds; whether
+    /// it moves on after this frame.
+    pub fn step(&mut self, now: f64, secs: f32) -> bool {
+        if self.here == self.to {
+            return false;
+        }
+        // The first frame is a step on the way already: a wheel that sends it
+        // elsewhere every frame would else never let it start.
+        let since = *self.since.get_or_insert(now - 1.0 / 60.0);
+        let t = (now - since) / f64::from(secs);
+        if secs <= 0.0 || t >= 1.0 {
+            self.jump(self.to);
+            return false;
+        }
+        let t = f64::from(theme::ease(t as f32));
+        for k in 0..2 {
+            self.here[k] = self.from[k] + (self.to[k] - self.from[k]) * t;
+        }
+        true
+    }
 }
 
 /// A progress bar on its way to the last share told: straight, at one speed,
@@ -888,6 +965,34 @@ mod tests {
         );
         let still = run(false);
         assert!(still[10..].iter().all(|&f| f == (0.0, false)), "{still:?}");
+    }
+
+    #[test]
+    fn a_glide_keeps_its_two_numbers_in_step() {
+        // start + 0.25 × length is 25 at both ends, so all the way.
+        let mut g = Glide::still([0.0, 100.0]);
+        assert!(!g.step(5.0, 0.12), "at rest");
+        g.go([20.0, 20.0]);
+        let mut last = g.now();
+        let mut frames = 0;
+        while g.step(5.0 + f64::from(frames) / 60.0, 0.12) {
+            let now = g.now();
+            assert!((now[0] + 0.25 * now[1] - 25.0).abs() < 1e-9);
+            assert!(now[0] > last[0] && now[1] < last[1]);
+            last = now;
+            frames += 1;
+        }
+        assert_eq!(g.now(), [20.0, 20.0]);
+        assert!((6..=8).contains(&frames), "{frames}");
+        // Sent on every frame it still moves; with no time it is there at once.
+        for k in 1..=5 {
+            let before = g.now();
+            g.go([20.0 + f64::from(k), 20.0]);
+            assert!(g.step(9.0 + f64::from(k) / 60.0, 0.12));
+            assert!(g.now()[0] > before[0]);
+        }
+        assert!(!g.step(9.1, 0.0));
+        assert_eq!(g.now(), g.target());
     }
 
     #[test]

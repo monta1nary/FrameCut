@@ -17,6 +17,7 @@ use framecut_core::i18n::Lang;
 use framecut_core::nvidia;
 
 use super::*;
+use crate::colorpick;
 use crate::icons::{self, Icon};
 
 /// The window's size, and the least it shrinks to in a small window.
@@ -60,6 +61,16 @@ const SECONDS_W: f32 = 96.0;
 const CHIP_W: f32 = 112.0;
 const CHIP_GAP: f32 = 8.0;
 const CHIPS_PER_LINE: usize = 3;
+/// The accents offered: circles this wide, this far apart, so many in a line
+/// (fewer where there is no room).
+const SWATCH: f32 = 26.0;
+const SWATCH_STEP: f32 = 38.0;
+const SWATCHES_PER_LINE: usize = 12;
+/// The white ring around the chosen one: from the circle to it, and its line.
+const RING_GAP: f32 = 2.0;
+const RING: f32 = 2.0;
+/// The button of «Свой цвет».
+const SWATCH_BUTTON: egui::Vec2 = egui::vec2(56.0, CONTROL_H);
 /// The fade under the section's title, over the rows scrolled up to it.
 const TITLE_FADE_H: f32 = 12.0;
 
@@ -85,6 +96,18 @@ fn reset_slot(control: Rect) -> Rect {
         pos2(right - RESET_SLOT_W / 2.0, control.center().y),
         vec2(RESET_SLOT_W, CONTROL_H),
     )
+}
+
+/// How many accents go in a line `width` wide.
+fn swatches_per_line(width: f32) -> usize {
+    let more = ((width - SWATCH) / SWATCH_STEP).floor().max(0.0) as usize;
+    (more + 1).min(SWATCHES_PER_LINE)
+}
+
+/// What the chosen accent is called.
+fn accent_name(config: &Config) -> String {
+    let known = theme::ACCENTS.iter().find(|(_, c)| *c == config.accent);
+    t(known.map_or("set.accent_custom", |(name, _)| name)).to_string()
 }
 
 /// `h` up to a whole number of [`ROW_GRID`].
@@ -159,6 +182,11 @@ pub(super) struct Row {
     /// Shown only when this holds: a row that depends on the one above it,
     /// drawn moved in.
     pub when: Option<fn(&Config) -> bool>,
+    /// «бета» after the name.
+    pub beta: bool,
+    /// What is chosen now, against the rows' right edge: for a row whose
+    /// control is under it.
+    pub value: Option<fn(&Config) -> String>,
 }
 
 /// How a setting is changed.
@@ -202,6 +230,26 @@ pub(super) struct Reset {
 fn defaults() -> &'static Config {
     static DEFAULTS: OnceLock<Config> = OnceLock::new();
     DEFAULTS.get_or_init(Config::default)
+}
+
+/// The gap before «бета» and how big it is with the text `g`.
+const MARK_GAP: f32 = 8.0;
+fn mark_size(g: &egui::Galley) -> egui::Vec2 {
+    g.size() + vec2(12.0, 4.0)
+}
+
+/// «бета»: a small muted word in a thin frame, from `at` on, the middle of
+/// its left side.
+fn beta_mark(p: &egui::Painter, at: egui::Pos2, g: Arc<egui::Galley>) {
+    let rect = Align2::LEFT_CENTER.anchor_size(at, mark_size(&g));
+    let rect = theme::snap(p.ctx(), rect);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(theme::R_INNER),
+        Stroke::new(1.0, theme::LINE),
+        egui::StrokeKind::Inside,
+    );
+    p.galley(rect.center() - g.size() / 2.0, g, MUTED);
 }
 
 impl Row {
@@ -276,6 +324,8 @@ fn toggle(
         control: Control::Toggle { get, set },
         extra: None,
         when: None,
+        beta: false,
+        value: None,
     }
 }
 
@@ -302,6 +352,8 @@ fn choice(
         },
         extra: None,
         when: None,
+        beta: false,
+        value: None,
     }
 }
 
@@ -322,6 +374,8 @@ fn custom(
         control: Control::Custom { draw, width, reset },
         extra: None,
         when: None,
+        beta: false,
+        value: None,
     }
 }
 
@@ -333,6 +387,12 @@ impl Row {
 
     fn extra(mut self, extra: fn(&mut App, &mut Ui, f32)) -> Self {
         self.extra = Some(extra);
+        self
+    }
+
+    /// Marked as not settled yet: «бета».
+    fn beta(mut self) -> Self {
+        self.beta = true;
         self
     }
 
@@ -562,6 +622,8 @@ pub(super) fn rows() -> Vec<Row> {
             },
             extra: None,
             when: None,
+            beta: false,
+            value: None,
         },
         custom(
             Export,
@@ -837,6 +899,8 @@ pub(super) fn rows() -> Vec<Row> {
         control: Control::Shortcut(action),
         extra: None,
         when: None,
+        beta: false,
+        value: None,
     }));
     rows.extend([
         // Appearance.
@@ -896,6 +960,39 @@ pub(super) fn rows() -> Vec<Row> {
                 }
             },
         ),
+        toggle(
+            Appearance,
+            "set.smooth_timeline",
+            "set.smooth_timeline_desc",
+            |c| c.smooth_timeline,
+            |c, v| c.smooth_timeline = v,
+        )
+        .beta(),
+        Row {
+            section: Appearance,
+            group: None,
+            name: "set.accent",
+            desc: "",
+            control: Control::Block {
+                draw: App::accent_block,
+                reset: Some(Reset {
+                    same: |c, d| c.accent == d.accent,
+                    take: |c, d| c.accent = d.accent,
+                }),
+            },
+            extra: None,
+            when: None,
+            beta: false,
+            value: Some(accent_name),
+        },
+        custom(
+            Appearance,
+            "set.accent_custom",
+            "set.accent_custom_desc",
+            App::accent_control,
+            SWATCH_BUTTON.x,
+            None,
+        ),
         // About.
         custom(
             About,
@@ -917,6 +1014,8 @@ pub(super) fn rows() -> Vec<Row> {
             },
             extra: None,
             when: None,
+            beta: false,
+            value: None,
         },
         toggle(
             About,
@@ -1019,7 +1118,9 @@ impl App {
             && !self.updater.notes_up
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
-            if self.bind_conflict.is_some() {
+            if egui::Popup::is_any_open(ctx) {
+                egui::Popup::close_all(ctx);
+            } else if self.bind_conflict.is_some() {
                 self.bind_conflict = None;
             } else if self.settings_confirm.is_some() {
                 self.settings_confirm = None;
@@ -1342,12 +1443,22 @@ impl App {
         } else {
             control_room(width, width * 0.5)
         };
-        let text_w = text_room(width, control_w, indent);
+        let value = row.value.map(|value| {
+            let font = theme::font(theme::SIZE_BODY);
+            p.layout_no_wrap(value(&self.config), font, MUTED)
+        });
+        let value_w = value.as_ref().map_or(0.0, |g| g.size().x);
+        let text_w = text_room(width, control_w + value_w, indent);
+        let mark = row.beta.then(|| {
+            let font = theme::semibold(theme::SIZE_BADGE);
+            p.layout_no_wrap(t("set.beta").to_string(), font, MUTED)
+        });
+        let mark_w = mark.as_ref().map_or(0.0, |g| MARK_GAP + mark_size(g).x);
         let name_g = p.layout(
             t(row.name).to_string(),
             theme::font(theme::SIZE_BODY),
             TEXT,
-            text_w,
+            text_w - mark_w,
         );
         let desc_g = (!row.desc.is_empty()).then(|| {
             p.layout(
@@ -1374,7 +1485,7 @@ impl App {
         }
         let control = if block {
             Rect::from_min_max(
-                pos2(left + width, top + ROW_PAD),
+                pos2(left + width - value_w, top + ROW_PAD),
                 pos2(left + width, top + base_h - ROW_PAD),
             )
         } else {
@@ -1401,6 +1512,14 @@ impl App {
             top + (base_h - text_h) / 2.0
         };
         let name_h = name_g.size().y;
+        if let Some(g) = value {
+            let at = pos2(control.left(), text_top + (name_h - g.size().y) / 2.0);
+            p.galley(at, g, MUTED);
+        }
+        if let Some(g) = mark {
+            let left = text_left + name_g.size().x + MARK_GAP;
+            beta_mark(&p, pos2(left, text_top + name_h / 2.0), g);
+        }
         p.galley(pos2(text_left, text_top), name_g, TEXT);
         if let Some(g) = desc_g {
             p.galley(pos2(text_left, text_top + name_h + 3.0), g, theme::DESC);
@@ -1659,6 +1778,71 @@ impl App {
         if widgets::segmented(ui, &mut k, &tabs, Some(width), CONTROL_H).changed() {
             self.set_language(Lang::ALL[k]);
         }
+    }
+
+    /// «Цвет акцента»: the accents offered, the chosen one in a white ring.
+    fn accent_block(&mut self, ui: &mut Ui, width: f32) {
+        let per_line = swatches_per_line(width);
+        let lines = theme::ACCENTS.len().div_ceil(per_line);
+        let across = |n: usize| (n - 1) as f32 * SWATCH_STEP + SWATCH;
+        let size = vec2(across(per_line), across(lines));
+        let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+        // The ring of the first one reaches out of the rows' left edge.
+        let out = RING_GAP + RING;
+        let clip = ui.clip_rect().expand2(vec2(out, 0.0));
+        let p = ui.painter().with_clip_rect(clip);
+        for (k, (name, color)) in theme::ACCENTS.into_iter().enumerate() {
+            let place = vec2((k % per_line) as f32, (k / per_line) as f32);
+            let min = area.min + place * SWATCH_STEP;
+            let rect = Rect::from_min_size(min, egui::Vec2::splat(SWATCH));
+            // Not egui's own id: «Сбросить» coming above would change it, and
+            // the keyboard would leave the one just chosen.
+            let r = ui.interact(rect, egui::Id::unique(name), Sense::click());
+            let chosen = self.config.accent == color;
+            r.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, t(name))
+            });
+            let (middle, radius) = (rect.center(), SWATCH / 2.0);
+            p.circle_filled(middle, radius, theme::rgb(color));
+            let ring = if chosen {
+                Some(egui::Color32::WHITE)
+            } else {
+                r.has_focus().then_some(theme::FOCUS)
+            };
+            if let Some(ring) = ring {
+                let at = radius + RING_GAP + RING / 2.0;
+                p.circle_stroke(middle, at, Stroke::new(RING, ring));
+            }
+            if r.clicked() {
+                self.set_accent(ui.ctx(), color);
+            }
+            r.on_hover_text(t(name));
+        }
+    }
+
+    /// «Свой цвет»: a button in the accent as it is shown, with the picker.
+    fn accent_control(&mut self, ui: &mut Ui) {
+        let shown = theme::readable(theme::rgb(self.config.accent));
+        let name = t("set.accent_pick");
+        let id = egui::Id::unique("accent-button");
+        let r = colorpick::button(ui, id, SWATCH_BUTTON, shown, name);
+        egui::Popup::from_toggle_button_response(&r)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .show(|ui| {
+                let mut color = self.config.accent;
+                if colorpick::show(ui, egui::Id::unique("accent-picker"), &mut color) {
+                    self.set_accent(ui.ctx(), color);
+                }
+            });
+        r.on_hover_text(name);
+    }
+
+    fn set_accent(&mut self, ctx: &egui::Context, color: framecut_core::config::Rgb) {
+        self.config.accent = color;
+        // What was drawn before this is in the old one.
+        ctx.request_repaint();
     }
 
     fn explorer_control(&mut self, ui: &mut Ui) {
@@ -2517,6 +2701,213 @@ mod tests {
     /// «Сбросить» is on the middle line of its control, at one distance from
     /// it, however long the description on the left is.
     #[test]
+    fn the_smooth_timeline_is_a_beta_and_off() {
+        for lang in [Lang::Ru, Lang::En] {
+            i18n::scoped(lang, || {
+                let mut s = super::uitest::Screen::new(vec2(900.0, 1200.0), Config::default());
+                assert!(!s.app.config.smooth_timeline);
+                s.app.settings_open = true;
+                s.app.config.settings_section = Section::Appearance.id().into();
+                s.draw();
+                let find = |key| {
+                    let mut all = s.texts.iter().filter(|(text, ..)| text == t(key));
+                    let (_, rect, shown) = all.next().expect(key);
+                    assert!(all.next().is_none(), "{key} once");
+                    assert!((shown.area() - rect.area()).abs() < 0.1, "{key} whole");
+                    *rect
+                };
+                let (name, mark) = (find("set.smooth_timeline"), find("set.beta"));
+                assert!(mark.left() > name.right() && mark.left() < name.right() + 24.0);
+                // The letters' own middles: some reach below the line.
+                let off = mark.center().y - name.center().y;
+                assert!(off.abs() < 4.0, "{off}");
+                let level = |c: &&Rect| (c.center().y - name.center().y).abs() < 30.0;
+                for c in s.controls().iter().filter(level) {
+                    assert!(
+                        c.right() < name.left()
+                            || c.left() > mark.right() + 6.0
+                            || c.contains_rect(mark)
+                    );
+                }
+            });
+        }
+    }
+
+    fn appearance(size: egui::Vec2) -> super::uitest::Screen {
+        let mut s = super::uitest::Screen::new(size, Config::default());
+        s.app.settings_open = true;
+        s.app.config.settings_section = Section::Appearance.id().into();
+        s.draw();
+        s
+    }
+
+    /// The accents as they are on the screen, in their order.
+    fn swatches(s: &super::uitest::Screen) -> Vec<Rect> {
+        theme::ACCENTS
+            .iter()
+            .map(|(name, _)| s.one(egui::Role::RadioButton, t(name)).rect)
+            .collect()
+    }
+
+    fn near(a: egui::Pos2, b: egui::Pos2) -> bool {
+        (a - b).length() < 0.6
+    }
+
+    #[test]
+    fn an_accent_is_chosen_by_its_swatch() {
+        let mut s = appearance(vec2(1280.0, 1200.0));
+        let all = swatches(&s);
+        assert_eq!(all.len(), 24);
+        for (k, r) in all.iter().enumerate() {
+            assert!((r.size() - vec2(26.0, 26.0)).length() < 0.1);
+            let place = vec2((k % 12) as f32, (k / 12) as f32) * 38.0;
+            assert!(near(r.min, all[0].min + place), "{k}");
+            let drawn = |(at, radius, fill, _, _): &&uitest::Circle| {
+                near(*at, r.center()) && *radius == 13.0 && *fill == theme::rgb(theme::ACCENTS[k].1)
+            };
+            assert_eq!(s.circles.iter().filter(drawn).count(), 1, "{k}");
+        }
+        // The white ring is around the chosen one alone, whole, also at the
+        // left edge of the rows.
+        let ring = |s: &super::uitest::Screen| {
+            let white = |c: &&uitest::Circle| c.3.color == egui::Color32::WHITE;
+            let mut found = s.circles.iter().filter(white);
+            let &(at, radius, _, line, clip) = found.next().expect("a ring");
+            assert!(found.next().is_none());
+            assert!(radius - line.width / 2.0 > 13.0, "outside the colour");
+            let out = egui::Vec2::splat(2.0 * (radius + line.width / 2.0));
+            assert!(clip.contains_rect(Rect::from_center_size(at, out)));
+            at
+        };
+        assert!(near(ring(&s), all[0].center()));
+        // Its name is at the rows' right edge, level with the row's own.
+        let named = |s: &super::uitest::Screen, key: &'static str| {
+            let mut found = s.texts.iter().filter(|(text, ..)| text == t(key));
+            let rect = found.next().map(|(_, r, _)| *r);
+            assert!(found.next().is_none());
+            rect
+        };
+        let (row, name) = (named(&s, "set.accent"), named(&s, "color.amber"));
+        let (row, name) = (row.unwrap(), name.unwrap());
+        assert!((row.center().y - name.center().y).abs() < 4.0);
+        let button = s.one(egui::Role::Button, t("set.accent_pick")).rect;
+        assert!((name.right() - button.right()).abs() < 2.0);
+        assert!(name.bottom() < all[0].top() && all[12].bottom() < button.top());
+        // The hand and the name under the mouse.
+        s.point(all[13].center(), false);
+        assert_eq!(s.cursor, egui::CursorIcon::PointingHand);
+        for _ in 0..20 {
+            s.pass(Vec::new());
+        }
+        assert!(named(&s, "color.blue").is_some(), "its name");
+        // Clicked: at once, and with «Сбросить» back to amber.
+        s.click(all[13].center());
+        assert_eq!(s.app.config.accent, theme::ACCENTS[13].1);
+        assert_eq!(theme::acc(&s.context()), theme::rgb(theme::ACCENTS[13].1));
+        assert!(near(ring(&s), all[13].center()));
+        assert!(named(&s, "color.blue").is_some() && named(&s, "color.amber").is_none());
+        let level = |r: &uitest::Shown| (r.rect.center().y - row.center().y).abs() < 4.0;
+        let resets = s.all(egui::Role::Link, t("common.reset"));
+        let reset = resets.into_iter().find(level).expect("level").rect;
+        s.click(reset.center());
+        assert_eq!(s.app.config, {
+            let kept = s.app.config.clone();
+            Config {
+                accent: Config::default().accent,
+                ..kept
+            }
+        });
+        assert_eq!(theme::acc(&s.context()), theme::ACC_DEFAULT);
+    }
+
+    #[test]
+    fn the_swatches_go_on_in_another_line() {
+        assert_eq!(swatches_per_line(444.0), 12);
+        assert_eq!(swatches_per_line(443.0), 11);
+        assert_eq!(swatches_per_line(2000.0), 12);
+        assert_eq!(swatches_per_line(10.0), 1);
+        // Narrower than the smallest window: still all of them in the row.
+        let mut s = appearance(vec2(560.0, 1200.0));
+        s.draw();
+        let all = swatches(&s);
+        let line = all.iter().filter(|r| r.top() == all[0].top()).count();
+        assert!(line < 12, "{line}");
+        for (k, r) in all.iter().enumerate() {
+            let place = vec2((k % line) as f32, (k / line) as f32) * 38.0;
+            assert!(near(r.min, all[0].min + place), "{k}");
+        }
+        let button = s.one(egui::Role::Button, t("set.accent_pick")).rect;
+        assert!(all[23].bottom() < button.top());
+        assert!(all[line - 1].right() <= button.right());
+    }
+
+    #[test]
+    fn any_colour_can_be_picked_and_a_dark_one_is_made_lighter() {
+        use framecut_core::config::Rgb;
+        let mut s = appearance(vec2(1280.0, 1200.0));
+        s.scroll_down(pos2(700.0, 700.0));
+        let button = s.one(egui::Role::Button, t("set.accent_pick")).rect;
+        assert!(s.all(egui::Role::Slider, t("set.accent_hue")).is_empty());
+        s.click(button.center());
+        let shades = s.one(egui::Role::Slider, t("set.accent_shades")).rect;
+        let hues = s.one(egui::Role::Slider, t("set.accent_hue")).rect;
+        // Blue by its hue; the full colour is in the upper right corner.
+        s.click(hues.lerp_inside(vec2(2.0 / 3.0, 0.5)));
+        s.click(shades.right_top() + vec2(-0.1, 0.1));
+        let near_blue = s.app.config.accent.0;
+        let blue = near_blue[0] < 6 && near_blue[1] < 6 && near_blue[2] > 250;
+        assert!(blue, "{near_blue:?} {shades:?} {hues:?}");
+        // Kept as chosen; shown lighter, still blue.
+        let shown = theme::acc(&s.context());
+        assert!(theme::contrast(shown, theme::BG) >= theme::ACC_CONTRAST);
+        assert!(shown.b() > shown.r() && shown.b() > shown.g());
+        assert!(
+            s.fills
+                .iter()
+                .any(|(r, c)| button.contains_rect(*r) && *c == shown)
+        );
+        assert!(
+            s.texts
+                .iter()
+                .any(|(x, r, _)| x == t("set.accent_custom") && r.left() > 700.0)
+        );
+        // The square dragged to black and back keeps the hue.
+        s.point(shades.right_bottom() - vec2(0.1, 0.1), true);
+        assert_eq!(s.app.config.accent, Rgb([0, 0, 0]));
+        s.pass(vec![egui::Event::PointerMoved(shades.right_top())]);
+        assert_eq!(s.app.config.accent.0[2], 255);
+        assert!(s.app.config.accent.0[0] < 6, "{}", s.app.config.accent);
+        s.pass(vec![uitest::Screen::button(shades.right_top(), false)]);
+        s.draw();
+        // Typed: half a code changes nothing, a whole one is taken.
+        let before = s.app.config.accent;
+        let code = shades.left_bottom() + vec2(40.0, 10.0 + hues.height() + 10.0 + 17.0);
+        s.click(code);
+        let all = egui::Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        s.pass(vec![all, egui::Event::Text("#62c2".into())]);
+        assert_eq!(s.app.config.accent, before);
+        s.pass(vec![egui::Event::Text("7d".into())]);
+        assert_eq!(s.app.config.accent, Rgb([0x62, 0xc2, 0x7d]));
+        s.draw();
+        // One of those offered: its name and its ring.
+        assert!(s.texts.iter().any(|(x, ..)| x == t("color.green")));
+        // Esc closes the picker, not the settings; the next one does.
+        s.key(Key::Escape);
+        s.draw();
+        assert!(s.app.settings_open);
+        assert!(s.all(egui::Role::Slider, t("set.accent_hue")).is_empty());
+        s.key(Key::Escape);
+        assert!(!s.app.settings_open);
+        assert_eq!(s.app.config.accent, Rgb([0x62, 0xc2, 0x7d]));
+    }
+
+    #[test]
     fn reset_is_level_with_its_control() {
         use eframe::egui::Role;
         i18n::scoped(Lang::Ru, || {
@@ -2592,6 +2983,8 @@ mod tests {
             list_density: ListDensity::Compact,
             list_thumbs: false,
             wave_mode: WaveMode::Normal,
+            smooth_timeline: true,
+            accent: framecut_core::config::Rgb([0, 0, 0x80]),
             encoder: framecut_core::config::EncoderChoice::Nvidia,
             gpu_quality: framecut_core::config::GpuQuality::Better,
             hw_fallback: false,
@@ -2706,11 +3099,14 @@ mod tests {
             assert!(found("ВИДЕОФАЙЛАХ").contains(&"set.explorer"));
             // A shortcut by its keys.
             assert!(found("ctrl+e").contains(&Action::Export.title_key()));
+            assert_eq!(found("цвет акц"), ["set.accent"]);
+            assert!(found("свой цвет").contains(&"set.accent_custom"));
             assert!(found("zzzz").is_empty());
             assert_eq!(found("  ").len(), rows().len());
         });
         i18n::scoped(Lang::En, || {
             assert!(found("animation").contains(&"set.animations"));
+            assert!(found("accent").contains(&"set.accent"));
             assert!(!found("анимац").contains(&"set.animations"));
         });
     }

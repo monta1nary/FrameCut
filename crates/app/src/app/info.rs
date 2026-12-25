@@ -158,7 +158,7 @@ fn info_row(ui: &mut Ui, width: f32, row: &fileinfo::Row) {
                 let (dot, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
                 let color = match health {
                     Health::Fine => theme::OK,
-                    Health::Caution => theme::ACC,
+                    Health::Caution => theme::WARN,
                 };
                 widgets::dot(
                     ui.painter(),

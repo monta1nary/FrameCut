@@ -1152,7 +1152,7 @@ pub struct Field<'a> {
     pub right: bool,
     /// Room kept free at the field's right edge, for a button over it.
     pub reserve: f32,
-    /// Marked as wrong: an edge in the accent colour.
+    /// Marked as wrong: an edge in the warning colour.
     pub error: bool,
 }
 
@@ -1247,7 +1247,7 @@ pub fn text_field(ui: &mut Ui, text: &mut String, width: f32, field: Field<'_>) 
         ),
     );
     let edge = if field.error {
-        theme::ACC
+        theme::WARN
     } else if lit {
         theme::FIELD_FOCUS
     } else {

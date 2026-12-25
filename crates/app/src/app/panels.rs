@@ -9,7 +9,7 @@ use super::view::{
 };
 use super::*;
 use crate::icons::{self, Icon};
-use crate::theme::{ACC, DIM, SIDE};
+use crate::theme::{DIM, SIDE};
 use crate::widgets::Summary;
 
 /// The lines of the fragment's card, all as high as its checkbox, so that
@@ -1605,7 +1605,8 @@ fn fragment_card(ui: &mut Ui, (start, end): (f64, f64), duration: f64, size: Opt
         ui.spacing_mut().interact_size.y = FRAGMENT_LINE_H;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            widgets::text(ui, "1", theme::semibold(theme::SIZE_BODY), ACC);
+            let accent = theme::acc(ui.ctx());
+            widgets::text(ui, "1", theme::semibold(theme::SIZE_BODY), accent);
             widgets::tabular_text(
                 ui,
                 format!("{} – {}", timecode(start), timecode(end)),

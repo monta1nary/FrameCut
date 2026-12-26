@@ -6,30 +6,39 @@
   tag v<version> below its first line, else a short text of what the
   release is.
 
+  With -WriteChangelog, before a release is built: when there is no
+  CHANGELOG.md and the annotated tag has notes, makes one of them (the heading
+  ## [version], an empty line, the notes; UTF-8 without BOM), for «Что нового»
+  in the program. A CHANGELOG.md that is there is never touched.
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\release-notes.ps1 -Version 0.6.0
   powershell -ExecutionPolicy Bypass -File scripts\release-notes.ps1 -Version 0.6.0 -OutFile notes.md
+  powershell -ExecutionPolicy Bypass -File scripts\release-notes.ps1 -Version 0.6.0 -OutFile notes.md -WriteChangelog
 #>
 param(
     [Parameter(Mandatory)] [string]$Version,
     # Written as UTF-8 without BOM; without it the text goes to the output.
     [string]$OutFile,
     # Another changelog; by default CHANGELOG.md at the top of the repository.
-    [string]$Changelog
+    [string]$Changelog,
+    # Make CHANGELOG.md of the tag's notes when there is none.
+    [switch]$WriteChangelog
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'tag-notes.ps1')
 
 $root = Split-Path $PSScriptRoot -Parent
 $changelogPath = if ($Changelog) { $Changelog } else { Join-Path $root 'CHANGELOG.md' }
 $plain = $Version.TrimStart('v')
 if (-not (Test-Path $changelogPath)) {
-    # The annotated tag's message below its subject: git writes it as UTF-8.
-    [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
-    $fromTag = ''
-    try {
-        $fromTag = (& git -C $root tag -l --format='%(contents:body)' "v$plain" 2>$null) -join "`n"
-    } catch { $fromTag = '' }
-    $fromTag = "$fromTag".Trim()
+    # The annotated tag's message below its subject.
+    $notes = Get-TagNotes $root $plain
+    $fromTag = $notes.Text
+    if ($WriteChangelog -and $fromTag -and $notes.Annotated) {
+        [IO.File]::WriteAllText($changelogPath, "## [$plain]`n`n$fromTag`n", (New-Object Text.UTF8Encoding $false))
+        Write-Host "CHANGELOG.md: заметки из тега $($notes.Tag)"
+    }
     if ($fromTag) {
         if ($OutFile) { [IO.File]::WriteAllText($OutFile, $fromTag + "`n", (New-Object Text.UTF8Encoding $false)) } else { $fromTag }
         return

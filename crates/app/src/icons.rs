@@ -455,20 +455,6 @@ pub fn arrow_down(painter: &Painter, center: Pos2, size: f32, width: f32, color:
     );
 }
 
-/// The arrow of a card that folds: to the right at 0, down at 1, turned in
-/// between.
-pub fn paint_fold(painter: &Painter, center: Pos2, size: f32, color: Color32, t: f32) {
-    let s = size / 16.0;
-    let turn = eframe::emath::Rot2::from_angle(t * PI / 2.0);
-    let points = [vec2(-2.0, -4.0), vec2(2.0, 0.0), vec2(-2.0, 4.0)];
-    round_line(
-        painter,
-        &points.map(|p| center + turn * p * s),
-        STROKE * s.max(0.75),
-        color,
-    );
-}
-
 /// A line through `points` with round joins and round ends.
 pub fn round_line(painter: &Painter, points: &[Pos2], width: f32, color: Color32) {
     if points.len() < 2 {

@@ -9,7 +9,7 @@ use super::settings::Section;
 use super::uitest::Screen;
 use super::*;
 
-const SCALES: [u32; 3] = [90, 100, 125];
+const SCALES: [u32; 4] = [90, 100, 125, 150];
 
 /// Every language at every scale.
 fn everywhere(check: impl Fn(u32, &str)) {
@@ -41,6 +41,11 @@ fn window(width: f32, height: f32, scale: u32) -> Vec2 {
     vec2(width, height) * 100.0 / scale as f32
 }
 
+/// The screen's pixels across for both side panels to show at `scale`.
+fn both_panels(scale: u32) -> f32 {
+    (14.0 * scale as f32).max(1920.0)
+}
+
 /// Whole: nothing of the text is cut off at a side.
 fn whole((_, rect, seen): &(String, Rect, Rect)) -> bool {
     seen.is_positive() && rect.width() - seen.width() < 1.0 && rect.height() - seen.height() < 1.0
@@ -58,7 +63,7 @@ fn near(a: f32, b: f32, about: &str) {
 }
 
 /// The export button is as far from both sides of its panel, as wide as the
-/// cards over it.
+/// settings over it.
 #[test]
 fn the_export_panel_has_equal_sides() {
     everywhere(|scale, about| {
@@ -70,9 +75,125 @@ fn the_export_panel_has_equal_sides() {
         let panel = s.around(button, theme::R_CARD).expect(about);
         near(button.left() - panel.left(), theme::PAD_SIDE, about);
         near(panel.right() - button.right(), theme::PAD_SIDE, about);
-        let format = s.one(Role::Button, t("panels.format")).rect;
-        near(format.center().x, button.center().x, about);
+        let formats: Vec<Rect> = (s.tabs().into_iter())
+            .filter(|(name, _)| view::FORMATS.iter().any(|f| *name == t(f.1)))
+            .map(|(_, r)| r)
+            .collect();
+        assert_eq!(formats.len(), 3, "{about}");
+        let across = formats[0].union(formats[1]).union(formats[2]);
+        near(across.center().x, button.center().x, about);
+        assert!(
+            button.width() - across.width() < 10.0,
+            "{about}: {across} {button}"
+        );
     });
+}
+
+/// The blocks of the export panel, whichever are shown: one line between two
+/// of them, as far from both, none at the ends; everything in them is whole,
+/// inside the panel and over nothing else.
+#[test]
+fn the_blocks_are_a_line_apart() {
+    everywhere(|scale, about| {
+        for (width, tracks) in [(0.0, 2), (520.0, 2), (0.0, 0)] {
+            let mut s = screen(true, scale);
+            s.app.config.panel_right_w = width;
+            s.app.sizes.right_w = width;
+            s.open_video();
+            let doc = s.app.doc.as_mut().unwrap();
+            Arc::make_mut(&mut doc.media.info).audio.truncate(tracks);
+            doc.tracks.truncate(tracks);
+            s.resize(vec2(window(1920.0, 0.0, scale).x, 2000.0));
+            for format in [OutputFormat::Mp4, OutputFormat::WebM, OutputFormat::Gif] {
+                for &(mode, ..) in view::modes_for(format) {
+                    s.app.config.output_format = format;
+                    s.app.config.mode = mode;
+                    s.draw();
+                    let about = format!("{about} {width} {tracks} tracks {format:?} {mode:?}");
+                    let gif = format == OutputFormat::Gif;
+                    let fields = match mode {
+                        ExportMode::Fast => false,
+                        ExportMode::Precise => !gif,
+                        ExportMode::FitSize => true,
+                    };
+                    let sound = tracks > 0 && !gif;
+                    let lines = 2 + usize::from(fields) + usize::from(sound);
+                    let spare = (mode == ExportMode::FitSize).then_some(2);
+                    blocks(&s, lines, spare, &about);
+                }
+            }
+        }
+    });
+}
+
+/// `spare`: the line under the notes about the limit, which keep room for what
+/// another cut may need, so that nothing moves with the handles.
+fn blocks(s: &Screen, lines: usize, spare: Option<usize>, about: &str) {
+    let button = s.one(Role::Button, t("export.button")).rect;
+    let panel = s.around(button, theme::R_CARD).expect(about);
+    // The lines as wide as the button; the one over the summary is wider.
+    let mut at: Vec<f32> = (s.lines.iter())
+        .filter(|(p, color)| {
+            *color == theme::LINE
+                && (p[0].x - button.left()).abs() < 1.0
+                && (p[1].x - button.right()).abs() < 1.0
+        })
+        .map(|(p, _)| p[0].y)
+        .collect();
+    at.sort_by(f32::total_cmp);
+    assert_eq!(at.len(), lines, "{about}: {at:?}");
+    let words: Vec<_> = (s.texts.iter())
+        .filter(|x| panel.contains(x.1.center()) && x.2.is_positive())
+        .collect();
+    for (k, x) in words.iter().enumerate() {
+        assert!(whole(x), "{about}: {x:?}");
+        assert!(
+            x.1.left() >= button.left() - 1.0 && x.1.right() <= button.right() + 1.0,
+            "{about}: {x:?} {button}"
+        );
+        for y in &words[k + 1..] {
+            assert!(!x.1.shrink(0.5).intersects(y.1), "{about}: {x:?} {y:?}");
+        }
+    }
+    let solid = [
+        "ComboBox",
+        "TextInput",
+        "SpinButton",
+        "CheckBox",
+        "Link",
+        "Radio",
+    ];
+    let solid: Vec<_> = (s.places().into_iter())
+        .filter(|(name, r)| panel.contains(r.center()) && solid.iter().any(|w| name.starts_with(w)))
+        .collect();
+    for (k, x) in solid.iter().enumerate() {
+        for y in &solid[k + 1..] {
+            assert!(!x.1.shrink(0.5).intersects(y.1), "{about}: {x:?} {y:?}");
+        }
+    }
+    // What is nearest over and under each line: words, or a control's surface.
+    let shapes = (s.rects.iter().map(|r| r.0)).filter(|r| r.height() < 60.0 && r.height() > 1.0);
+    let all: Vec<Rect> = (words.iter().map(|x| x.1))
+        .chain(shapes.filter(|r| panel.contains(r.center())))
+        .collect();
+    for (k, y) in at.into_iter().enumerate() {
+        assert!(
+            all.iter().all(|r| r.bottom() < y || r.top() > y),
+            "{about}: something on the line at {y}"
+        );
+        let over = (all.iter().filter(|r| r.bottom() < y)).map(|r| y - r.bottom());
+        let under = (all.iter().filter(|r| r.top() > y)).map(|r| r.top() - y);
+        let (over, under) = (over.fold(1e9, f32::min), under.fold(1e9, f32::min));
+        let most = if Some(k) == spare {
+            16.0 + 2.0 * 16.0
+        } else {
+            17.0
+        };
+        assert!(
+            (12.0..=most).contains(&over) && (12.0..=17.0).contains(&under),
+            "{about}: {over} {under}"
+        );
+    }
 }
 
 /// The field, the slider and the buttons share a middle line; the field is as
@@ -119,7 +240,7 @@ fn the_file_list_takes_all_the_room_over_the_fragments() {
         let mut s = screen(true, scale);
         s.open_video();
         for height in [760.0, 1000.0] {
-            s.resize(window(1920.0, height, scale));
+            s.resize(window(both_panels(scale), height, scale));
             s.app.browser.fill(300);
             s.draw();
             let about = format!("{about} {height}");
@@ -136,7 +257,7 @@ fn the_file_list_takes_all_the_room_over_the_fragments() {
         }
         // No file: the list goes down to the line.
         let mut s = screen(true, scale);
-        s.resize(window(1920.0, 1000.0, scale));
+        s.resize(window(both_panels(scale), 1000.0, scale));
         s.draw();
         let panel = s.app.browser_rect.expect(about);
         let link = text(&s, t("common.show_in_explorer"));
@@ -152,7 +273,7 @@ fn the_top_row_is_in_line_with_the_panels() {
         for panels in [true, false] {
             let mut s = screen(panels, scale);
             s.open_video();
-            s.resize(window(1920.0, 1000.0, scale));
+            s.resize(window(both_panels(scale), 1000.0, scale));
             s.draw();
             let right = s.context().content_rect().right();
             let open = text(&s, t("view.open"));
@@ -376,6 +497,51 @@ fn a_failure_stays_in_its_card() {
     });
 }
 
+/// The question about a name that is taken, in the least compact window:
+/// all of it in its card, the buttons in a row, long names too.
+#[test]
+fn a_taken_name_stays_in_its_card() {
+    everywhere(|scale, about| {
+        let mut s = screen(false, scale);
+        s.open_video();
+        s.app.mode = Mode::Compact;
+        s.resize(s.app.minimums().compact);
+        let source = s.app.doc.as_ref().unwrap().media.info.path.clone();
+        let long = "A recording with quite a long name of its own ".repeat(3);
+        for (base, own) in [("clip_cut", false), (long.trim(), true)] {
+            let dirs = [r"D:\Clips", r"E:\A folder with a long name\2026"];
+            s.app.taken_ask = Some(dialog::TakenAsk {
+                base: base.into(),
+                files: (dirs.iter())
+                    .map(|d| Path::new(d).join(format!("{base}.mp4")))
+                    .collect(),
+                numbered: vec![format!("{base}_2.mp4"), format!("{base}_3.mp4")],
+                own,
+                source: source.clone(),
+            });
+            s.draw();
+            let row = ["common.cancel", "name_ask.replace", "taken.add_number"]
+                .map(|key| s.all(Role::Button, t(key)).last().expect(key).rect);
+            let title = text(&s, t("taken.title"));
+            let card = s.around(title.union(row[2]), 12).expect(about);
+            let window = s.context().content_rect();
+            assert!(window.contains_rect(card), "{about}: {card} {window}");
+            for pair in row.windows(2) {
+                near(pair[0].center().y, pair[1].center().y, about);
+                assert!(pair[1].left() - pair[0].right() > 7.0, "{about}: {row:?}");
+            }
+            for r in &row {
+                assert!(card.shrink(23.0).contains_rect(*r), "{about}: {r} {card}");
+            }
+            let mut last = s.texts.iter().filter(|x| x.0.contains("_3.mp4"));
+            assert!(
+                last.next_back().is_some_and(whole),
+                "{about}: the number is seen"
+            );
+        }
+    });
+}
+
 /// Buttons with a label, fields, lists and switches are all as high.
 #[test]
 fn controls_have_one_height() {
@@ -386,16 +552,7 @@ fn controls_have_one_height() {
                 .texts
                 .iter()
                 .any(|x| name == format!("Button {}", x.0) && r.contains_rect(x.1));
-            // The cards' titles fold them; they are not buttons to look at.
-            let folds = [
-                "panels.format",
-                "panels.mode_and_format",
-                "panels.video",
-                "panels.audio",
-                "panels.result",
-            ];
-            let title = folds.iter().any(|k| name == format!("Button {}", t(k)));
-            if labelled && !title || name.starts_with("ComboBox") || name.starts_with("TextInput") {
+            if labelled || name.starts_with("ComboBox") || name.starts_with("TextInput") {
                 near(r.height(), theme::CONTROL_H, &format!("{about}: {name}"));
                 seen += 1;
             }

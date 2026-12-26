@@ -418,7 +418,7 @@ fn export(
         suffix: export::CUT_SUFFIX.into(),
         name: None,
         copy_to: Vec::new(),
-        overwrite: false,
+        replace: Vec::new(),
     };
     let done = export::run(tools, &job, &CancelToken::new(), |_| {})
         .unwrap_or_else(|f| panic!("{}", f.message));
@@ -997,7 +997,7 @@ fn cancelling_removes_the_partial_file() {
         suffix: export::CUT_SUFFIX.into(),
         name: None,
         copy_to: Vec::new(),
-        overwrite: false,
+        replace: Vec::new(),
     };
     let cancel = CancelToken::new();
     let canceller = cancel.clone();
@@ -1014,6 +1014,68 @@ fn cancelling_removes_the_partial_file() {
         .filter(|e| e.path().is_file())
         .collect();
     assert!(left.is_empty(), "left behind: {left:?}");
+}
+
+/// The file to be replaced is there, as it was, until the new one is whole.
+#[test]
+fn the_old_file_is_replaced_only_by_a_finished_one() {
+    let tools = require_ffmpeg!();
+    let i = info(tools, &silent_video());
+    let dir = out_dir("замена");
+    let old = dir.join("клип.mp4");
+    std::fs::write(&old, b"old").unwrap();
+    let job = Job {
+        start: 0.0,
+        end: 2.0,
+        settings: settings(ExportMode::Precise, AudioMode::Mix, &[]),
+        info: i,
+        dir: dir.clone(),
+        log_dir: dir.join("logs"),
+        work_dir: dir.join("work"),
+        suffix: export::CUT_SUFFIX.into(),
+        name: Some("клип".into()),
+        copy_to: Vec::new(),
+        replace: vec![old.clone()],
+    };
+    let files = || leftovers(&dir).0;
+    // Stopped while encoding, and when all but the name is done.
+    for at_the_end in [false, true] {
+        let cancel = CancelToken::new();
+        let stop = cancel.clone();
+        let result = export::run(tools, &job, &cancel, move |stage| {
+            if matches!(stage, Stage::Finishing) || !at_the_end {
+                stop.cancel();
+            }
+        });
+        assert!(result.expect_err("cancelled").cancelled);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert_eq!(files(), std::slice::from_ref(&old));
+    }
+    // ffmpeg fails: it is not a video any more.
+    let broken = dir.join("logs").join("broken.mp4");
+    std::fs::write(&broken, b"no video").unwrap();
+    let mut bad = job.clone();
+    bad.info.path = broken;
+    assert!(
+        !export::run(tools, &bad, &CancelToken::new(), |_| {})
+            .unwrap_err()
+            .cancelled
+    );
+    assert_eq!(std::fs::read(&old).unwrap(), b"old");
+    assert_eq!(files(), std::slice::from_ref(&old));
+
+    let done = export::run(tools, &job, &CancelToken::new(), |_| {}).unwrap();
+    assert_eq!((done.path, done.warning), (old.clone(), None));
+    assert!(std::fs::metadata(&old).unwrap().len() > 1000);
+    assert_eq!(files(), std::slice::from_ref(&old));
+    // The source itself is never replaced.
+    let before = std::fs::read(&old).unwrap();
+    let mut own = job.clone();
+    own.info = info(tools, &old);
+    own.end = 1.0;
+    let done = export::run(tools, &own, &CancelToken::new(), |_| {}).unwrap();
+    assert_eq!(done.path, dir.join("клип_2.mp4"));
+    assert_eq!(std::fs::read(&old).unwrap(), before);
 }
 
 #[test]
@@ -1043,7 +1105,7 @@ fn one_encode_goes_to_several_folders() {
         suffix: export::CUT_SUFFIX.into(),
         name: None,
         copy_to: vec![gone.clone(), b.clone()],
-        overwrite: false,
+        replace: Vec::new(),
     };
     let mut stages = Vec::new();
     let done = export::run(tools, &job, &CancelToken::new(), |s| stages.push(s))
@@ -1114,7 +1176,7 @@ fn missing_output_folder_is_reported() {
         suffix: export::CUT_SUFFIX.into(),
         name: None,
         copy_to: Vec::new(),
-        overwrite: false,
+        replace: Vec::new(),
     };
     let failure = export::run(tools, &job, &CancelToken::new(), |_| {}).unwrap_err();
     assert!(failure.message.contains("Папка"));
@@ -1671,7 +1733,7 @@ fn fit_job(info: &MediaInfo, limit_mb: f64, dir: &Path) -> Job {
         suffix: export::CUT_SUFFIX.into(),
         name: None,
         copy_to: Vec::new(),
-        overwrite: false,
+        replace: Vec::new(),
     }
 }
 
@@ -2717,7 +2779,7 @@ fn estimate_vs_actual() {
             suffix: export::CUT_SUFFIX.into(),
             name: None,
             copy_to: Vec::new(),
-            overwrite: false,
+            replace: Vec::new(),
         };
         let started = std::time::Instant::now();
         let done = export::run(tools, &job, &CancelToken::new(), |_| {}).unwrap();

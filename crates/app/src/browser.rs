@@ -69,6 +69,10 @@ pub enum Action {
     Copy(PathBuf),
     /// «Конвертировать в MP4» (from a row's context menu).
     Remux(PathBuf),
+    /// «Переименовать»: ask for the new name.
+    Rename(PathBuf),
+    /// «В корзину»: ask whether it is to go.
+    Trash(PathBuf),
 }
 
 pub struct Browser {
@@ -78,6 +82,8 @@ pub struct Browser {
     error: Option<String>,
     /// The folder was read since it was chosen.
     listed: bool,
+    /// It is read again with its rows left in place (see [`Self::reread`]).
+    keep_rows: bool,
     /// The first reading of a newly chosen folder, in the background: a slow
     /// or network folder does not hold up the window. The number tells the
     /// folders apart, so a reading of one left meanwhile is dropped.
@@ -99,6 +105,7 @@ impl Browser {
             entries: Vec::new(),
             error: None,
             listed: false,
+            keep_rows: false,
             reading: None,
             readings: 0,
             watch: None,
@@ -137,7 +144,31 @@ impl Browser {
             self.dir = dir;
             self.filter.clear();
             self.listed = false;
+            self.keep_rows = false;
         }
+    }
+
+    /// Reads the folder again now, its rows staying until then.
+    pub fn reread(&mut self) {
+        self.keep_rows = true;
+        self.listed = false;
+    }
+
+    /// `from` is called `to` now: its row says so at once.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        for e in self.entries.iter_mut().filter(|e| e.path == from) {
+            e.path = to.to_path_buf();
+            if let Some(name) = to.file_name() {
+                e.name = name.to_string_lossy().into_owned();
+            }
+        }
+        self.reread();
+    }
+
+    /// `path` is gone: so is its row, at once.
+    pub fn removed(&mut self, path: &Path) {
+        self.entries.retain(|e| e.path != path);
+        self.reread();
     }
 
     /// The folder's files: read when the folder changes, then watched in the
@@ -164,8 +195,10 @@ impl Browser {
                 });
             self.reading = Some((self.readings, rx));
             // The old folder's rows go at once; the new ones come shortly.
-            self.entries.clear();
-            self.error = None;
+            if !std::mem::take(&mut self.keep_rows) {
+                self.entries.clear();
+                self.error = None;
+            }
         }
         if let Some((n, rx)) = &self.reading {
             match rx.try_recv() {
@@ -203,7 +236,9 @@ impl Browser {
         }
     }
     /// Draws the list of files down to `room_below` above the bottom of the
-    /// space. Returns what to do with a video that was clicked.
+    /// space. `in_work`: whether a file is being exported or converted, so
+    /// that it is not renamed or removed (asked for a row whose menu is open).
+    /// Returns what to do with a video that was clicked.
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
@@ -212,6 +247,7 @@ impl Browser {
         current: Option<&Path>,
         export_dir: Option<&Path>,
         can_open: bool,
+        in_work: &dyn Fn(&Path) -> bool,
         room_below: f32,
     ) -> Option<Action> {
         self.rescan(ui.ctx());
@@ -476,6 +512,19 @@ impl Browser {
                     }
                     if ui.button(t("common.show_in_explorer")).clicked() {
                         let _ = framecut_core::process::reveal_in_file_manager(&e.path);
+                    }
+                    let free = !in_work(&e.path);
+                    let item = |ui: &mut Ui, label: &str| {
+                        ui.add_enabled(free, egui::Button::new(label))
+                            .on_disabled_hover_text(t("browser.in_work"))
+                            .clicked()
+                    };
+                    if item(ui, t("browser.rename")) {
+                        open = Some(Action::Rename(e.path.clone()));
+                    }
+                    ui.separator();
+                    if item(ui, t("trash.to_bin")) {
+                        open = Some(Action::Trash(e.path.clone()));
                     }
                 });
                 if can_open {

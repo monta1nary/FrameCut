@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Color32, Context, Id, LayerId, Order, Rect, Sense, Ui, UiBuilder, epaint::ClippedShape,
-    layers::ShapeIdx, pos2, vec2,
+    layers::ShapeIdx, vec2,
 };
 use eframe::emath::TSTransform;
 
@@ -31,8 +31,9 @@ pub struct Gate {
     pub ui: bool,
     /// Windows, dialogs, notices and progress bars.
     pub windows: bool,
-    /// The cards of the export panel, also while playing or encoding: they
-    /// move once, on a click. Also off when Windows' own animations are.
+    /// What moves once, on a click or a drag, also while playing or encoding:
+    /// the selection's handles, the export's card and its bar. Also off when
+    /// Windows' own animations are.
     pub cards: bool,
 }
 
@@ -424,7 +425,8 @@ pub fn grow(ctx: &Context, id: Id, target: f32) -> f32 {
     let motion = motion.retarget(target, now, secs(ctx, Kind::Card, ms));
     let (here, moving) = motion.at(now);
     ctx.data_mut(|d| d.insert_temp(id, (motion, moving)));
-    // One frame more, as in [`fold`].
+    // One frame more than the way takes: what is laid out by the height ends
+    // up in its place only on the frame after.
     if moving || was_moving {
         ctx.request_repaint();
     }
@@ -564,96 +566,6 @@ pub fn rise<R>(ui: &mut Ui, came: Came, k: usize, add: impl FnOnce(&mut Ui) -> R
     inner
 }
 
-/// How far a card is open.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Fold {
-    /// 0 folded, 1 open, already eased.
-    pub t: f32,
-    /// On its way, the frame of the click included.
-    pub moving: bool,
-}
-
-impl Fold {
-    /// What shows only while the card is folded.
-    pub fn back(self) -> Self {
-        Self {
-            t: 1.0 - self.t,
-            ..self
-        }
-    }
-}
-
-/// Where the card `id` is on its way to `open`. Turned round midway it goes
-/// back from where it is; the first time it is seen it is already there.
-pub fn fold(ctx: &Context, id: Id, open: bool) -> Fold {
-    let now = ctx.input(|i| i.time);
-    let id = id.with("fold");
-    let target = if open { 1.0 } else { 0.0 };
-    let secs = secs(ctx, Kind::Card, theme::ANIM_REVEAL_MS);
-    let (motion, was_moving) = ctx
-        .data(|d| d.get_temp::<(Motion, bool)>(id))
-        .unwrap_or((Motion::still(target, now), false));
-    let motion = motion.retarget(target, now, secs);
-    let (t, moving) = motion.at(now);
-    ctx.data_mut(|d| d.insert_temp(id, (motion, moving)));
-    // One frame more than the way takes: a scroll area fits its offset to
-    // the new height only on the frame after.
-    if moving || was_moving {
-        ctx.request_repaint();
-    }
-    Fold { t, moving }
-}
-
-/// The part of a card that folds, under what `ui` holds already: the spacing
-/// before it and its height grow with `fold`, it fades in, and what does not
-/// fit yet is cut off `bleed` under its end (the card's edge). `add` always
-/// lays out at the full size, so nothing in it changes place or width on the
-/// way; it is not called, and nothing in it takes the keyboard, once folded.
-pub fn unfold<R>(
-    ui: &mut Ui,
-    salt: &str,
-    fold: Fold,
-    bleed: f32,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> Option<R> {
-    // The widgets below keep their ids whether this shows or not.
-    if fold.t <= 0.0 && !fold.moving {
-        ui.skip_ahead_auto_ids(2);
-        return None;
-    }
-    let gap = ui.spacing().item_spacing.y;
-    let room = ui.max_rect();
-    let top = ui.min_rect().bottom();
-    let whole = Rect::from_min_max(
-        pos2(room.left(), top + gap),
-        pos2(room.right(), room.bottom().max(top + gap)),
-    );
-    let mut child = ui.new_child(UiBuilder::new().id_salt(salt).max_rect(whole));
-    let height_id = child.scope_id().with("height");
-    // On the way: as high as it was the frame before. The frame of the first
-    // click on a card folded since the start only measures.
-    let part = (fold.t < 1.0).then(|| {
-        let full: f32 = ui.data(|d| d.get_temp(height_id)).unwrap_or(0.0);
-        let ppp = ui.ctx().pixels_per_point();
-        ((gap + full) * fold.t * ppp).round() / ppp
-    });
-    if let Some(part) = part {
-        let mut clip = child.clip_rect();
-        clip.max.y = clip.max.y.min(top + part + bleed);
-        child.set_clip_rect(clip);
-        child.multiply_opacity(fold.t);
-    }
-    let inner = add(&mut child);
-    let full = child.min_rect().height();
-    ui.data_mut(|d| d.insert_temp(height_id, full));
-    let bottom = top + part.unwrap_or(gap + full);
-    ui.advance_cursor_after_rect(Rect::from_min_max(
-        pos2(room.left(), top),
-        pos2(room.right(), bottom),
-    ));
-    Some(inner)
-}
-
 /// Opens or closes a block: its height runs to the content's in
 /// [`theme::ANIM_REVEAL_MS`] while the content fades in, and back. `add` is
 /// drawn while the block is open or on its way; `None` once it is shut.
@@ -724,6 +636,17 @@ fn fade(shape: &mut egui::Shape, opacity: f32) {
 /// dimming), which darkens with it but does not move. Once it is no longer
 /// drawn, [`end_frame`] fades it out. Clicks go to it from its first frame.
 pub fn layer(ctx: &Context, key: Id, layer: LayerId, backdrop: bool) {
+    enter(ctx, key, layer, backdrop, theme::ANIM_RISE);
+}
+
+/// [`layer`] with a backdrop for a dialog that is in its place from the
+/// start: it only fades. Moved by parts of a pixel its texts, which are drawn
+/// on whole pixels, would shake against their fields and buttons.
+pub fn layer_in_place(ctx: &Context, key: Id, layer: LayerId) {
+    enter(ctx, key, layer, true, 0.0);
+}
+
+fn enter(ctx: &Context, key: Id, layer: LayerId, backdrop: bool, rise: f32) {
     let secs = secs(ctx, Kind::Window, theme::ANIM_DIALOG_MS);
     let mut all: HashMap<Id, Shown> = ctx.data(|d| d.get_temp(layers_id())).unwrap_or_default();
     if secs <= 0.0 {
@@ -752,8 +675,10 @@ pub fn layer(ctx: &Context, key: Id, layer: LayerId, backdrop: bool) {
                 for k in 0..n {
                     list.mutate_shape(ShapeIdx(k), |s| fade(&mut s.shape, t));
                 }
-                let rise = TSTransform::from_translation(vec2(0.0, theme::ANIM_RISE * (1.0 - t)));
-                list.transform_range(ShapeIdx(usize::from(backdrop).min(n)), ShapeIdx(n), rise);
+                if rise > 0.0 {
+                    let rise = TSTransform::from_translation(vec2(0.0, rise * (1.0 - t)));
+                    list.transform_range(ShapeIdx(usize::from(backdrop).min(n)), ShapeIdx(n), rise);
+                }
             }
         });
         ctx.request_repaint();
@@ -900,71 +825,6 @@ mod tests {
         assert!(at.windows(3).all(|w| w[2] - w[1] <= w[1] - w[0] + 1e-6));
         // Out of range: the ends.
         assert_eq!((theme::ease(-1.0), theme::ease(2.0)), (0.0, 1.0));
-    }
-
-    /// A card asks for frames only on its way, and is at its end at once
-    /// when nothing may move.
-    #[test]
-    fn a_card_asks_for_frames_only_while_it_runs() {
-        let run = |cards: bool| {
-            let ctx = Context::default();
-            let mut seen = Vec::new();
-            for k in 0..40 {
-                let input = egui::RawInput {
-                    time: Some(k as f64 * 0.016),
-                    ..Default::default()
-                };
-                let mut open = k < 10;
-                let mut fold = Fold {
-                    t: 0.0,
-                    moving: false,
-                };
-                let mut out = ctx.run_ui(input, |ui| {
-                    set_gate(
-                        ui.ctx(),
-                        Gate {
-                            cards,
-                            ..Gate::default()
-                        },
-                    );
-                    let add = |ui: &mut Ui, w: f32| {
-                        ui.allocate_space(vec2(w, 200.0));
-                    };
-                    fold = crate::widgets::section(
-                        ui,
-                        "test",
-                        "Test",
-                        &mut open,
-                        &Default::default(),
-                        |_| {},
-                        add,
-                    );
-                });
-                out.textures_delta.clear();
-                let asks = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
-                    < std::time::Duration::MAX;
-                seen.push((fold.t, asks));
-            }
-            seen
-        };
-        let moving = run(true);
-        // egui itself draws a few frames when it starts.
-        assert!(
-            moving[5..10].iter().all(|&f| f == (1.0, false)),
-            "{moving:?}"
-        );
-        assert_eq!(moving[10], (1.0, true), "the frame of the click");
-        assert!(
-            moving[11..20].iter().all(|f| f.0 > 0.0 && f.0 < 1.0 && f.1),
-            "{moving:?}"
-        );
-        // The end and one frame for the scroll area; egui may add one more.
-        assert!(
-            moving[24..].iter().all(|&f| f == (0.0, false)),
-            "{moving:?}"
-        );
-        let still = run(false);
-        assert!(still[10..].iter().all(|&f| f == (0.0, false)), "{still:?}");
     }
 
     #[test]

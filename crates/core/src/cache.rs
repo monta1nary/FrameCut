@@ -73,6 +73,16 @@ impl MediaCache {
     }
 }
 
+/// `dir`, the folder of a video that is now called `media` (the same size and
+/// time), goes on as its folder: nothing of it is read again.
+pub fn follow_renamed(root: &Path, dir: &Path, media: &Path) -> io::Result<()> {
+    let to = root.join(MEDIA_DIR).join(media_key(media)?);
+    if to.exists() || !dir.is_dir() {
+        return Ok(());
+    }
+    std::fs::rename(dir, to)
+}
+
 /// One thing the limit counts and removes whole: a video's folder, or one
 /// thumbnail of the file list.
 #[derive(Debug)]
@@ -200,6 +210,21 @@ pub fn remove_old_layout(root: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renamed_video_keeps_what_was_read_of_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("a.mp4"), root.path().join("b.mp4"));
+        std::fs::write(&a, b"abc").unwrap();
+        let before = MediaCache::open(root.path(), &a).unwrap();
+        before.write("waveform.bin", b"waves").unwrap();
+        std::fs::rename(&a, &b).unwrap();
+        follow_renamed(root.path(), before.dir(), &b).unwrap();
+        let after = MediaCache::open(root.path(), &b).unwrap();
+        assert_ne!(after.dir(), before.dir());
+        assert_eq!(after.read("waveform.bin").as_deref(), Some(&b"waves"[..]));
+        assert!(!before.dir().exists());
+    }
 
     #[test]
     fn keys_change_with_content() {

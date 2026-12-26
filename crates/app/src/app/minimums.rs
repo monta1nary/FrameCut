@@ -6,7 +6,7 @@ use eframe::egui::epaint::text::FontsView;
 use eframe::egui::{FontId, Vec2, vec2};
 
 use super::view::{self, BUTTONS_W, EDITOR_FIXED_H, EXPORT_W, ROW_H};
-use super::{compact, config, limit_labels, limit_tabs, timeline, widgets};
+use super::{compact, config, limit_labels, limit_tabs, panels, timeline, widgets};
 use crate::icons;
 use crate::theme::{self, PAD, PAD_MINI, PAD_SIDE, TEXT};
 use framecut_core::i18n::{self, Lang};
@@ -140,8 +140,8 @@ impl Minimums {
         ];
         let left_w = (max(&left_inner) + 2.0 * PAD_SIDE).ceil();
 
-        // Right: the widest row inside a card, the card's sides and the panel's
-        // margins, the scroll bar in the right one. The switches are the widest.
+        // Right: the widest row and the panel's margins, the scroll bar in the
+        // right one.
         // The mode switch of each format: MP4, WebM and GIF name their modes apart.
         let mode_tabs = i18n::scoped(lang, || {
             [
@@ -172,19 +172,19 @@ impl Minimums {
             format_tabs,
             gif_widths,
             14.0 + 8.0 + m.plain(tl("set.auto_copy"), theme::font(theme::SIZE_BODY)),
-            // The video card's title (its letters 0.6 apart) and «Как у исходника».
-            widgets::FOLD_W
-                + m.plain(
-                    &tl("panels.video").to_uppercase(),
-                    theme::semibold(theme::MIN_TEXT),
-                )
-                + 0.6 * tl("panels.video").chars().count() as f32
+            // Over the two columns of the video's fields: in the right one the
+            // name of the frame rate and «Как у исходника».
+            2.0 * (m
+                .plain(tl("precise.fps"), theme::font(theme::SIZE_CAPTION))
+                .ceil()
                 + 12.0
-                + m.plain(tl("precise.reset"), theme::font(theme::SIZE_CAPTION)),
+                + m.plain(tl("precise.reset"), theme::font(theme::SIZE_CAPTION))
+                    .ceil())
+                + panels::GAP,
             // A track: its name, a slider of at least 60 and the value.
             80.0 + 8.0 + 60.0 + 36.0,
         ];
-        let right_w = (max(&right_rows) + widgets::SECTION_SIDES + 2.0 * PAD_SIDE).ceil();
+        let right_w = (max(&right_rows) + 2.0 * PAD_SIDE).ceil();
 
         // Middle: the time, the buttons, the two toggles, the speed folded to
         // its field and «Выбрано …», their gaps at the least; «/ total» goes

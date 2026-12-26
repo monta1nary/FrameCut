@@ -423,12 +423,18 @@ impl FrameService {
     }
 }
 
-impl Drop for FrameService {
-    fn drop(&mut self) {
+impl FrameService {
+    fn stop(&self) {
         self.requests.quit();
         if let Some((_, token)) = lock(&self.running).as_ref() {
             token.cancel();
         }
+    }
+}
+
+impl Drop for FrameService {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -694,8 +700,8 @@ impl ThumbStore {
     }
 
     /// No thumbnails are made any more, so none asks for a frame.
-    #[cfg(test)]
     pub fn stop(&self) {
+        self.cancel.cancel();
         lock(&self.queue.0).quit = true;
         self.queue.1.notify_all();
     }
@@ -709,9 +715,7 @@ impl ThumbStore {
 
 impl Drop for ThumbStore {
     fn drop(&mut self) {
-        self.cancel.cancel();
-        lock(&self.queue.0).quit = true;
-        self.queue.1.notify_all();
+        self.stop();
     }
 }
 
@@ -833,6 +837,9 @@ impl Media {
             );
             process::spawn_background("frame pacing", move || {
                 gate.wait(AFTER_FIRST_FRAME);
+                if pacing.get().is_some() {
+                    return;
+                }
                 let found = find_pacing(&tools, &info, cache.as_ref(), &cancel);
                 if !cancel.is_cancelled() {
                     let _ = pacing.set(found);
@@ -914,10 +921,41 @@ impl Media {
     }
 }
 
-impl Drop for Media {
-    fn drop(&mut self) {
+impl Media {
+    /// Everything that reads the file stops, for good, and lets go of it in a
+    /// moment. What is known of it stays, for [`Self::take_over`].
+    pub fn release(&self) {
         self.cancel.cancel();
         self.windows.quit();
+        self.frames.stop();
+        self.thumbs.stop();
+    }
+
+    /// What is known of the same file from `old`, before anything is read
+    /// anew: its waves, frames, sizes and thumbnails.
+    pub fn take_over(&mut self, old: &mut Media) {
+        let waves = lock(&old.waveform).clone();
+        if waves.complete {
+            *lock(&self.waveform) = waves;
+        }
+        *lock(&self.index) = lock(&old.index).clone();
+        if let Some(sizes) = old.sizes.get() {
+            let _ = self.sizes.set(sizes.clone());
+        }
+        if let Some(pacing) = old.pacing.get() {
+            let _ = self.pacing.set(*pacing);
+        }
+        self.thumbs.textures = std::mem::take(&mut old.thumbs.textures);
+        self.thumbs.failed = std::mem::take(&mut old.thumbs.failed);
+        if old.first_frame.is_open() {
+            self.first_frame.open();
+        }
+    }
+}
+
+impl Drop for Media {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -946,7 +984,8 @@ fn analyse(
         ctx.request_repaint();
     };
 
-    if !info.audio.is_empty() {
+    // Waves taken over from before the file was renamed are whole.
+    if !info.audio.is_empty() && !lock(waveform).complete {
         let cached = cache
             .and_then(|c| c.read(waveform::CACHE_FILE))
             .and_then(|b| Waveform::from_bytes(&b))

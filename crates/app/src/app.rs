@@ -5,6 +5,7 @@
 mod compact;
 mod dialog;
 mod empty;
+mod files;
 #[cfg(test)]
 mod fits;
 mod info;
@@ -779,6 +780,8 @@ pub struct App {
     config: Config,
     saved_config: Config,
     config_path: Option<PathBuf>,
+    /// Where exports leave what ffmpeg said.
+    log_dir: PathBuf,
     /// The video card encoders of this ffmpeg; `None` while being checked.
     encoders: Arc<Mutex<Option<Known>>>,
     /// The encoder chosen in the export panel for the next export only.
@@ -904,6 +907,12 @@ pub struct App {
     trash_dont_ask: bool,
     /// «Спрашивать имя перед экспортом»: the window asking for the name.
     name_ask: Option<dialog::NameAsk>,
+    /// The name is taken: asked before the export too.
+    taken_ask: Option<dialog::TakenAsk>,
+    /// «Переименовать» of the file list: the window asking for the name.
+    rename_ask: Option<files::RenameAsk>,
+    /// A file of the list being renamed or removed.
+    file_work: Option<files::FileWork>,
     /// The export panel's «Имя файла» as shown or being typed.
     name_edit: String,
     /// What became of the last export's source, for its result card.
@@ -1115,6 +1124,9 @@ impl App {
             trash_asks: VecDeque::new(),
             trash_dont_ask: false,
             name_ask: None,
+            taken_ask: None,
+            rename_ask: None,
+            file_work: None,
             name_edit: String::new(),
             trash_note: None,
             after_trash: None,
@@ -1191,6 +1203,7 @@ impl App {
             saved_config: config.clone(),
             config,
             config_path,
+            log_dir: config::log_dir(),
             encoders,
             encoder_override: None,
             encoder_info_open: false,
@@ -1439,6 +1452,8 @@ impl App {
         }
         trace!("ui: mode {:?} -> {mode:?}", self.mode);
         self.mode = mode;
+        // It belongs to the file list.
+        self.rename_ask = None;
         self.size_seen = None;
         self.mode_changed = Some(Instant::now());
         match mode {
@@ -1495,6 +1510,14 @@ impl App {
             if matches!(self.export, ExportState::Running { .. }) {
                 self.notice = Some((t("result.wait").into(), true, Instant::now()));
             }
+            return;
+        }
+        // Being renamed or removed: it is not read meanwhile.
+        if self
+            .file_work
+            .as_ref()
+            .is_some_and(|w| trash::same_written(w.path(), &path))
+        {
             return;
         }
         let Ok(tools) = &self.tools else { return };
@@ -1865,7 +1888,7 @@ impl App {
     /// Playback under way goes on where it stands with a new decoder: at
     /// the player's speed and the preview's size and quality as they are now.
     fn replay(&mut self) {
-        if !self.player.is_playing() {
+        if !self.player.is_playing() || self.file_held() {
             return;
         }
         let Some(doc) = &mut self.doc else { return };
@@ -2000,6 +2023,9 @@ impl App {
     /// Plays or pauses at the player's speed as it is.
     fn play_pause(&mut self) {
         trace!("ui: play/pause pressed");
+        if self.file_held() {
+            return;
+        }
         let Some(doc) = &mut self.doc else { return };
         if self.player.is_playing() {
             if let Some(t) = self.player.pause() {
@@ -2044,6 +2070,9 @@ impl App {
     /// Playback from `t`, where the playhead was moved to while playing: it
     /// does not jump to the cut's start, and stops where [`resume_to`] says.
     fn play_from(&mut self, t: f64) {
+        if self.file_held() {
+            return;
+        }
         let Some(doc) = &mut self.doc else { return };
         let Ok(tools) = &self.tools else { return };
         let info = doc.media.info.clone();
@@ -2092,6 +2121,9 @@ impl App {
 
     /// Starts decoding where the cursor rests, so that Play needs no wait.
     fn prepare_playback(&mut self, ctx: &egui::Context) {
+        if self.file_held() {
+            return;
+        }
         let Some(doc) = &mut self.doc else { return };
         let Ok(tools) = &self.tools else { return };
         // While the cursor moves nothing is prepared: it would be replaced at once.
@@ -2172,6 +2204,8 @@ impl App {
         match action {
             // Behind a card of the update nothing is pressed.
             _ if self.updater.wants_card() || self.updater.notes_up => false,
+            // Nor behind a question about a file of the list or before an export.
+            _ if self.list_asks() || self.export_asks() => false,
             Action::CompactClose => self.mode == Mode::Compact,
             Action::CompactSave => self.mode == Mode::Compact && idle && doc,
             _ if self.mode == Mode::Jobs => false,
@@ -2248,7 +2282,7 @@ impl App {
                 }
             }
             Action::CompactClose => match &self.export {
-                ExportState::Running { cancel, .. } => cancel.cancel(),
+                ExportState::Running { .. } => self.escape_export(),
                 ExportState::Failed(_) => {}
                 ExportState::Idle => self.close_window(ctx),
             },
@@ -2895,11 +2929,11 @@ impl App {
         self.export_named(ctx, None);
     }
 
-    /// Exports the cut. `named`: the name from the name window and whether a
-    /// file of that name is to be replaced; `None` asks for it first when
-    /// «Спрашивать имя перед экспортом» is on, else takes the template.
-    pub(super) fn export_named(&mut self, ctx: &egui::Context, named: Option<(String, bool)>) {
-        if !self.can_start_export() || self.doc.is_none() {
+    /// Exports the cut. `named`: the name settled in a window; `None` asks
+    /// for it first when «Спрашивать имя перед экспортом» is on, else takes
+    /// the template, and asks only when there is such a file.
+    pub(super) fn export_named(&mut self, ctx: &egui::Context, named: Option<outcome::Named>) {
+        if !self.can_start_export() || self.doc.is_none() || self.file_held() {
             return;
         }
         let Ok(tools) = self.tools.clone() else {
@@ -2935,11 +2969,47 @@ impl App {
             self.name_ask = Some(dialog::NameAsk::new(name));
             return;
         }
-        let (typed, overwrite) = match &named {
-            Some((text, overwrite)) => (Some(text.as_str()), *overwrite),
-            None => (None, false),
+        let base = match &named {
+            Some(n) if n.asked.is_some() => n.text.clone(),
+            _ => {
+                let typed = named.as_ref().map(|n| n.text.as_str());
+                self.planned_name(doc, typed, Some(&dir), container).name
+            }
         };
-        let base = self.planned_name(doc, typed, Some(&dir), container).name;
+        let file = format!("{base}.{}", container.extension());
+        let from_window = named.as_ref().is_some_and(|n| n.asked.is_none());
+        if !from_window {
+            let taken: Vec<PathBuf> = std::iter::once(&dir)
+                .chain(&copy_to)
+                .map(|d| d.join(&file))
+                .filter(|f| f.is_file())
+                .collect();
+            let asked = named.as_ref().and_then(|n| n.asked.as_deref());
+            if taken.iter().any(|f| !asked.unwrap_or_default().contains(f)) {
+                let source = doc.media.info.path.clone();
+                let mut numbered: Vec<String> = Vec::new();
+                for d in taken.iter().filter_map(|f| f.parent()) {
+                    let free = export::output_path_base(d, &base, container, Path::exists);
+                    let name = file_name(&free);
+                    if !numbered.contains(&name) {
+                        numbered.push(name);
+                    }
+                }
+                self.taken_ask = Some(dialog::TakenAsk {
+                    own: taken.iter().any(|f| trash::same_file(f, &source)),
+                    base,
+                    files: taken,
+                    numbered,
+                    source,
+                });
+                ctx.request_repaint();
+                return;
+            }
+        }
+        let replace = match &named {
+            Some(n) if n.overwrite => n.asked.clone().unwrap_or_else(|| vec![dir.join(&file)]),
+            _ => Vec::new(),
+        };
         let again = outcome::Again {
             named: named.clone(),
             encoder: self.encoder_override,
@@ -2963,12 +3033,12 @@ impl App {
             end: doc.sel.1,
             settings,
             dir,
-            log_dir: config::log_dir(),
+            log_dir: self.log_dir.clone(),
             work_dir: std::env::temp_dir(),
             suffix: export::CUT_SUFFIX.into(),
             name: Some(base),
             copy_to,
-            overwrite,
+            replace,
         };
         let file = doc
             .media
@@ -3120,6 +3190,10 @@ impl App {
                 ExportMsg::Finished(result) => finished = Some(result),
             }
         }
+        // Copying is not stopped halfway: nothing to ask about either.
+        if matches!(stage, Stage::Copying { .. }) {
+            self.cancel_confirm = false;
+        }
         if finished.is_some() {
             self.cancel_confirm = false;
             let key = self.export_key();
@@ -3174,7 +3248,7 @@ impl App {
                         source: &source,
                         results: &results,
                         all_folders: report.is_none(),
-                        duration_ok: done.warning.is_none(),
+                        duration_ok: done.length_ok,
                         made_lately: &made_lately,
                     };
                     for made in &results {
@@ -3286,6 +3360,8 @@ impl App {
         let Some(note) = note else { return };
         match from {
             dialog::TrashFrom::Export => self.trash_note = Some(note),
+            // Said by itself (see files.rs).
+            dialog::TrashFrom::List => {}
             dialog::TrashFrom::Job(k) => {
                 if let Some(item) = self.jobs.items.get_mut(k) {
                     item.note = Some(match item.note.take() {
@@ -3302,21 +3378,7 @@ impl App {
     fn trash_now(&mut self, ask: dialog::TrashAsk) {
         let note = match trash::move_to_trash(&ask.source) {
             Ok(()) => {
-                if self
-                    .doc
-                    .as_ref()
-                    .is_some_and(|d| trash::same_file(&d.media.info.path, &ask.source))
-                {
-                    self.player.stop();
-                    self.doc = None;
-                }
-                self.queue.retain(|p| !trash::same_file(p, &ask.source));
-                // The file list reads its folder again, without the file.
-                if let Some(dir) = self.browser.dir().map(Path::to_path_buf)
-                    && ask.source.parent() == Some(dir.as_path())
-                {
-                    self.browser.go(Some(dir));
-                }
+                self.file_gone(&ask.source);
                 t("trash.moved").to_string()
             }
             Err(reason) => tr!("trash.failed", reason = reason),
@@ -4116,6 +4178,7 @@ impl eframe::App for App {
         }
         self.poll_export(ctx);
         self.poll_clipboard();
+        self.poll_file_work(ctx);
         self.poll_jobs(ctx);
         self.taskbar_upkeep(ctx);
         self.handle_close_request(ctx);
@@ -4174,6 +4237,7 @@ impl eframe::App for App {
         let frame_started = Instant::now();
         self.list_thumbs.poll(&ctx);
         self.poll_opening(&ctx);
+        self.poll_file_work(&ctx);
         self.poll_siblings();
         self.follow_preview_quality();
         self.poll_export(&ctx);
@@ -4387,6 +4451,7 @@ mod tests {
             log: PathBuf::new(),
             fit: None,
             copies: Vec::new(),
+            length_ok: false,
             warning: Some("shorter".into()),
         };
         tx.send(ExportMsg::Finished(Ok(done))).unwrap();

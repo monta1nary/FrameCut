@@ -204,6 +204,11 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     platform::rename_no_replace(from, to)
 }
 
+/// Whether the file could be moved or removed now; it stays as it is.
+pub fn can_remove(path: &Path) -> io::Result<()> {
+    platform::can_remove(path)
+}
+
 /// The file is open in another program. Antivirus scanners, search indexers and
 /// galleries watching a folder (NVIDIA's, for one) open new files for a moment.
 pub fn is_busy(e: &io::Error) -> bool {
@@ -456,6 +461,19 @@ mod platform {
         }
     }
 
+    pub fn can_remove(path: &Path) -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        // Shared with everyone: only a program that does not let the file go
+        // stands in the way.
+        const SHARE_ALL: u32 = 7;
+        std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_ALL)
+            .open(path)
+            .map(drop)
+    }
+
     pub fn is_busy(e: &io::Error) -> bool {
         // ERROR_ACCESS_DENIED (also a file being deleted), ERROR_SHARING_VIOLATION,
         // ERROR_LOCK_VIOLATION.
@@ -528,6 +546,10 @@ mod platform {
         // `hard_link` fails when the destination exists, unlike `rename`.
         std::fs::hard_link(from, to)?;
         std::fs::remove_file(from)
+    }
+
+    pub fn can_remove(path: &Path) -> io::Result<()> {
+        std::fs::symlink_metadata(path).map(drop)
     }
 
     pub fn is_busy(e: &io::Error) -> bool {

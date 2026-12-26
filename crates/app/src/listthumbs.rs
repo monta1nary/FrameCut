@@ -4,7 +4,7 @@
 //! version of a file is made once; a file that fails keeps the placeholder
 //! and is not tried again until it changes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::SystemTime;
@@ -71,7 +71,8 @@ struct Slot {
 struct Queue {
     /// Waiting, with the frame they were last asked for in.
     jobs: Vec<(Key, u64)>,
-    busy: HashSet<Key>,
+    /// Being made, each with what stops it.
+    busy: HashMap<Key, CancelToken>,
     quit: bool,
 }
 
@@ -92,6 +93,8 @@ pub struct ListThumbs {
     fade_secs: f32,
     /// A picture drawn this frame is still coming in.
     fading: bool,
+    /// Being renamed or removed: nothing reads it meanwhile.
+    held: Option<PathBuf>,
 }
 
 impl ListThumbs {
@@ -114,6 +117,37 @@ impl ListThumbs {
             now: 0.0,
             fade_secs: 0.0,
             fading: false,
+            held: None,
+        }
+    }
+
+    /// Nothing reads `path` until [`Self::release`]: what does now is stopped.
+    pub fn hold(&mut self, path: &Path) {
+        self.held = Some(path.to_path_buf());
+        let mut q = lock(&self.shared.0);
+        q.jobs.retain(|(k, _)| k.path != path);
+        for (_, cancel) in q.busy.iter().filter(|(k, _)| k.path == path) {
+            cancel.cancel();
+        }
+    }
+
+    pub fn release(&mut self) {
+        self.held = None;
+    }
+
+    /// `from` is called `to` now: its pictures are the same.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        let keys: Vec<Key> = self
+            .slots
+            .keys()
+            .filter(|k| k.path == from)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(slot) = self.slots.remove(&key).filter(|s| s.done) {
+                let path = to.to_path_buf();
+                self.slots.insert(Key { path, ..key }, slot);
+            }
         }
     }
 
@@ -136,9 +170,9 @@ impl ListThumbs {
                 ctx.clone(),
             );
             std::thread::spawn(move || {
-                while let Some(key) = next_job(&shared) {
+                while let Some((key, stop)) = next_job(&shared) {
                     let started = std::time::Instant::now();
-                    let (thumb, cached) = make(&tools, cache.as_deref(), &key, &cancel);
+                    let (thumb, cached) = make(&tools, cache.as_deref(), &key, &stop);
                     trace!(
                         "list thumb {:?} {}: {} in {:.0} ms",
                         key.size,
@@ -156,7 +190,14 @@ impl ListThumbs {
                         started.elapsed().as_secs_f64() * 1000.0
                     );
                     lock(&shared.0).busy.remove(&key);
-                    if cancel.is_cancelled() || tx.send((key, thumb)).is_err() {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    // Stopped halfway, it says nothing of the file.
+                    if stop.is_cancelled() {
+                        continue;
+                    }
+                    if tx.send((key, thumb)).is_err() {
                         return;
                     }
                     ctx.request_repaint();
@@ -212,7 +253,7 @@ impl ListThumbs {
         match self.slots.get_mut(key) {
             Some(slot) => {
                 slot.used = frame;
-                if !slot.done {
+                if !slot.done && self.held.as_ref() != Some(&key.path) {
                     self.wanted.push(key.clone());
                 }
                 let texture = slot.texture.as_ref().map(egui::TextureHandle::id);
@@ -240,7 +281,7 @@ impl ListThumbs {
                         born: self.now,
                     },
                 );
-                if !done {
+                if !done && self.held.as_ref() != Some(&key.path) {
                     self.wanted.push(key.clone());
                 }
                 Shown::default()
@@ -265,7 +306,7 @@ impl ListThumbs {
         let mut q = lock(state);
         q.jobs.retain(|(_, asked)| *asked >= frame);
         for key in wanted {
-            if q.busy.contains(&key) {
+            if q.busy.contains_key(&key) {
                 continue;
             }
             match q.jobs.iter_mut().find(|(k, _)| *k == key) {
@@ -307,13 +348,18 @@ impl ListThumbs {
 impl Drop for ListThumbs {
     fn drop(&mut self) {
         self.cancel.cancel();
-        lock(&self.shared.0).quit = true;
+        {
+            let mut q = lock(&self.shared.0);
+            q.quit = true;
+            q.busy.values().for_each(CancelToken::cancel);
+        }
         self.shared.1.notify_all();
     }
 }
 
-/// The most recently asked-for job, or `None` once the store is gone.
-fn next_job(shared: &(Mutex<Queue>, Condvar)) -> Option<Key> {
+/// The most recently asked-for job with what stops it, or `None` once the
+/// store is gone.
+fn next_job(shared: &(Mutex<Queue>, Condvar)) -> Option<(Key, CancelToken)> {
     let (state, wake) = shared;
     let mut q = lock(state);
     loop {
@@ -329,8 +375,9 @@ fn next_job(shared: &(Mutex<Queue>, Condvar)) -> Option<Key> {
             .map(|(k, _)| k);
         if let Some(k) = best {
             let (key, _) = q.jobs.remove(k);
-            q.busy.insert(key.clone());
-            return Some(key);
+            let stop = CancelToken::new();
+            q.busy.insert(key.clone(), stop.clone());
+            return Some((key, stop));
         }
         q = wake
             .wait(q)
@@ -388,10 +435,48 @@ mod tests {
             (key("top.mp4"), 7),
             (key("below.mp4"), 7),
         ];
-        assert_eq!(next_job(&shared), Some(key("top.mp4")));
-        assert_eq!(next_job(&shared), Some(key("below.mp4")));
-        assert!(lock(&shared.0).busy.contains(&key("top.mp4")));
-        assert_eq!(next_job(&shared), Some(key("old.mp4")));
+        let next = || next_job(&shared).map(|(k, _)| k);
+        assert_eq!(next(), Some(key("top.mp4")));
+        assert_eq!(next(), Some(key("below.mp4")));
+        assert!(lock(&shared.0).busy.contains_key(&key("top.mp4")));
+        assert_eq!(next(), Some(key("old.mp4")));
+    }
+
+    #[test]
+    fn a_held_file_is_not_read_and_keeps_its_picture_under_a_new_name() {
+        let mut thumbs = ListThumbs::new(None, 1 << 20);
+        thumbs.started = true;
+        thumbs.tools = Some(FfTools {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+        });
+        let ctx = egui::Context::default();
+        let ask = |thumbs: &mut ListThumbs| {
+            thumbs.poll(&ctx);
+            thumbs.get(&key("a.mp4"));
+            thumbs.get(&key("b.mp4"));
+            thumbs.flush(&ctx);
+        };
+        ask(&mut thumbs);
+        let shared = thumbs.shared.clone();
+        let (made, stop) = next_job(&shared).unwrap();
+        assert_eq!(made, key("a.mp4"));
+        thumbs.hold(Path::new("a.mp4"));
+        assert!(stop.is_cancelled());
+        lock(&shared.0).busy.clear();
+        ask(&mut thumbs);
+        assert_eq!(next_job(&shared).unwrap().0, key("b.mp4"));
+        assert_eq!(thumbs.pending(), 1, "only the other file");
+        thumbs.release();
+        ask(&mut thumbs);
+        let (_, stop) = next_job(&shared).unwrap();
+        assert!(!stop.is_cancelled());
+        // Its picture is there under the new name.
+        let slot = thumbs.slots.get_mut(&key("a.mp4")).unwrap();
+        (slot.done, slot.duration) = (true, Some(7.0));
+        thumbs.renamed(Path::new("a.mp4"), Path::new("c.mp4"));
+        assert_eq!(thumbs.get(&key("c.mp4")).duration, Some(7.0));
+        assert!(!thumbs.slots.contains_key(&key("a.mp4")));
     }
 
     #[test]

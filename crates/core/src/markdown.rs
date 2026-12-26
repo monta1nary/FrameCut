@@ -151,27 +151,47 @@ pub fn spans(text: &str) -> Vec<Span> {
 
 /// The section of a changelog for `version`: what is under `## [0.6.0]`
 /// (or `## 0.6.0`, `## v0.6.0`, with a date after it or not) up to the next
-/// `## ` heading or the link references at the end. `None` when there is no
-/// such section or it is empty.
+/// version's heading, without the link references at the end. Other `## `
+/// headings are the section's own. `None` when there is no such section or
+/// it is empty.
 pub fn changelog_section(changelog: &str, version: &str) -> Option<String> {
     let version = version.trim().trim_start_matches(['v', 'V']);
-    let heading_version = |line: &str| -> Option<String> {
-        let rest = line.strip_prefix("## ")?.trim();
-        let rest = rest.strip_prefix('[').unwrap_or(rest);
-        let v: String = rest
-            .trim_start_matches(['v', 'V'])
-            .chars()
-            .take_while(|c| !matches!(c, ']' | ' ' | '\t'))
-            .collect();
-        Some(v)
-    };
     let mut lines = changelog.lines();
-    lines.find(|l| heading_version(l).as_deref() == Some(version))?;
-    let body: Vec<&str> = lines
-        .take_while(|l| !l.starts_with("## ") && !is_link_reference(l))
-        .collect();
-    let text = body.join("\n").trim().to_string();
+    lines.find(|l| version_heading(l) == Some(version))?;
+    let body: Vec<&str> = lines.take_while(|l| version_heading(l).is_none()).collect();
+    let text = without_link_references(&body.join("\n"));
     (!text.is_empty()).then_some(text)
+}
+
+/// The version a `## ` line is the heading of: `[0.6.0]` with anything after
+/// it; `0.6.0` alone or with a date; `Unreleased` in either way. `None` for
+/// any other line, such as `## Исправлено` or `## 4.5 МБ вместо 5`.
+fn version_heading(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("## ")?.trim();
+    let (name, after) = match rest.strip_prefix('[') {
+        Some(inside) => (inside.split_once(']')?.0, ""),
+        None => rest.split_once([' ', '\t']).unwrap_or((rest, "")),
+    };
+    let after = after.trim_start_matches([' ', '\t', '-', '–', '—', '(']);
+    let dated = after.is_empty() || after.starts_with(|c: char| c.is_ascii_digit());
+    let number = name.trim_start_matches(['v', 'V']);
+    let numbered = number.starts_with(|c: char| c.is_ascii_digit())
+        && number.contains('.')
+        && number
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+    let known = numbered || name.eq_ignore_ascii_case("unreleased");
+    (known && dated).then_some(number)
+}
+
+/// `notes` without empty lines around them and the link references that end
+/// them.
+pub fn without_link_references(notes: &str) -> String {
+    let mut lines: Vec<&str> = notes.lines().collect();
+    while (lines.last()).is_some_and(|l| l.trim().is_empty() || is_link_reference(l)) {
+        lines.pop();
+    }
+    lines.join("\n").trim().to_string()
 }
 
 /// `[0.5.0]: https://…` at the end of a Keep a Changelog file.
@@ -276,5 +296,51 @@ mod tests {
             Some("text")
         );
         assert_eq!(changelog_section("", "1.0"), None);
+        assert_eq!(
+            changelog_section(
+                "## v1.0 (2026-01-02)\n\na\n\n## 0.9 - 2025-12-01\n\nb",
+                "1.0"
+            )
+            .as_deref(),
+            Some("a")
+        );
+        // Lines as Windows ends them.
+        assert_eq!(
+            changelog_section(&log.replace('\n', "\r\n"), "0.6.0").as_deref(),
+            Some("### Добавлено\n\n- Новое.")
+        );
+    }
+
+    /// Notes with headings of their own, as a tag's message may have, in the
+    /// changelog that the release makes of them.
+    #[test]
+    fn headings_in_the_notes_do_not_end_them() {
+        let notes = "\
+Навёл порядок.
+
+## Изменено
+
+- Одно.
+
+## 4.5 МБ вместо 5
+
+## 2 новых окна
+
+[подсказка]: слово со скобками
+## [Ссылка](https://example.com) в заголовке
+##Без пробела
+
+- Другое.";
+        let made = format!("## [0.7.0]\n\n{notes}\n");
+        assert_eq!(changelog_section(&made, "0.7.0").as_deref(), Some(notes));
+        let whole = format!(
+            "# Изменения\n\n## [Unreleased]\n\n## [0.7.0] - 2027-01-10\n\n{notes}\n\n\
+             ## [0.6.0] - 2026-12-18\n\n- Старое.\n\n[0.7.0]: https://x/y\n"
+        );
+        assert_eq!(changelog_section(&whole, "0.7.0").as_deref(), Some(notes));
+        assert_eq!(
+            changelog_section(&whole, "0.6.0").as_deref(),
+            Some("- Старое.")
+        );
     }
 }

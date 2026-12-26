@@ -92,12 +92,6 @@ pub(super) const FORMATS: [(OutputFormat, &str, &str); 3] = [
     (OutputFormat::Gif, "format.gif", "format.gif_hint"),
 ];
 
-/// «MP4», «WebM (VP9)», «GIF».
-pub(super) fn format_name(format: OutputFormat) -> &'static str {
-    let k = FORMATS.iter().position(|f| f.0 == format).unwrap_or(0);
-    t(FORMATS[k].1)
-}
-
 pub(super) fn format_tab_list() -> Vec<widgets::Tab<'static>> {
     FORMATS
         .iter()
@@ -199,6 +193,8 @@ const SPEED_MIN_GAP: f32 = 24.0;
 const SLIDER_MIN_W: f32 = 60.0;
 /// Between the buttons and the two toggles.
 const CHECKS_GAP: f32 = 24.0;
+/// The row's room at each end: its texts are off what is beside it.
+const TRANSPORT_SIDE: f32 = 12.0;
 /// Between the time and «/ 00:40.120».
 const TOTAL_GAP: f32 = 10.0;
 /// Every gap between the row's groups shrinks to this at most; beside the
@@ -222,6 +218,8 @@ pub(super) struct TransportWidths {
 /// Where the transport row's parts go.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct TransportPlan {
+    /// The room at each end, up to [`TRANSPORT_SIDE`].
+    pub pad: f32,
     pub show_total: bool,
     /// The number of frames after «Выбрано 43,9 с».
     pub frames: bool,
@@ -235,12 +233,14 @@ pub(super) struct TransportPlan {
 
 /// The transport row from `left` to `right`: the time on the left; the frame
 /// steps and Play in the middle, under the middle of the picture; the two
-/// toggles, the speed and «Выбрано …» against the right edge. Short of room
-/// on the right, it gives way in this order: the gaps shrink; the slider gets
-/// shorter; the number of frames goes (the slider takes its room); the
-/// buttons move left, by no more than it takes. Once they are at the time,
-/// the file's length goes, and at last the slider folds into its field. The
-/// window is never narrower than that needs ([`super::minimums`]).
+/// toggles, the speed and «Выбрано …» on the right; both ends as far from
+/// the edges. Short of room on the right, it gives way in this order: the
+/// gaps shrink; the slider gets shorter; the number of frames goes (the
+/// slider takes its room); the room at the ends shrinks; the buttons move
+/// left, by no more than it takes and the ends' room, which they give back.
+/// Once they are at the time, the file's length goes, and at last the slider
+/// folds into its field. The window is never narrower than that needs
+/// ([`super::minimums`]).
 /// Only the row's width and the open file decide, never what is selected.
 pub(super) fn plan_transport(left: f32, right: f32, w: TransportWidths) -> TransportPlan {
     let centred = (left + right) / 2.0 - BUTTONS_W / 2.0;
@@ -263,6 +263,20 @@ pub(super) fn plan_transport(left: f32, right: f32, w: TransportWidths) -> Trans
     for (frames, show_total, [speed_min, speed_max], may_move) in steps {
         let time_w = w.time + if show_total { TOTAL_GAP + w.total } else { 0.0 };
         let chosen_w = if frames { w.chosen } else { w.bare };
+        // As far right as the buttons may go with all else at its least; how
+        // much is left there with them in the middle; and on both sides.
+        let last = right - chosen_w - speed_min - TOGGLES_W - sum(tight) - BUTTONS_W;
+        let first = left + time_w + TIGHT_GAP;
+        let spare = (last - centred).min(centred - first);
+        // The ends give theirs so that the buttons stay in the middle. Where
+        // they cannot, they make room for it again, short of the time.
+        let pad = if frames {
+            TRANSPORT_SIDE
+        } else {
+            let most = spare.abs().min((last - first) / 2.0);
+            most.clamp(0.0, TRANSPORT_SIDE)
+        };
+        let (left, right) = (left + pad, right - pad);
         // Left for the speed and the gaps with the buttons in the middle.
         let room = right - chosen_w - TOGGLES_W - (centred + BUTTONS_W);
         let speed_w = (room - sum(tight)).clamp(speed_min, speed_max);
@@ -276,6 +290,7 @@ pub(super) fn plan_transport(left: f32, right: f32, w: TransportWidths) -> Trans
         let fits = first <= last + 0.01
             && (may_move || (centred <= last + 0.01 && centred >= first - 0.01));
         plan = Some(TransportPlan {
+            pad,
             show_total,
             frames,
             buttons_x: centred.min(last).max(first),
@@ -927,17 +942,26 @@ impl App {
             MUTED,
         ));
         let time_w = time.size().x;
-        let total_w = total.size().x;
+        // Right: "Выбрано 18,7 с (1122 кадра)" against the edge, in the room
+        // the longest cut of this file takes.
+        let [chosen_full, chosen_bare] = chosen_widths(ui, duration, frame);
+        let w = TransportWidths {
+            time: time_w,
+            total: total.size().x,
+            chosen: chosen_full,
+            bare: chosen_bare,
+        };
+        let plan = plan_transport(rect.left(), rect.right(), w);
+        let (left, right) = (rect.left() + plan.pad, rect.right() - plan.pad);
         // The small text sits on the big one's baseline.
         let base = cy + time.size().y * 0.28;
-        let time_rect =
-            Rect::from_min_size(pos2(rect.left(), cy - time.size().y / 2.0), time.size());
+        let time_rect = Rect::from_min_size(pos2(left, cy - time.size().y / 2.0), time.size());
         if let Some((text, first)) = &mut self.time_entry {
             // Typed: «01:32:10», «01:32.5», «92», «2218f»; Enter goes there.
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(Rect::from_center_size(
-                        pos2(rect.left() + time_w.max(130.0) / 2.0, cy),
+                        pos2(left + time_w.max(130.0) / 2.0, cy),
                         vec2(time_w.max(130.0), theme::FIELD_H),
                     ))
                     .layout(Layout::left_to_right(Align::Center)),
@@ -969,20 +993,9 @@ impl App {
             }
         }
 
-        // Right: "Выбрано 18,7 с (1122 кадра)" against the edge, in the room
-        // the longest cut of this file takes.
-        let [chosen_full, chosen_bare] = chosen_widths(ui, duration, frame);
-
         // The speed: L's or the slider's; J's backward speed is shown too.
         let reverse = self.reverse_speed();
         let current = self.play_speed();
-        let w = TransportWidths {
-            time: time_w,
-            total: total_w,
-            chosen: chosen_full,
-            bare: chosen_bare,
-        };
-        let plan = plan_transport(rect.left(), rect.right(), w);
         let chosen = painter.layout_job(theme::tabular(
             ui.ctx(),
             &chosen_text(selected, plan.frames),
@@ -990,7 +1003,7 @@ impl App {
             TEXT,
         ));
         let chosen_rect = Rect::from_min_size(
-            pos2(rect.right() - chosen.size().x, cy - chosen.size().y / 2.0),
+            pos2(right - chosen.size().x, cy - chosen.size().y / 2.0),
             chosen.size(),
         );
         if !plan.frames && chosen_full > chosen_bare {
@@ -999,10 +1012,7 @@ impl App {
         }
         if plan.show_total {
             painter.galley(
-                pos2(
-                    rect.left() + time_w + TOTAL_GAP,
-                    base - total.size().y * 0.78,
-                ),
+                pos2(left + time_w + TOTAL_GAP, base - total.size().y * 0.78),
                 total,
                 MUTED,
             );
@@ -2170,6 +2180,7 @@ mod tests {
                 0.0
             };
         let chosen_w = if p.frames { w.chosen } else { w.bare };
+        let (left, right) = (left + p.pad, right - p.pad);
         vec![
             (left, left + time_w),
             (p.buttons_x, p.buttons_x + BUTTONS_W),
@@ -2223,6 +2234,19 @@ mod tests {
             let now = given(&p, right);
             assert!(now >= *seen.last().unwrap(), "back at {right}: {p:?}");
             let g = groups(&p, 0.0, right, w);
+            // Room at the ends: whole with the number of frames, and never
+            // taken while that is there; as much on both sides; smooth.
+            assert!((0.0..=TRANSPORT_SIDE).contains(&p.pad), "{right}: {p:?}");
+            assert!(!p.frames || p.pad == TRANSPORT_SIDE, "{right}: {p:?}");
+            if now == *seen.last().unwrap() {
+                assert!((p.pad - last.pad).abs() < 1.01, "{right}: {p:?} {last:?}");
+            }
+            // Short of the middle only when it cannot be there without them.
+            if now == 2 {
+                let bare = right / 2.0 - BUTTONS_W / 2.0;
+                let last = right - w.bare - SPEED_SHORT_W - TOGGLES_W - gaps + TIGHT_GAP;
+                assert!(bare > last - BUTTONS_W, "{right}: {p:?}");
+            }
             let tight = (g[2].0 - g[1].1 - TOGGLE_GAP).abs() < 0.01;
             // The slider is short only once the gaps are, the frames go only
             // once it is at its shortest, and so do the buttons, by no more
@@ -2567,9 +2591,10 @@ mod tests {
                     s.draw();
                     let m = s.app.minimums();
                     println!(
-                        "{lang:?} {length} s: middle {}, window {}, export panel from {}, \
-                         both from {}",
+                        "{lang:?} {length} s: middle {}, export panel {}, window {}, export panel \
+                         from {}, both from {}",
                         m.center_w,
+                        m.right_w,
                         m.full.x,
                         m.right_from(),
                         m.both_from()
@@ -2725,10 +2750,23 @@ mod tests {
                         let (parts, slider) = row(&s);
                         let about = format!("{lang:?} {length} s {zoom} %");
                         let (a, b) = (picture(&s), play(&s));
+                        let all = blocks(&s);
+                        let from = if all.len() == 2 {
+                            all[0].right() + theme::PANEL_GAP
+                        } else {
+                            theme::PAD
+                        };
+                        let to = all.last().unwrap().left() - theme::PANEL_GAP;
+                        let ends = [
+                            parts[0].1.left() - from,
+                            to - parts.last().unwrap().1.right(),
+                        ];
                         println!(
-                            "{about}: slider {:?}, Play off by {}",
+                            "{about}: slider {:?}, Play off by {}, {} panels, ends {ends:?}, {:?}",
                             slider.map(|r| r.width()),
-                            b - a.center().x
+                            b - a.center().x,
+                            all.len(),
+                            parts.last().unwrap().0,
                         );
                         for pair in parts.windows(2) {
                             assert!(
@@ -2736,6 +2774,26 @@ mod tests {
                                 "{about}: {pair:?}"
                             );
                         }
+                        // The texts are off the panels, as far on both sides;
+                        // less than 12 only without the number of frames.
+                        assert!((ends[0] - ends[1]).abs() < 1.6, "{about}: {ends:?}");
+                        let frames = parts.last().unwrap().0.contains('(');
+                        if frames || zoom == 100 || zoom == 125 {
+                            assert!(ends[1] > 11.0, "{about}: {ends:?}");
+                        }
+                        assert!(ends[1] > -0.6 && ends[0] < 14.0, "{about}: {ends:?}");
+                        // The timeline under it still goes from side to side:
+                        // the strip of the whole file and the tracks, right of
+                        // their names.
+                        let under = parts[0].1.bottom();
+                        let across = |f: &&(Rect, Color32)| {
+                            f.0.top() > under
+                                && (f.0.left() - from - 132.0).abs() < 1.0
+                                && (f.0.right() - to).abs() < 1.0
+                        };
+                        let lanes = s.fills.iter().filter(across);
+                        let lanes = lanes.filter(|f| f.1 == theme::TRACK || f.1 == theme::EDGE);
+                        assert!(lanes.count() >= 3, "{about}");
                         // Windows at 125 % leaves room for it too.
                         if zoom <= 125 {
                             assert!(slider.is_some(), "{about}");

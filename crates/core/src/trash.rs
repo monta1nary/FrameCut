@@ -60,16 +60,20 @@ pub struct Check<'a> {
 pub fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
-        _ => {
-            let norm = |p: &Path| {
-                p.to_string_lossy()
-                    .replace('/', "\\")
-                    .trim_end_matches('\\')
-                    .to_lowercase()
-            };
-            norm(a) == norm(b)
-        }
+        _ => same_written(a, b),
     }
+}
+
+/// Whether two paths are the same as Windows reads them, without a look at
+/// the disk.
+pub fn same_written(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 /// Whether the source may go to the Recycle Bin: every condition, in turn.
@@ -261,7 +265,11 @@ mod imp {
             return Err(crate::i18n::t("trash.aborted").into());
         }
         if code != 0 {
-            return Err(crate::tr!("trash.code", code = format!("0x{code:X}")));
+            return Err(match code {
+                5 | 0x78 => crate::i18n::t("file.no_access").into(),
+                32 | 33 => crate::i18n::t("file.busy").into(),
+                _ => crate::tr!("trash.code", code = format!("0x{code:X}")),
+            });
         }
         Ok(())
     }

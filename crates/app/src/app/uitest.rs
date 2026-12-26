@@ -17,12 +17,14 @@ pub struct Screen {
     time: f64,
     nodes: Vec<accesskit::Node>,
     /// The rectangles of the last frame, with their corner radii.
-    rects: Vec<(Rect, egui::CornerRadius)>,
+    pub rects: Vec<(Rect, egui::CornerRadius)>,
     /// The outlines of the last frame: the rectangle, its line and what of
     /// it is not cut off.
     pub outlines: Vec<(Rect, egui::Stroke, Rect)>,
     /// The filled rectangles of the last frame.
     pub fills: Vec<(Rect, egui::Color32)>,
+    /// The straight lines of the last frame that are seen whole.
+    pub lines: Vec<([Pos2; 2], egui::Color32)>,
     /// The circles of the last frame.
     pub circles: Vec<Circle>,
     /// The mouse cursor asked for by the last frame.
@@ -68,6 +70,7 @@ impl Screen {
             false,
         );
         app.config_path = None;
+        app.log_dir = std::env::temp_dir().join("framecut-test-logs");
         // The check of this computer's video cards ends whenever it does, and
         // takes a line out of the panel then: its answer goes elsewhere.
         app.encoders = Arc::new(Mutex::new(Some(Known::default())));
@@ -81,6 +84,7 @@ impl Screen {
             rects: Vec::new(),
             outlines: Vec::new(),
             fills: Vec::new(),
+            lines: Vec::new(),
             circles: Vec::new(),
             cursor: egui::CursorIcon::Default,
             texts: Vec::new(),
@@ -202,6 +206,18 @@ impl Screen {
         self.fills = boxes()
             .filter(|(r, _)| r.fill != egui::Color32::TRANSPARENT)
             .map(|(r, _)| (r.rect, r.fill))
+            .collect();
+        self.lines = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if points.iter().all(|p| s.clip_rect.contains(*p)) =>
+                {
+                    Some((*points, stroke.color))
+                }
+                _ => None,
+            })
             .collect();
         self.circles = out
             .shapes

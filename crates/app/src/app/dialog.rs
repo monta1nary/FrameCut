@@ -8,7 +8,7 @@ use eframe::egui::{
     Align, Align2, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Sense, Stroke, pos2, vec2,
 };
 
-use super::outcome::DoneView;
+use super::outcome::{DoneView, Named};
 use super::*;
 use crate::icons::{self, Icon};
 use crate::theme::DIM;
@@ -21,6 +21,8 @@ pub(super) enum TrashFrom {
     Export,
     /// A conversion in the background list, by its place there.
     Job(usize),
+    /// «В корзину» in the file list's menu: any file, always asked about.
+    List,
 }
 
 /// A source waiting for «В корзину» or «Отмена».
@@ -56,6 +58,29 @@ impl NameAsk {
     }
 }
 
+/// «Файл уже есть»: an export whose name is taken waits for an answer.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct TakenAsk {
+    /// The name without its extension.
+    pub base: String,
+    /// The files of that name, one a folder.
+    pub files: Vec<PathBuf>,
+    /// What it gets with a number instead; not the same in every folder.
+    pub numbered: Vec<String>,
+    /// One of them is the open video.
+    pub own: bool,
+    /// The video exported.
+    pub source: PathBuf,
+}
+
+/// The answers to [`TakenAsk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    Number,
+    Replace,
+    Cancel,
+}
+
 /// The widest card; a narrower window gets 90 % of its width.
 const CARD_W: f32 = 440.0;
 const CARD_PAD: f32 = 24.0;
@@ -63,7 +88,7 @@ const CARD_PAD: f32 = 24.0;
 const PERCENT_W: f32 = 44.0;
 
 /// A card in the middle of the window over a dimmed backdrop: it fades in
-/// and out (see [`crate::anim::layer`]), and the window behind takes no clicks. The same `id` keeps
+/// and out in its place (see [`crate::anim::layer_in_place`]), and the window behind takes no clicks. The same `id` keeps
 /// it in place while its content changes.
 fn card<R>(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut Ui, f32) -> R) -> R {
     card_sized(ctx, id, CARD_W, add)
@@ -79,6 +104,8 @@ pub(super) fn card_sized<R>(
     let width = width.min(ctx.content_rect().width() * 0.9);
     let inner = (width - 2.0 * CARD_PAD - 2.0).max(120.0);
     let id = egui::Id::unique(id);
+    let size = || egui::AreaState::load(ctx, id).and_then(|s| s.size);
+    let before = size();
     let shown = egui::Modal::new(id)
         .area(egui::Modal::default_area(id).fade_in(false))
         .backdrop_color(theme::BACKDROP)
@@ -94,8 +121,14 @@ pub(super) fn card_sized<R>(
             ui.spacing_mut().item_spacing.y = 8.0;
             add(ui, inner)
         });
+    // egui puts it in the middle by the size it had the last time (none at
+    // first, another text's when it opens again): the frame is laid out anew
+    // at once, so it is never seen beside its place.
+    if before != size() {
+        ctx.request_discard("a card has another size");
+    }
     // Comes in over a backdrop that darkens to 0.5 with it; goes out the same way.
-    crate::anim::layer(ctx, id, shown.response.layer_id, true);
+    crate::anim::layer_in_place(ctx, id, shown.response.layer_id);
     shown.inner
 }
 
@@ -108,6 +141,23 @@ pub(super) fn file_line(ui: &mut Ui, name: &str, full: &str, width: f32) {
     let font = theme::font(theme::SIZE_BODY);
     let shown = widgets::fit_end(ui, name, &font, width);
     widgets::text(ui, shown, font, MUTED).on_hover_text(full);
+}
+
+/// Before the field `id` of a window that opens is drawn: what egui remembers
+/// of it from the last time (how far it was scrolled) goes.
+pub(super) fn fresh_field(ctx: &egui::Context, id: egui::Id) {
+    egui::text_edit::TextEditState::default().store(ctx, id);
+}
+
+/// Selects all of `text` in the field `id`, just drawn for the first time
+/// (without the keyboard yet it would lose it). The caret is at the start: at the end of a name longer than
+/// the field it would scroll the name away under the user's eyes.
+pub(super) fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let mut state = egui::text_edit::TextEditState::default();
+    let mut all = egui::text::CCursorRange::one(egui::text::CCursor::new(0));
+    all.secondary = egui::text::CCursor::new(text.chars().count());
+    state.cursor.set_char_range(Some(all));
+    state.store(ctx, id);
 }
 
 /// A row of buttons from the right edge: `add` adds them right to left.
@@ -262,6 +312,12 @@ pub(super) fn stage_text(
 }
 
 impl App {
+    /// Whether a window before an export asks: the file's name, or what to do
+    /// with the one that has it.
+    pub(super) fn export_asks(&self) -> bool {
+        self.name_ask.is_some() || self.taken_ask.is_some()
+    }
+
     /// Whether a dialog card is up. The full window has the export and its
     /// result in the panel, not in a card.
     pub(super) fn wants_card(&self) -> bool {
@@ -269,7 +325,8 @@ impl App {
             || self.copy_report.is_some()
             || self.done_notice.is_some()
             || !self.trash_asks.is_empty()
-            || self.name_ask.is_some()
+            || self.export_asks()
+            || self.rename_ask.is_some()
             || self.info_open
             || self.updater.wants_card()
             || self.updater.notes_up
@@ -288,10 +345,17 @@ impl App {
             .unwrap_or_default();
         let full = ask.source.display().to_string();
         let size = size_text(ask.size);
+        let from_list = ask.from == TrashFrom::List;
         let mut dont_ask = self.trash_dont_ask;
         let mut answer = None;
         card(ctx, "trash-ask", |ui, w| {
-            title(ui, t("trash.ask_title"));
+            title(
+                ui,
+                match from_list {
+                    true => t("trash.ask_title_file"),
+                    false => t("trash.ask_title"),
+                },
+            );
             file_line(ui, &name, &full, w);
             widgets::tabular_text(ui, &size, theme::font(theme::SIZE_BODY), TEXT);
             widgets::text(
@@ -300,8 +364,11 @@ impl App {
                 theme::font(theme::SIZE_CAPTION),
                 MUTED,
             );
-            ui.add_space(4.0);
-            widgets::checkbox(ui, &mut dont_ask, t("trash.dont_ask"), MUTED);
+            // Not of a file picked by hand: that is asked every time.
+            if !from_list {
+                ui.add_space(4.0);
+                widgets::checkbox(ui, &mut dont_ask, t("trash.dont_ask"), MUTED);
+            }
             buttons(ui, w, |ui| {
                 if main_button(ui, t("trash.to_bin")).clicked() {
                     answer = Some(true);
@@ -323,7 +390,11 @@ impl App {
         let Some(ask) = self.trash_asks.pop_front() else {
             return;
         };
-        if yes {
+        if ask.from == TrashFrom::List {
+            if yes {
+                self.trash_from_list(ctx, ask.source);
+            }
+        } else if yes {
             // «Больше не спрашивать» counts once the file really goes.
             if self.trash_dont_ask {
                 self.config.trash_confirm = false;
@@ -355,6 +426,10 @@ impl App {
         let plan = self.planned_name(doc, typed, dir.as_deref(), container);
         let plain = dir.as_ref().map(|d| d.join(format!("{}{ext}", plan.name)));
         let exists = plain.as_ref().is_some_and(|p| p.exists());
+        // The open video is never replaced.
+        let own =
+            exists && (plain.as_ref()).is_some_and(|p| trash::same_file(p, &doc.media.info.path));
+        ask.overwrite &= !own;
         let target = match (&dir, exists && ask.overwrite) {
             (Some(_), true) => plain.clone().unwrap_or_default(),
             (Some(d), false) => export::output_path_base(d, &plan.name, container, Path::exists),
@@ -365,32 +440,26 @@ impl App {
         let mut answer = None;
         card_sized(ctx, "name-ask", CARD_W + 40.0, |ui, w| {
             title(ui, t("name_ask.title"));
+            let fresh = std::mem::take(&mut ask.fresh);
+            if fresh {
+                fresh_field(ui.ctx(), field_id);
+            }
             let field = widgets::text_field(
                 ui,
                 &mut ask.text,
                 w,
                 widgets::Field {
                     suffix: &ext,
-                    focus: ask.fresh,
+                    focus: fresh,
                     id: Some(field_id),
                     hint: &ask.offered,
                     error: plan.changed,
                     ..widgets::Field::default()
                 },
             );
-            if ask.fresh {
+            if fresh {
                 // All of the name selected: typing replaces it.
-                let mut state =
-                    egui::text_edit::TextEditState::load(ui.ctx(), field.id).unwrap_or_default();
-                let end = egui::text::CCursor::new(ask.text.chars().count());
-                state
-                    .cursor
-                    .set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0),
-                        end,
-                    )));
-                state.store(ui.ctx(), field.id);
-                ask.fresh = false;
+                select_all(ui.ctx(), field_id, &ask.text);
             }
             if field.changed() {
                 ask.sure = false;
@@ -416,10 +485,16 @@ impl App {
                 ui.add_space(2.0);
                 widgets::text(
                     ui,
-                    t("name_ask.exists"),
+                    if own {
+                        t("taken.own")
+                    } else {
+                        t("name_ask.exists")
+                    },
                     theme::font(theme::SIZE_CAPTION),
                     theme::WARN,
                 );
+            }
+            if exists && !own {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     if widgets::toggle(ui, &mut ask.overwrite, t("name_ask.overwrite")).changed() {
@@ -481,8 +556,99 @@ impl App {
                     self.config.export_name = Some(text.clone());
                 }
                 let name = if text.is_empty() { ask.offered } else { text };
-                self.export_named(ctx, Some((name, exists && ask.overwrite)));
+                self.export_named(
+                    ctx,
+                    Some(Named {
+                        text: name,
+                        overwrite: exists && ask.overwrite,
+                        asked: None,
+                    }),
+                );
             }
+        }
+    }
+
+    /// «Файл уже есть», before an export that takes its name by itself: what
+    /// the file will be called with a number, «Добавить номер» (Enter),
+    /// «Перезаписать» and «Отмена» (Esc). Nothing of it is asked twice.
+    pub(super) fn taken_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ask) = self.taken_ask.take() else {
+            return;
+        };
+        // Another file was opened meanwhile: this was not about it.
+        if (self.doc.as_ref()).is_none_or(|d| d.media.info.path != ask.source) {
+            return;
+        }
+        let mut answer = None;
+        card_sized(ctx, "taken-ask", CARD_W + 40.0, |ui, w| {
+            title(ui, t("taken.title"));
+            let first = ask.files.first().cloned().unwrap_or_default();
+            file_line(ui, &file_name(&first), &first.display().to_string(), w);
+            let dirs: Vec<String> = (ask.files.iter())
+                .filter_map(|f| f.parent())
+                .map(|d| d.display().to_string())
+                .collect();
+            let folders = match dirs.as_slice() {
+                [one] => tr!("name_ask.folder", dir = one),
+                many => tr!("taken.folders", dirs = many.join(", ")),
+            };
+            file_line(ui, &folders, &dirs.join("\n"), w);
+            if ask.own {
+                widgets::text(
+                    ui,
+                    t("taken.own"),
+                    theme::font(theme::SIZE_CAPTION),
+                    theme::WARN,
+                );
+            }
+            ui.add_space(2.0);
+            // Whole, however long: the number is at the end.
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr!("taken.numbered", file = ask.numbered.join(", ")))
+                        .font(theme::font(theme::SIZE_BODY))
+                        .color(TEXT),
+                )
+                .wrap(),
+            );
+            buttons(ui, w, |ui| {
+                if main_button(ui, t("taken.add_number"))
+                    .on_hover_text("Enter")
+                    .clicked()
+                {
+                    answer = Some(Taken::Number);
+                }
+                ui.add_enabled_ui(!ask.own, |ui| {
+                    if widgets::secondary_button(ui, t("name_ask.replace")).clicked() {
+                        answer = Some(Taken::Replace);
+                    }
+                });
+                if widgets::secondary_button(ui, t("common.cancel"))
+                    .on_hover_text("Esc")
+                    .clicked()
+                {
+                    answer = Some(Taken::Cancel);
+                }
+            });
+            // After the buttons: Enter on one of them presses that one.
+            let key = |ui: &mut Ui, key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+            if key(ui, Key::Escape) {
+                answer = Some(Taken::Cancel);
+            } else if key(ui, Key::Enter) && answer.is_none() {
+                answer = Some(Taken::Number);
+            }
+        });
+        match answer {
+            None => self.taken_ask = Some(ask),
+            Some(Taken::Cancel) => {}
+            Some(answer) => self.export_named(
+                ctx,
+                Some(Named {
+                    text: ask.base,
+                    overwrite: answer == Taken::Replace,
+                    asked: Some(ask.files),
+                }),
+            ),
         }
     }
 
@@ -500,14 +666,24 @@ impl App {
         }
     }
 
-    /// The dialogs left to the full window: the name before an export, and
-    /// the source of a conversion.
+    /// The dialogs left to the full window: the name before an export, the
+    /// source of a conversion, and what the file list asks.
     pub(super) fn full_dialogs(&mut self, ctx: &egui::Context) {
+        // Another file may be renamed or removed during an export.
+        if self.rename_ask.is_some() {
+            self.rename_dialog(ctx);
+            return;
+        }
         if matches!(self.export, ExportState::Running { .. }) {
+            if self.list_asks() {
+                self.trash_dialog(ctx);
+            }
             return;
         }
         if self.name_ask.is_some() {
             self.name_dialog(ctx);
+        } else if self.taken_ask.is_some() {
+            self.taken_dialog(ctx);
         } else if !self.trash_asks.is_empty() {
             self.trash_dialog(ctx);
         } else {
@@ -518,6 +694,7 @@ impl App {
 
     pub(super) fn export_dialogs(&mut self, ctx: &egui::Context) {
         let mut cancel = false;
+        let mut escape = false;
         let mut close_failure = false;
         let mut open_log = None;
         let mut report_copied = false;
@@ -527,6 +704,10 @@ impl App {
         match &self.export {
             ExportState::Idle if self.name_ask.is_some() => {
                 self.name_dialog(ctx);
+                return;
+            }
+            ExportState::Idle if self.taken_ask.is_some() => {
+                self.taken_dialog(ctx);
                 return;
             }
             ExportState::Idle => {
@@ -599,38 +780,30 @@ impl App {
                     if !can_cancel {
                         return;
                     }
-                    let done = fraction.unwrap_or(0.0);
-                    let esc = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                    escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
                     if confirm {
-                        widgets::text(
-                            ui,
-                            tr!("export.abort_q", percent = format!("{:.0}", done * 100.0)),
-                            theme::font(theme::SIZE_BODY),
-                            TEXT,
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(t("export.abort_q"))
+                                    .font(theme::font(theme::SIZE_BODY))
+                                    .color(TEXT),
+                            )
+                            .wrap(),
                         );
                         buttons(ui, w, |ui| {
                             if main_button(ui, t("export.abort")).clicked() {
                                 cancel = true;
                             }
-                            if widgets::secondary_button(ui, t("export.continue")).clicked() || esc
-                            {
+                            if widgets::secondary_button(ui, t("export.continue")).clicked() {
                                 confirm = false;
                             }
                         });
                     } else {
-                        let clicked = buttons(ui, w, |ui| {
+                        cancel = buttons(ui, w, |ui| {
                             widgets::secondary_button(ui, t("common.cancel"))
                                 .on_hover_text("Esc")
                                 .clicked()
                         });
-                        if clicked || esc {
-                            // Most of the work done: ask first.
-                            if done > 0.5 {
-                                confirm = true
-                            } else {
-                                cancel = true
-                            }
-                        }
                     }
                 });
             }
@@ -746,6 +919,8 @@ impl App {
         if cancel && let ExportState::Running { cancel, .. } = &self.export {
             cancel.cancel();
             self.cancel_confirm = false;
+        } else if escape {
+            self.escape_export();
         }
         if close_failure {
             self.export = ExportState::Idle;
@@ -774,8 +949,11 @@ impl App {
             self.delete_oversized(&o);
             return;
         }
-        match export::keep_oversized(&o) {
-            Ok((path, copies)) => {
+        // By the name the source has now; with no file open there is none.
+        let source = self.doc.as_ref().map(|d| d.media.info.path.clone());
+        match export::keep_oversized(&o, &source.unwrap_or_default()) {
+            Ok(made) => {
+                let (path, copies) = (made.path, made.copies);
                 if self.config.auto_copy_to_clipboard {
                     self.copy_to_clipboard(ctx, path.clone());
                 }
@@ -793,7 +971,8 @@ impl App {
                     log: failure.log.unwrap_or_default(),
                     fit: None,
                     copies,
-                    warning: None,
+                    length_ok: true,
+                    warning: made.warning,
                 };
                 if self.mode == Mode::Full {
                     let mut view = DoneView::of(&done, &self.config, self.again.as_ref());

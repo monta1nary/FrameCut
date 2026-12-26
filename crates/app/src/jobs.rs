@@ -483,7 +483,7 @@ impl Jobs {
                             suffix: export::size_suffix(limit_mb),
                             name: None,
                             copy_to: Vec::new(),
-                            overwrite: false,
+                            replace: Vec::new(),
                         };
                         let progress_ctx = ctx.clone();
                         let progress = tx.clone();
@@ -718,8 +718,8 @@ impl Jobs {
                 continue;
             };
             self.items[k].state = if keep {
-                match export::keep_oversized(&o) {
-                    Ok((path, _)) => {
+                match export::keep_oversized(&o, &self.items[k].path) {
+                    Ok(export::Delivered { path, .. }) => {
                         let size = std::fs::metadata(&path).map_or(0, |m| m.len());
                         State::Done {
                             path,

@@ -10,6 +10,7 @@
 //! gives no picture at all is not tried again for that kind, whatever the
 //! setting.
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -36,6 +37,17 @@ enum Verdict {
 
 /// What is known per kind of video, for this run of the program.
 static VERDICTS: Mutex<Vec<(String, Verdict)>> = Mutex::new(Vec::new());
+
+/// The measurements under way: the file each reads, and what stops it.
+static RUNNING: Mutex<Vec<(PathBuf, CancelToken)>> = Mutex::new(Vec::new());
+
+/// `path` is about to be renamed or removed: a measurement reading it stops.
+/// Its kind of video is measured at another time.
+pub fn let_go(path: &Path) {
+    for (_, cancel) in lock(&RUNNING).iter().filter(|(p, _)| p == path) {
+        cancel.cancel();
+    }
+}
 
 fn get(kind: &str) -> Option<Verdict> {
     lock(&VERDICTS)
@@ -120,16 +132,23 @@ pub fn measure_once(
         all.push((kind.clone(), Verdict::Measuring));
     }
     let (tools, info) = (tools.clone(), info.clone());
+    let cancel = CancelToken::new();
+    lock(&RUNNING).push((info.path.clone(), cancel.clone()));
     let _ = std::thread::Builder::new().name("hwdecode measure".into()).spawn(move || {
         let first_picture = |card: bool| {
             let started = Instant::now();
-            let cancel = CancelToken::new();
             let mut pipe = VideoPipe::spawn(&tools, &info, t, out, fps, card, &cancel).ok()?;
             pipe.next_frame()?;
             Some(started.elapsed().as_secs_f64() * 1000.0)
         };
         let cpu_ms = first_picture(false);
         let card_ms = first_picture(true);
+        lock(&RUNNING).retain(|(p, _)| *p != info.path);
+        if cancel.is_cancelled() {
+            // Stopped halfway it says nothing of the card.
+            lock(&VERDICTS).retain(|(k, v)| *k != kind || *v != Verdict::Measuring);
+            return;
+        }
         let verdict = match card_ms {
             Some(card_ms) => Verdict::Measured { card_ms, cpu_ms },
             None => Verdict::Broken,
@@ -164,6 +183,16 @@ mod tests {
         // No picture from the card: the processor; only from the card: the card.
         assert!(!auto_uses_card(None, Some(150.0)));
         assert!(auto_uses_card(Some(900.0), None));
+    }
+
+    #[test]
+    fn a_measurement_lets_go_of_its_file_only() {
+        let (a, b) = (CancelToken::new(), CancelToken::new());
+        let paths = ["let go a.mp4", "let go b.mp4"].map(PathBuf::from);
+        lock(&RUNNING).extend([(paths[0].clone(), a.clone()), (paths[1].clone(), b.clone())]);
+        let_go(&paths[0]);
+        assert!(a.is_cancelled() && !b.is_cancelled());
+        lock(&RUNNING).retain(|(p, _)| !paths.contains(p));
     }
 
     #[test]

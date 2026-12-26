@@ -24,6 +24,7 @@ pub mod preview;
 pub mod probe;
 pub mod process;
 pub mod remux;
+pub mod rename;
 pub mod report;
 pub mod selfupdate;
 pub mod sha256;

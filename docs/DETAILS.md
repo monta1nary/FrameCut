@@ -230,7 +230,7 @@ question, unblock the zip before unpacking (file properties → "Unblock", or
 administrator rights are needed. Check the file against `checksums.txt`:
 
 ```powershell
-Get-FileHash .\FrameCut-0.6.6.zip -Algorithm SHA256
+Get-FileHash .\FrameCut-0.6.7.zip -Algorithm SHA256
 ```
 
 ### Installing with a script (for development)
@@ -306,7 +306,7 @@ The taskbar button shows the progress of the whole list.
    at the playhead.
 4. Press "Export" (Ctrl+E). The first time, FrameCut asks for a folder.
 
-The file is named `<source>_cut.mp4`, then `_cut_2`, `_cut_3` and so on.
+The file is named `<source>_cut.mp4`; with a number, `_cut_2`, `_cut_3` and so on.
 The "File name" field of the export panel shows the name the file will get and
 can be typed over; the typed name stays for later exports until "Back to the
 template". Fields: `{name}`, `{n}`, `{date}`, `{time}`, `{start}`, `{end}`,
@@ -315,12 +315,35 @@ template". Fields: `{name}`, `{n}`, `{date}`, `{time}`, `{start}`, `{end}`,
 spaces and device names (CON, NUL, COM1…) are changed; a typed extension is
 dropped, the format sets it. "Ask for the name before exporting" (Settings,
 off by default) shows the name, the folder and an "Overwrite" switch before
-each export. Otherwise existing files and the source are never overwritten. Codecs that MP4 cannot
-hold (PCM audio, for example) give an MKV.
+each export. When it is off and a file of that name exists in one of the
+folders, a window asks: "Add a number" (Enter; it says the name), "Overwrite"
+or "Cancel" (Esc). The old file is replaced only once the new one is complete:
+a cancelled or failed export leaves it as it was. If it cannot be replaced (a
+player has it open), the new one gets a number and the result says so. The open
+video itself is never overwritten. Codecs that MP4 cannot hold (PCM audio, for
+example) give an MKV.
 
 With no file open, the window shows a drop zone with "Open file…" and up to
 three recent files ("Recent"); a missing one is dimmed and can be removed from
 the list.
+
+Right-click a video in the file panel for its menu: open, copy, convert to
+MP4 (where that applies), show in Explorer, rename and move to the Recycle Bin.
+
+- **Rename** asks for the name without the extension, which stays. Enter
+  renames, Esc leaves it. An empty name, characters Windows does not allow,
+  device names (CON, NUL, COM1…) and the name of another file are not taken,
+  and the window says why; no file is ever replaced. The open video stays open
+  with its cut and playhead.
+- **To the Recycle Bin** always asks first, whatever "Ask before moving to the
+  Recycle Bin" says about the sources of exports, and never deletes for good:
+  on a disk without a bin it says so and leaves the file. The open video is
+  closed.
+
+Neither is offered for a file being exported, compressed or converted. FrameCut
+lets go of the file first (player, preview, thumbnails, waveforms); if another
+program holds it for longer than 3 seconds, a message says so and the log
+has it.
 
 ### Panel sizes
 
@@ -330,15 +353,15 @@ the settings keep the height of the longest one possible.
 
 Play stands under the middle of the picture. When the row gets short of room,
 it gives way in this order: the gaps shrink, the speed slider gets shorter, the
-number of frames goes, the player's buttons move left just as far as needed,
+number of frames goes, the 12 points at both ends of the row shrink, the
+player's buttons move left just as far as needed,
 the length of the file goes, and at last the slider folds into its field. "Loop"
 and "Keyframes" are always there, as icons: colored when on, named on hover.
 
-A card of the "Export" panel folds by its title. Folded, it says what is chosen
-in it on the right of the title: the format; the mode and codec; the
-resolution, frame rate and bitrate; the size limit; how the sound is mixed and
-how many tracks are on; the expected size and the folder. A sign before it
-means a warning, which is said on hover.
+The blocks of the "Export" panel (the format, the mode, the video's settings or
+the size limit, the sound, the name and folders) are always open, with a thin
+line between them. A block that the format or the mode does not use is not
+shown, nor is its line.
 
 The side panels are dragged by the gap beside them, the timeline by the line
 over it; a double click returns the default.
@@ -405,7 +428,7 @@ decide whether to keep it.
 
 ### Output format: MP4, WebM, GIF
 
-The "Format" card in the "Export" panel: **MP4** (default), **WebM (VP9)** or
+The first switch of the "Export" panel: **MP4** (default), **WebM (VP9)** or
 **GIF**; the last choice is remembered (`output_format`). The file gets `.mp4`,
 `.webm` or `.gif` and the usual name template; the clipboard, "Show in folder"
 and the trash work the same. WebM and GIF are always encoded by the processor
@@ -491,8 +514,10 @@ In the full window all of it is shown where the "Export" button is; the compact
 window and the compression from Explorer have their own cards.
 
 - **Saving.** The button turns into a bar "Saving 62%" of the same size with a
-  cross (or Esc) that cancels; past 50 % it asks first. The time left is shown
-  above it. The bar never goes back, even when the video card gives up and the
+  cross that cancels at once, however much is done. Esc cancels too, but asks
+  first when the export has taken more than 15 seconds (Esc again takes the
+  question back), and does nothing in its last 3 seconds. The time left is
+  shown above it. The bar never goes back, even when the video card gives up and the
   processor starts over. ffmpeg tells how far it is 5 times a second and the
   bar flows from one share to the next at an even speed, 60 frames a second, a
   fraction of a second behind and never ahead; behind other windows it takes 4
@@ -766,7 +791,12 @@ that the tag matches the version in `Cargo.toml`, runs
 SHA-256), checks that every file is under 2 GB, and publishes a GitHub Release
 with `FrameCut-<version>.zip`, `FrameCut-<version>-app.zip`, their `.sha256`,
 `release-manifest.json` and the `CHANGELOG.md` section of that version
-(`scripts\release-notes.ps1`). The self-update reads the manifest: when the
+(`scripts\release-notes.ps1`). `CHANGELOG.md` is not in the repository, so the
+notes come from the annotated tag's message, and `CHANGELOG.md` is made of them
+before the build: "What's new" in the program shows the same text. The build
+fails when the tag has notes and the program would not show them
+(`FRAMECUT_RELEASE_NOTES` in `crates/app/build.rs`, `-Notes` of
+`build-release.ps1`). The self-update reads the manifest: when the
 `ffmpeg.exe` and `ffprobe.exe` next to the program have the SHA-256 it names,
 it downloads the small `-app.zip`; otherwise, or without a manifest, the full
 zip. Only
@@ -774,8 +804,8 @@ this workflow may write (`contents: write`), with the token GitHub gives the
 run; no secrets are stored. To release:
 
 ```powershell
-git tag v0.6.6
-git push --tags
+git tag -a v0.6.7 -F notes.txt --cleanup=verbatim
+git push origin v0.6.7
 ```
 
 `scripts\make-test-videos.ps1` makes a similar set of files in `testdata\`

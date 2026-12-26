@@ -32,6 +32,7 @@
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+  powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Notes notes.md
   powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Installer
   powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Installer -Iscc 'D:\Tools\Inno Setup 7\ISCC.exe'
 #>
@@ -39,13 +40,17 @@ param(
     # Also build the installer.
     [switch]$Installer,
     # ISCC.exe of Inno Setup; found by itself when Inno Setup is installed in the usual place.
-    [string]$Iscc
+    [string]$Iscc,
+    # The release's notes: the build fails unless they are in the program, for
+    # «Что нового» (it takes them from CHANGELOG.md).
+    [string]$Notes
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 # The ffmpeg that ships with the program: one pinned build (scripts\ffmpeg-pin.ps1).
 . (Join-Path $PSScriptRoot 'ffmpeg-pin.ps1')
+. (Join-Path $PSScriptRoot 'tag-notes.ps1')
 
 $root = Split-Path $PSScriptRoot -Parent
 $cache = Join-Path $root 'target\release-cache'
@@ -94,14 +99,46 @@ $folder = "FrameCut-$version"
 $stage = Join-Path $stageParent $folder
 Write-Step "FrameCut $version"
 
+# --- The notes: a tag that has them, and a program that would not.
+$notesFile = if ($Notes) { (Resolve-Path -LiteralPath $Notes).ProviderPath }
+if (-not (Test-Path (Join-Path $root 'CHANGELOG.md'))) {
+    $tagNotes = Get-TagNotes $root $version
+    if ($notesFile -or ($tagNotes.Annotated -and $tagNotes.Text)) {
+        throw "Нет CHANGELOG.md, а у выпуска $version есть заметки: «Что нового» в программе осталось бы пустым. Сделайте его из тега: scripts\release-notes.ps1 -Version $version -WriteChangelog"
+    }
+}
+# Whether the program has $Text in it, whichever way its lines end.
+function Test-ProgramHas([string]$Program, [string]$Text) {
+    # A character for each byte, so that text is looked for as bytes.
+    $latin = [Text.Encoding]::GetEncoding(28591)
+    $bytes = $latin.GetString([IO.File]::ReadAllBytes($Program))
+    $lf = $Text.Replace("`r`n", "`n").Trim()
+    foreach ($t in $lf, $lf.Replace("`n", "`r`n")) {
+        if ($t -and $bytes.IndexOf($latin.GetString([Text.Encoding]::UTF8.GetBytes($t)), [StringComparison]::Ordinal) -ge 0) { return $true }
+    }
+    return $false
+}
+
 # --- The program.
 Write-Step 'cargo build --release'
 Push-Location $root
+$notesBefore = $env:FRAMECUT_RELEASE_NOTES
 try {
+    # crates\app\build.rs stops the build unless «Что нового» would show them.
+    $env:FRAMECUT_RELEASE_NOTES = $notesFile
     & cargo build --release --locked -p framecut
     if ($LASTEXITCODE -ne 0) { throw "cargo build завершился с кодом $LASTEXITCODE." }
-} finally { Pop-Location }
+} finally {
+    $env:FRAMECUT_RELEASE_NOTES = $notesBefore
+    Pop-Location
+}
 $program = Join-Path $root 'target\release\framecut.exe'
+if ($notesFile) {
+    if (-not (Test-ProgramHas $program ([IO.File]::ReadAllText($notesFile, [Text.Encoding]::UTF8)))) {
+        throw "Заметок выпуска $version ($notesFile) нет в собранной программе: «Что нового» осталось бы пустым."
+    }
+    Write-Host 'Заметки выпуска в программе есть'
+}
 
 # --- ffmpeg: the pinned archive, checked, and the two programs out of it, checked.
 New-Item -ItemType Directory -Force $cache | Out-Null

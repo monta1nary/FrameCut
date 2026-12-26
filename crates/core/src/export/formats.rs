@@ -608,26 +608,28 @@ pub(super) fn run_gif(
             }
         }
         if !fit || size <= limit_bytes {
-            let (path, copies) = deliver(
+            let made = deliver(
                 &tmp,
                 job,
                 &dest.main,
                 &dest.others,
                 dest.failed.clone(),
                 Container::Gif,
+                cancel,
                 on_progress,
             )
-            .map_err(|m| fail(m, log()).discarding(&tmp))?;
+            .map_err(|m| undelivered(m, log(), cancel, &tmp))?;
             return Ok(Done {
-                path,
+                path: made.path,
                 start,
                 encoder: Some(Encoder::Cpu),
                 fell_back: false,
                 failed_encoder: None,
                 log: log_path.to_path_buf(),
                 fit: None,
-                copies,
-                warning: None,
+                copies: made.copies,
+                length_ok: true,
+                warning: made.warning,
             });
         }
         // Too big: what this picture really costs, a little to spare.
@@ -661,7 +663,7 @@ pub(super) fn run_gif(
         failed: dest.failed.clone(),
         order: order(job),
         container: Container::Gif,
-        overwrite: job.overwrite,
+        replace: job.replace.clone(),
     }));
     Err(failure)
 }

@@ -986,6 +986,20 @@ pub struct CleanName {
     pub changed: bool,
 }
 
+/// Whether Windows does not allow `c` in a file name.
+pub fn bad_in_name(c: char) -> bool {
+    c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+}
+
+/// The device Windows would take `name` for: what comes before the first
+/// dot counts («con.part 2»).
+pub fn device_name(name: &str) -> Option<String> {
+    let head = name.split('.').next().unwrap_or_default().trim_end();
+    RESERVED_NAMES
+        .contains(&head.to_uppercase().as_str())
+        .then(|| head.to_string())
+}
+
 /// `raw` as a file name without its extension: characters Windows does not
 /// allow (`\ / : * ? " < > |` and control characters) become `_`, a typed
 /// video extension is dropped (the format gives it), spaces and dots at the
@@ -996,7 +1010,7 @@ pub fn clean_name(raw: &str) -> Option<CleanName> {
     let replaced: String = raw
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            if bad_in_name(c) {
                 changed = true;
                 '_'
             } else {
@@ -1019,10 +1033,8 @@ pub fn clean_name(raw: &str) -> Option<CleanName> {
     if name.is_empty() {
         return None;
     }
-    // «CON», and also «con.part 2»: what comes before the first dot counts.
-    let head_len = name.find('.').unwrap_or(name.len());
-    let (head, tail) = name.split_at(head_len);
-    if RESERVED_NAMES.contains(&head.trim_end().to_uppercase().as_str()) {
+    if device_name(&name).is_some() {
+        let (head, tail) = name.split_at(name.find('.').unwrap_or(name.len()));
         return Some(CleanName {
             name: format!("{head}_{tail}"),
             changed: true,
@@ -1368,9 +1380,10 @@ pub struct Job {
     /// More folders to put a copy of the finished file in. The file is made
     /// once, in `dir`, and copied; a folder that fails does not stop the others.
     pub copy_to: Vec<PathBuf>,
-    /// A file of the same name in `dir` is replaced instead of the new one
-    /// getting `_2`: only when chosen in the name window and confirmed.
-    pub overwrite: bool,
+    /// Files the new ones may take the place of, whole paths: only those the
+    /// user chose to replace. Any other file stays, and the new one gets
+    /// `_2`; so does the source, whatever is said here.
+    pub replace: Vec<PathBuf>,
 }
 
 impl Job {
@@ -1441,7 +1454,10 @@ pub struct Done {
     pub fit: Option<FitReport>,
     /// The other folders, in the order asked for: copies, or why they failed.
     pub copies: Vec<Copied>,
-    /// The file is not as long as asked for (see `check_duration`).
+    /// The file is as long as asked for (see `check_duration`).
+    pub length_ok: bool,
+    /// What to tell of it: it is not that long, or it got a number because
+    /// the file it should have replaced could not be.
     pub warning: Option<String>,
 }
 
@@ -1474,8 +1490,8 @@ pub struct Oversized {
     pub order: Vec<PathBuf>,
     /// MP4, WebM or GIF: the name it gets ends so.
     pub container: Container,
-    /// A file of that name in `dir` is replaced (see [`Job::overwrite`]).
-    pub overwrite: bool,
+    /// Files that may be replaced (see [`Job::replace`]).
+    pub replace: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -1520,7 +1536,8 @@ impl Failure {
 }
 
 /// How long to wait for another program to let go of the finished file.
-pub(crate) const RELEASE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const RELEASE_PATIENCE: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 
 fn display_command(program: &Path, args: &[OsString]) -> String {
     std::iter::once(program.as_os_str())
@@ -1748,56 +1765,126 @@ fn reached(us: &str, duration: f64, furthest: &mut f64) -> Option<f64> {
     Some(*furthest)
 }
 
+/// What a finished file may do to those already there.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    /// See [`Job::replace`].
+    replace: &'a [PathBuf],
+    /// Never replaced.
+    source: &'a Path,
+    /// Until the file has its name, the export can be stopped.
+    cancel: &'a CancelToken,
+}
+
 /// Moves the finished temporary file to its final name in `dir`. Someone may
 /// have created a file with the same name meanwhile, and another program may be
-/// looking into the new file for a moment.
+/// looking into the new file for a moment. A file that is replaced is there
+/// until the new one takes its place, in one step.
 fn finish_file(
     tmp: &Path,
     dir: &Path,
     base: &str,
     container: Container,
-    overwrite: bool,
+    place: Place,
 ) -> Result<PathBuf, String> {
-    if overwrite {
-        // Chosen and confirmed in the name window: the file of that name goes.
-        let target = dir.join(format!("{base}.{}", container.extension()));
-        return match process::retry_while_busy(RELEASE_PATIENCE, || std::fs::rename(tmp, &target)) {
-            Ok(()) => Ok(target),
-            Err(e) if process::is_busy(&e) => Err(crate::i18n::t("export.file_busy").to_string()),
-            Err(e) => Err(crate::tr!("export.save_failed", error = e)),
+    let patiently = |op: &dyn Fn() -> std::io::Result<()>| {
+        process::retry_while_busy(RELEASE_PATIENCE, || {
+            if place.cancel.is_cancelled() {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            op()
+        })
+    };
+    let failed = |e: std::io::Error| {
+        if process::is_busy(&e) {
+            crate::i18n::t("export.file_busy").to_string()
+        } else {
+            crate::tr!("export.save_failed", error = e)
+        }
+    };
+    let plain = dir.join(format!("{base}.{}", container.extension()));
+    if place.replace.contains(&plain)
+        && plain.is_file()
+        && !crate::trash::same_file(&plain, place.source)
+    {
+        return match patiently(&|| std::fs::rename(tmp, &plain)) {
+            Ok(()) => Ok(plain),
+            Err(e) => Err(failed(e)),
         };
     }
     let mut target = output_path_base(dir, base, container, Path::exists);
     loop {
-        match process::retry_while_busy(RELEASE_PATIENCE, || {
-            process::rename_no_replace(tmp, &target)
-        }) {
+        match patiently(&|| process::rename_no_replace(tmp, &target)) {
             Ok(()) => return Ok(target),
+            Err(e) if place.cancel.is_cancelled() => return Err(failed(e)),
             Err(_) if target.exists() => {
                 target = output_path_base(dir, base, container, Path::exists);
             }
-            Err(e) if process::is_busy(&e) => {
-                return Err(crate::i18n::t("export.file_busy").to_string());
-            }
-            Err(e) => return Err(crate::tr!("export.save_failed", error = e)),
+            Err(e) => return Err(failed(e)),
         }
     }
 }
 
+/// [`finish_file`] for the file all the work went into: when the one it
+/// should replace cannot be (a player has it open), it gets a number instead
+/// of being lost. The second value says so.
+fn finish_main(
+    tmp: &Path,
+    dir: &Path,
+    base: &str,
+    container: Container,
+    place: Place,
+) -> Result<(PathBuf, Option<String>), String> {
+    match finish_file(tmp, dir, base, container, place) {
+        Err(why) if !place.replace.is_empty() && !place.cancel.is_cancelled() => {
+            crate::applog::warn(format_args!("the old file could not be replaced: {why}"));
+            let numbered = Place {
+                replace: &[],
+                ..place
+            };
+            let path = finish_file(tmp, dir, base, container, numbered)?;
+            let old = format!("{base}.{}", container.extension());
+            Ok((path, Some(crate::tr!("export.not_replaced", file = old))))
+        }
+        done => Ok((done?, None)),
+    }
+}
+
+/// A file with its final name.
+#[derive(Debug)]
+pub struct Delivered {
+    pub path: PathBuf,
+    pub copies: Vec<Copied>,
+    /// It should have replaced a file and could not.
+    pub warning: Option<String>,
+}
+
 /// Keeps a result that is over the limit: gives it its final name and copies
-/// it to the other folders.
-pub fn keep_oversized(o: &Oversized) -> Result<(PathBuf, Vec<Copied>), String> {
-    let path = finish_file(&o.tmp, &o.dir, &o.base, o.container, o.overwrite)?;
+/// it to the other folders. `source`: the file it was made from, by the name
+/// it has now.
+pub fn keep_oversized(o: &Oversized, source: &Path) -> Result<Delivered, String> {
+    let never = CancelToken::new();
+    let place = Place {
+        replace: &o.replace,
+        source,
+        cancel: &never,
+    };
+    let (path, warning) = finish_main(&o.tmp, &o.dir, &o.base, o.container, place)?;
     let mut copies = o.failed.clone();
     copies.extend(copy_out(
         &path,
         &o.copy_to,
         &o.base,
         o.container,
+        place,
         &mut |_| {},
         0.0,
     ));
-    Ok((path, sorted(copies, &o.order)))
+    Ok(Delivered {
+        path,
+        copies: sorted(copies, &o.order),
+        warning,
+    })
 }
 
 /// Whether a file can be created in `dir`: a test file is made and removed.
@@ -1870,15 +1957,22 @@ fn targets(job: &Job) -> Result<(PathBuf, Vec<PathBuf>, Vec<Copied>), Failure> {
 }
 
 /// Copies the finished file into each folder, under a temporary name first
-/// and its final (numbered, if taken) name once complete.
+/// and its final (numbered, if taken and not to be replaced) name once
+/// complete. The file is made: this is not stopped halfway.
 fn copy_out(
     file: &Path,
     dirs: &[PathBuf],
     base: &str,
     container: Container,
+    place: Place,
     on_progress: &mut dyn FnMut(Stage),
     start: f64,
 ) -> Vec<Copied> {
+    let never = CancelToken::new();
+    let place = Place {
+        cancel: &never,
+        ..place
+    };
     let total = dirs.len();
     dirs.iter()
         .enumerate()
@@ -1891,7 +1985,7 @@ fn copy_out(
             let guess = output_path_base(dir, base, container, Path::exists);
             let tmp = temp_path(&guess);
             let result = match std::fs::copy(file, &tmp) {
-                Ok(_) => finish_file(&tmp, dir, base, container, false),
+                Ok(_) => finish_file(&tmp, dir, base, container, place),
                 Err(e) => Err(io_reason(&e)),
             };
             if result.is_err() {
@@ -1920,8 +2014,9 @@ fn deliver(
     others: &[PathBuf],
     failed: Vec<Copied>,
     container: Container,
+    cancel: &CancelToken,
     on_progress: &mut dyn FnMut(Stage),
-) -> Result<(PathBuf, Vec<Copied>), String> {
+) -> Result<Delivered, String> {
     on_progress(if others.is_empty() {
         Stage::Finishing
     } else {
@@ -1932,17 +2027,37 @@ fn deliver(
         }
     });
     let base = job.base_name();
-    let path = finish_file(tmp, main, &base, container, job.overwrite)?;
+    let place = Place {
+        replace: &job.replace,
+        source: &job.info.path,
+        cancel,
+    };
+    let (path, warning) = finish_main(tmp, main, &base, container, place)?;
     let mut copies = failed;
     copies.extend(copy_out(
         &path,
         others,
         &base,
         container,
+        place,
         on_progress,
         ENCODE_SHARE_WITH_COPIES,
     ));
-    Ok((path, sorted(copies, &order(job))))
+    Ok(Delivered {
+        path,
+        copies: sorted(copies, &order(job)),
+        warning,
+    })
+}
+
+/// Why a finished file did not get its name: stopped at the last moment, or
+/// `message`. The file goes.
+fn undelivered(message: String, log: Option<PathBuf>, cancel: &CancelToken, tmp: &Path) -> Failure {
+    if cancel.is_cancelled() {
+        Failure::cancelled().discarding(tmp)
+    } else {
+        Failure::new(message, log).discarding(tmp)
+    }
 }
 
 fn order(job: &Job) -> Vec<PathBuf> {
@@ -2260,29 +2375,32 @@ fn run_checked(
             }
             return Err(fail(explain(&attempt.log_text), Some(log_path)).discarding(&tmp));
         }
-        let (target, copies) = match deliver(
+        let made = match deliver(
             &tmp,
             job,
             &dest.main,
             &dest.others,
             dest.failed.clone(),
             container,
+            cancel,
             &mut on_progress,
         ) {
             Ok(delivered) => delivered,
-            Err(message) => return Err(fail(message, Some(log_path)).discarding(&tmp)),
+            Err(message) => return Err(undelivered(message, Some(log_path), cancel, &tmp)),
         };
-        let warning = check_duration(tools, &target, end - start, job.info.video.frame_duration());
+        let frame = job.info.video.frame_duration();
+        let wrong = check_duration(tools, &made.path, end - start, frame);
         return Ok(Done {
-            path: target,
+            path: made.path,
             start,
             encoder: (settings.mode == ExportMode::Precise).then_some(settings.encoder),
             fell_back,
             failed_encoder,
             log: log_path,
             fit: None,
-            copies,
-            warning,
+            copies: made.copies,
+            length_ok: wrong.is_none(),
+            warning: wrong.or(made.warning),
         });
     }
 }
@@ -2629,22 +2747,23 @@ impl Fit<'_> {
                 }
             }
             if size <= plan.limit_bytes {
-                let (path, copies) = deliver(
+                let made = deliver(
                     &tmp,
                     job,
                     &self.dest.main,
                     &self.dest.others,
                     self.dest.failed.clone(),
                     self.container,
+                    cancel,
                     on_progress,
                 )
                 .map_err(|message| {
-                    FitError::Other(Failure::new(message, log.clone()).discarding(&tmp))
+                    FitError::Other(undelivered(message, log.clone(), cancel, &tmp))
                 })?;
-                let warning =
-                    check_duration(tools, &path, duration, job.info.video.frame_duration());
+                let frame = job.info.video.frame_duration();
+                let wrong = check_duration(tools, &made.path, duration, frame);
                 return Ok(Done {
-                    path,
+                    path: made.path,
                     start: self.start,
                     encoder: Some(encoder),
                     fell_back: false,
@@ -2656,8 +2775,9 @@ impl Fit<'_> {
                         video_kbps,
                         reencodes,
                     }),
-                    copies,
-                    warning,
+                    copies: made.copies,
+                    length_ok: wrong.is_none(),
+                    warning: wrong.or(made.warning),
                 });
             }
             // Too big. Lower the picture's bitrate by the excess, aiming 3 % under
@@ -2685,7 +2805,7 @@ impl Fit<'_> {
                     failed: self.dest.failed.clone(),
                     order: order(job),
                     container: self.container,
-                    overwrite: job.overwrite,
+                    replace: job.replace.clone(),
                 }));
                 return Err(FitError::Other(failure));
             }
@@ -3139,9 +3259,11 @@ mod tests {
             failed: Vec::new(),
             order: vec![dir.path().to_path_buf(), other.path().to_path_buf()],
             container: Container::Mp4,
-            overwrite: false,
+            replace: Vec::new(),
         };
-        let (kept, copies) = keep_oversized(&o).unwrap();
+        let made = keep_oversized(&o, Path::new("no such source.mp4")).unwrap();
+        let (kept, copies) = (made.path, made.copies);
+        assert_eq!(made.warning, None);
         assert_eq!(kept, dir.path().join("клип с пробелом_cut.mp4"));
         assert!(kept.exists() && !tmp.exists());
         assert_eq!(
@@ -3168,7 +3290,7 @@ mod tests {
             suffix: CUT_SUFFIX.into(),
             name: None,
             copy_to,
-            overwrite: false,
+            replace: Vec::new(),
         }
     }
 
@@ -3227,13 +3349,14 @@ mod tests {
         let tmp = temp_path(&main.join("игра 1_cut.mkv"));
         std::fs::write(&tmp, b"new file").unwrap();
         let mut stages = Vec::new();
-        let (path, copies) = deliver(
+        let Delivered { path, copies, .. } = deliver(
             &tmp,
             &job,
             &main,
             &others,
             failed,
             Container::Mkv,
+            &CancelToken::new(),
             &mut |s| stages.push(s),
         )
         .unwrap();
@@ -3693,20 +3816,107 @@ mod tests {
     }
 
     #[test]
-    fn overwriting_replaces_the_file_of_that_name() {
+    fn only_a_file_chosen_to_be_replaced_is() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("клип.mp4"), b"old").unwrap();
+        let old = dir.path().join("клип.mp4");
+        std::fs::write(&old, b"old").unwrap();
+        let tmp = dir.path().join(".framecut-a.tmp");
+        let (go, stop) = (CancelToken::new(), CancelToken::new());
+        stop.cancel();
+        let elsewhere = Path::new("no such folder/source.mp4");
+        let finish = |bytes: &[u8], replace: &[PathBuf], source: &Path, cancel: &CancelToken| {
+            std::fs::write(&tmp, bytes).unwrap();
+            let place = Place {
+                replace,
+                source,
+                cancel,
+            };
+            finish_main(&tmp, dir.path(), "клип", Container::Mp4, place)
+        };
+        let chosen = [old.clone()];
+        // Stopped at the last moment: nothing has moved.
+        assert!(finish(b"new", &chosen, elsewhere, &stop).is_err());
+        assert!(finish(b"new", &[], elsewhere, &stop).is_err());
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert!(tmp.exists() && !dir.path().join("клип_2.mp4").exists());
+
+        let made = finish(b"new", &chosen, elsewhere, &go).unwrap();
+        assert_eq!(made, (old.clone(), None));
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
+        // Not chosen, or a file of another folder was: a number.
+        let other = [dir.path().join("other").join("клип.mp4")];
+        for (n, replace) in [(2, &[][..]), (3, &other[..])] {
+            let (path, _) = finish(b"newer", replace, elsewhere, &go).unwrap();
+            assert_eq!(path, dir.path().join(format!("клип_{n}.mp4")));
+        }
+        // The source stays even when chosen, however its path is written.
+        let source = PathBuf::from(old.to_string_lossy().to_uppercase());
+        let source = if cfg!(windows) { source } else { old.clone() };
+        let (path, _) = finish(b"newer", &chosen, &source, &go).unwrap();
+        assert_eq!(path, dir.path().join("клип_4.mp4"));
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
+    }
+
+    /// A player has the old file open: the new one is not lost, and it is
+    /// said.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_replaced_stays_beside_the_new_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("клип.mp4");
+        std::fs::write(&old, b"old").unwrap();
         let tmp = dir.path().join(".framecut-a.tmp");
         std::fs::write(&tmp, b"new").unwrap();
-        let path = finish_file(&tmp, dir.path(), "клип", Container::Mp4, true).unwrap();
-        assert_eq!(path, dir.path().join("клип.mp4"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        // Without it the new file gets a number and the old one stays.
-        let tmp = dir.path().join(".framecut-b.tmp");
-        std::fs::write(&tmp, b"newer").unwrap();
-        let path = finish_file(&tmp, dir.path(), "клип", Container::Mp4, false).unwrap();
+        // Others may read it, not remove it.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&old)
+            .unwrap();
+        let replace = [old.clone()];
+        let place = Place {
+            replace: &replace,
+            source: Path::new("no such folder/source.mp4"),
+            cancel: &CancelToken::new(),
+        };
+        let (path, warning) = finish_main(&tmp, dir.path(), "клип", Container::Mp4, place).unwrap();
+        drop(held);
         assert_eq!(path, dir.path().join("клип_2.mp4"));
-        assert_eq!(std::fs::read(dir.path().join("клип.mp4")).unwrap(), b"new");
+        assert!(warning.unwrap().contains("клип.mp4"));
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn replacing_goes_for_every_folder_asked_about() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = ["main", "copy 1", "copy 2"].map(|n| root.path().join(n));
+        for d in &dirs {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("игра 1_cut.mkv"), b"old").unwrap();
+        }
+        let mut job = job_to(&dirs[0], dirs[1..].to_vec());
+        // Nobody was asked about the last one.
+        job.replace = dirs[..2].iter().map(|d| d.join("игра 1_cut.mkv")).collect();
+        let tmp = temp_path(&dirs[0].join("игра 1_cut.mkv"));
+        std::fs::write(&tmp, b"new").unwrap();
+        let made = deliver(
+            &tmp,
+            &job,
+            &dirs[0],
+            &dirs[1..],
+            Vec::new(),
+            Container::Mkv,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(made.path, job.replace[0]);
+        assert_eq!(made.copies[0].result, Ok(job.replace[1].clone()));
+        assert_eq!(made.copies[1].result, Ok(dirs[2].join("игра 1_cut_2.mkv")));
+        let now = dirs.map(|d| std::fs::read(d.join("игра 1_cut.mkv")).unwrap());
+        assert_eq!(now, [b"new".to_vec(), b"new".to_vec(), b"old".to_vec()]);
     }
 
     #[test]

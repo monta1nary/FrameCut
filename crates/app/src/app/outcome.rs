@@ -47,11 +47,56 @@ pub(super) struct ExportKey {
     dirs: Vec<PathBuf>,
 }
 
+/// The name of an export settled in a window before it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Named {
+    pub text: String,
+    /// Whether the file of that name is replaced.
+    pub overwrite: bool,
+    /// From «Файл уже есть»: the files it asked about; `text` is the whole
+    /// name then, not to be filled in again. `None`: from the name window.
+    pub asked: Option<Vec<PathBuf>>,
+}
+
+/// What Esc does to an export under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscDoes {
+    Stop,
+    Ask,
+    Nothing,
+}
+
+/// `gone`: seconds the export has taken; `left`: how many it still needs,
+/// `None` while nobody knows. Asked only when there is work to lose; when it
+/// is as good as done, a stray Esc does not undo it.
+fn esc_does(gone: f64, left: Option<f64>) -> EscDoes {
+    const LONG: f64 = 15.0;
+    const NEARLY: f64 = 3.0;
+    match left {
+        Some(left) if left <= NEARLY => EscDoes::Nothing,
+        _ if gone > LONG => EscDoes::Ask,
+        _ => EscDoes::Stop,
+    }
+}
+
+/// Seconds an export still needs by what it has done so far (`gone` seconds);
+/// the estimate made before it does not count here: it may be far off.
+fn known_left(stage: &Stage, gone: f64) -> Option<f64> {
+    match stage {
+        Stage::Preparing => None,
+        Stage::Encoding {
+            fraction,
+            remaining,
+            ..
+        } => (*fraction > 0.05).then(|| remaining.unwrap_or(gone * (1.0 - fraction) / fraction)),
+        Stage::Finishing | Stage::Copying { .. } => Some(0.0),
+    }
+}
+
 /// The export last started, to start it again as it was.
 #[derive(Clone)]
 pub(super) struct Again {
-    /// The name from the name window, and whether to replace that file.
-    pub named: Option<(String, bool)>,
+    pub named: Option<Named>,
     /// The encoder chosen for that export only.
     pub encoder: Option<EncoderChoice>,
     /// Its first folder.
@@ -93,6 +138,18 @@ pub(super) struct DoneView {
 }
 
 impl DoneView {
+    /// Files are called otherwise now: `rename` changes a path of theirs,
+    /// `done` is the export with its paths changed already.
+    pub fn follow(&mut self, rename: &impl Fn(&mut PathBuf), done: Option<&Done>) {
+        rename(&mut self.path);
+        if let Some(ask) = &mut self.ask {
+            rename(&mut ask.source);
+        }
+        if let Some(done) = done {
+            self.about = about(done);
+        }
+    }
+
     pub fn of(done: &Done, config: &Config, again: Option<&Again>) -> Self {
         let size = done
             .fit
@@ -245,9 +302,10 @@ impl Face {
 /// What was pressed there.
 pub(super) enum Press {
     Export,
-    /// ✕ of the bar, or Esc: asks first when most is done.
+    /// ✕ of the bar, or «Прервать» under the question.
     Cancel,
-    Abort,
+    /// Esc during an export (see [`App::escape_export`]).
+    Escape,
     GoOn,
     Reveal(PathBuf),
     Open(PathBuf),
@@ -555,21 +613,39 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Esc: stops the export (asking when most is done) or closes the card,
-    /// when nothing else on the screen takes it.
+    /// Esc during an export: stops it, asks first when it has been going on
+    /// for a while (see [`esc_does`]), or takes the question back.
+    pub(super) fn escape_export(&mut self) {
+        let ExportState::Running {
+            cancel,
+            stage,
+            started,
+            ..
+        } = &self.export
+        else {
+            return;
+        };
+        if self.cancel_confirm {
+            self.cancel_confirm = false;
+            return;
+        }
+        let gone = started.elapsed().as_secs_f64();
+        match esc_does(gone, known_left(stage, gone)) {
+            EscDoes::Stop => cancel.cancel(),
+            EscDoes::Ask => self.cancel_confirm = !cancel.is_cancelled(),
+            EscDoes::Nothing => {}
+        }
+    }
+
+    /// Esc: stops the export or closes the card, when nothing else on the
+    /// screen takes it.
     pub(super) fn outcome_escape(&mut self, ctx: &egui::Context) {
         let free = self.esc_free && self.nothing_takes_esc(ctx);
         if !free || !ctx.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
         let press = match &self.export {
-            ExportState::Running { stage, .. } if !matches!(stage, Stage::Copying { .. }) => {
-                if self.cancel_confirm {
-                    Press::GoOn
-                } else {
-                    Press::Cancel
-                }
-            }
+            ExportState::Running { .. } => Press::Escape,
             ExportState::Failed(f) if f.oversized.is_none() => Press::Close,
             ExportState::Idle if self.face() == Face::Done => Press::Close,
             _ => return,
@@ -860,18 +936,12 @@ impl App {
         })
     }
 
-    /// «Прервать экспорт?», asked under the bar when most is done.
+    /// «Прервать экспорт?», asked under the bar (see [`Self::escape_export`]).
     fn abort_question(&self, ui: &mut Ui, width: f32, wide: bool) -> Option<Press> {
-        let ExportState::Running { climb, .. } = &self.export else {
-            return None;
-        };
-        if !self.cancel_confirm {
+        if !self.cancel_confirm || !matches!(self.export, ExportState::Running { .. }) {
             return None;
         }
-        let text = tr!(
-            "export.abort_q",
-            percent = format!("{:.0}", (climb.shown * 100.0).floor())
-        );
+        let text = t("export.abort_q");
         let (stop, on) = (t("export.abort"), t("export.continue"));
         let [abort, go_on] = if wide {
             let (row, _) = ui.allocate_exact_size(vec2(width, BUTTON_H), Sense::hover());
@@ -889,13 +959,13 @@ impl App {
             ui.add_space(GAP);
             ui.scope(|ui| {
                 ui.set_max_width(width);
-                wrapped(ui, &text, theme::SIZE_BODY, TEXT);
+                wrapped(ui, text, theme::SIZE_BODY, TEXT);
             });
             ui.add_space(GAP);
             halves(ui, width, [stop, on], true)
         };
         if abort {
-            Some(Press::Abort)
+            Some(Press::Cancel)
         } else {
             go_on.then_some(Press::GoOn)
         }
@@ -1167,18 +1237,9 @@ impl App {
     fn press(&mut self, ctx: &egui::Context, press: Press) {
         match press {
             Press::Export => self.start_export(ctx),
+            Press::Escape => self.escape_export(),
+            // Pressed on purpose: at once, however much is done.
             Press::Cancel => {
-                let ExportState::Running { cancel, climb, .. } = &self.export else {
-                    return;
-                };
-                // Most of the work done: ask first.
-                if climb.shown > 0.5 {
-                    self.cancel_confirm = !self.cancel_confirm;
-                } else {
-                    cancel.cancel();
-                }
-            }
-            Press::Abort => {
                 if let ExportState::Running { cancel, .. } = &self.export {
                     cancel.cancel();
                 }
@@ -1361,6 +1422,7 @@ mod tests {
             log: PathBuf::new(),
             fit: None,
             copies: Vec::new(),
+            length_ok: true,
             warning: None,
         }
     }
@@ -1619,7 +1681,7 @@ mod tests {
                         failed: Vec::new(),
                         order: vec![dir.path().into()],
                         container: framecut_core::export::Container::Mp4,
-                        overwrite: true,
+                        replace: Vec::new(),
                     })),
                     ..failure()
                 };
@@ -1696,51 +1758,421 @@ mod tests {
         });
     }
 
-    #[test]
-    fn stopping_is_asked_about_once_most_is_done() {
-        each(|panel| {
-            let mut s = screen(panel);
-            let tx = start(&mut s);
-            tx.send(encoding(0.3)).unwrap();
-            s.draw();
-            s.click(button(&s, t("common.cancel")).center());
-            assert!(cancelled(&s));
+    /// An export going on for `gone` seconds, that far and with that left.
+    fn under_way(
+        s: &mut Screen,
+        gone: u64,
+        fraction: f64,
+        remaining: Option<f64>,
+    ) -> mpsc::Sender<ExportMsg> {
+        let tx = start(s);
+        let ExportState::Running { started, .. } = &mut s.app.export else {
+            unreachable!()
+        };
+        *started = Instant::now() - Duration::from_secs(gone);
+        s.app.cancel_confirm = false;
+        tx.send(ExportMsg::Stage(Stage::Encoding {
+            fraction,
+            remaining,
+            pass: Pass::Only,
+        }))
+        .unwrap();
+        s.draw();
+        tx
+    }
 
-            let tx = start(&mut s);
-            tx.send(encoding(0.7)).unwrap();
+    #[test]
+    fn esc_asks_only_with_work_to_lose() {
+        use EscDoes::{Ask, Nothing, Stop};
+        for (gone, left, does) in [
+            (1.0, None, Stop),
+            (15.0, Some(600.0), Stop),
+            (15.1, Some(600.0), Ask),
+            (15.1, Some(3.1), Ask),
+            (15.1, None, Ask),
+            (600.0, Some(2.9), Nothing),
+            (1.0, Some(2.9), Nothing),
+        ] {
+            assert_eq!(esc_does(gone, left), does, "{gone} {left:?}");
+        }
+        // Hardly begun, nobody knows how long it takes.
+        let at = |fraction, remaining| Stage::Encoding {
+            fraction,
+            remaining,
+            pass: Pass::Only,
+        };
+        assert_eq!(known_left(&Stage::Preparing, 20.0), None);
+        assert_eq!(known_left(&at(0.03, Some(1.0)), 20.0), None);
+        assert_eq!(known_left(&at(0.5, Some(40.0)), 20.0), Some(40.0));
+        assert_eq!(known_left(&at(0.5, None), 20.0), Some(20.0));
+        assert_eq!(known_left(&Stage::Finishing, 20.0), Some(0.0));
+    }
+
+    /// Esc, and what it opened grown to its height.
+    fn esc(s: &mut Screen) {
+        s.key(egui::Key::Escape);
+        s.draw();
+    }
+
+    /// The full window with and without the panels, and the compact one.
+    fn every_window(test: impl Fn(&mut Screen, &str)) {
+        for lang in Lang::ALL {
+            for (panel, mode) in [
+                (true, Mode::Full),
+                (false, Mode::Full),
+                (true, Mode::Compact),
+            ] {
+                i18n::scoped(lang, || {
+                    let mut s = screen(panel);
+                    s.app.mode = mode;
+                    s.draw();
+                    test(&mut s, &format!("{lang:?} {mode:?} panels: {panel}"));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_stops_at_once_and_esc_asks_about_a_long_export() {
+        every_window(|s, about| {
+            let asks = |s: &Screen| shows(s, t("export.abort_q"));
+            // ✕ or «Отмена»: at once, however long it takes and how far it is.
+            for (gone, fraction, left) in [(1, 0.1, 9.0), (600, 0.7, 200.0), (600, 0.999, 0.6)] {
+                let _tx = under_way(s, gone, fraction, Some(left));
+                s.click(
+                    s.all(Role::Button, t("common.cancel"))
+                        .last()
+                        .unwrap()
+                        .rect
+                        .center(),
+                );
+                assert!(cancelled(s) && !asks(s), "{about}: {fraction}");
+            }
+            // The last moment of all.
+            let tx = under_way(s, 600, 0.9, Some(60.0));
+            tx.send(ExportMsg::Stage(Stage::Finishing)).unwrap();
             s.draw();
-            s.click(button(&s, t("common.cancel")).center());
-            assert!(!cancelled(&s));
-            assert!(shows(&s, &tr!("export.abort_q", percent = 70)));
-            s.click(button(&s, t("export.continue")).center());
-            assert!(!cancelled(&s) && !s.app.cancel_confirm);
-            // Esc asks too, and takes the question back.
-            s.key(egui::Key::Escape);
-            assert!(s.app.cancel_confirm && !cancelled(&s));
-            s.key(egui::Key::Escape);
-            assert!(!s.app.cancel_confirm && !cancelled(&s));
-            // Not while another window is there for it.
-            s.app.settings_open = true;
-            s.draw();
-            s.key(egui::Key::Escape);
-            assert!(!s.app.cancel_confirm);
-            s.app.settings_open = false;
-            s.draw();
-            s.click(button(&s, t("common.cancel")).center());
-            s.click(button(&s, t("export.abort")).center());
-            assert!(cancelled(&s));
-            // Copies are not stopped halfway.
-            let tx = start(&mut s);
-            let copying = Stage::Copying {
+            esc(s);
+            assert!(!cancelled(s) && !asks(s), "{about}: Esc does nothing");
+            s.click(
+                s.all(Role::Button, t("common.cancel"))
+                    .last()
+                    .unwrap()
+                    .rect
+                    .center(),
+            );
+            assert!(cancelled(s), "{about}");
+
+            // Esc: a short one stops, most of it done or not.
+            let _tx = under_way(s, 10, 0.7, Some(5.0));
+            esc(s);
+            assert!(cancelled(s) && !asks(s), "{about}");
+            // Nearly there: nothing, and the window stays.
+            let _tx = under_way(s, 60, 0.97, Some(2.0));
+            esc(s);
+            assert!(!cancelled(s) && !asks(s), "{about}");
+            // A long one asks, and Esc again takes the question back.
+            for (fraction, left) in [(0.1, Some(200.0)), (0.0, None)] {
+                let _tx = under_way(s, 20, fraction, left);
+                esc(s);
+                assert!(asks(s) && !cancelled(s), "{about}: {fraction}");
+                esc(s);
+                assert!(!asks(s) && !cancelled(s), "{about}: {fraction}");
+            }
+            let _tx = under_way(s, 20, 0.1, Some(200.0));
+            esc(s);
+            s.click(button(s, t("export.continue")).center());
+            assert!(!asks(s) && !cancelled(s), "{about}");
+            esc(s);
+            s.click(button(s, t("export.abort")).center());
+            assert!(!asks(s) && cancelled(s), "{about}");
+            // Stopped already: nothing more to ask.
+            esc(s);
+            assert!(!asks(s), "{about}");
+        });
+    }
+
+    #[test]
+    fn the_question_goes_when_the_export_ends() {
+        every_window(|s, about| {
+            let asks = |s: &Screen| shows(s, t("export.abort_q"));
+            let tx = under_way(s, 20, 0.6, Some(30.0));
+            esc(s);
+            assert!(asks(s), "{about}");
+            // Copies are not stopped halfway: neither a question nor ✕.
+            tx.send(ExportMsg::Stage(Stage::Copying {
                 fraction: 0.9,
                 done: 0,
                 total: 2,
-            };
-            tx.send(ExportMsg::Stage(copying)).unwrap();
+            }))
+            .unwrap();
             s.draw();
-            assert!(s.all(Role::Button, t("common.cancel")).is_empty());
-            assert!(shows(&s, &tr!("stage.copying", n = 2, of = 3)));
+            assert!(!asks(s) && shows(s, &tr!("stage.copying", n = 2, of = 3)));
+            esc(s);
+            assert!(!asks(s) && !cancelled(s), "{about}");
+
+            let tx = under_way(s, 20, 0.6, Some(30.0));
+            esc(s);
+            assert!(asks(s), "{about}");
+            tx.send(ExportMsg::Finished(Ok(done()))).unwrap();
+            s.draw();
+            assert!(!asks(s) && !s.app.cancel_confirm, "{about}");
+            assert!(matches!(s.app.export, ExportState::Idle), "{about}");
+            assert_eq!(s.app.last_done.as_ref().unwrap().path, done().path);
         });
+    }
+
+    #[test]
+    fn esc_is_for_the_window_in_front() {
+        each(|panel| {
+            let mut s = screen(panel);
+            let _tx = under_way(&mut s, 20, 0.1, Some(200.0));
+            s.app.settings_open = true;
+            s.draw();
+            esc(&mut s);
+            assert!(!s.app.cancel_confirm && !cancelled(&s));
+        });
+    }
+
+    /// An open video in a folder with a file `clip_cut.mp4`, which is where
+    /// exports go. There is no ffmpeg: an export that starts fails.
+    fn taken(s: &mut Screen) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, old) = (dir.path().join("clip.mp4"), dir.path().join("clip_cut.mp4"));
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+        s.app.config.export_dirs = vec![config::ExportDir {
+            path: dir.path().into(),
+            selected: true,
+        }];
+        s.app.config.name_template = "{name}_cut".into();
+        let doc = s.app.doc.as_mut().unwrap();
+        let mut info = (*doc.media.info).clone();
+        info.path = source;
+        doc.media.info = Arc::new(info);
+        s.draw();
+        (dir, old)
+    }
+
+    fn asks(s: &Screen) -> bool {
+        shows(s, t("taken.title"))
+    }
+
+    fn named(s: &Screen) -> Option<Named> {
+        s.app.again.as_ref().and_then(|a| a.named.clone())
+    }
+
+    #[test]
+    fn a_taken_name_is_asked_about() {
+        every_window(|s, about| {
+            let ctx = s.context();
+            let (dir, old) = taken(s);
+            // Not before the export, and Esc or «Отмена» leave all as it was.
+            assert!(!asks(s));
+            for esc in [true, false] {
+                s.app.start_export(&ctx);
+                s.draw();
+                assert!(asks(s) && s.app.wants_card(), "{about}");
+                assert!(shows(s, "clip_cut.mp4") && shows(s, "clip_cut_2.mp4"));
+                if esc {
+                    s.key(egui::Key::Escape);
+                } else {
+                    let all = s.all(Role::Button, t("common.cancel"));
+                    s.click(all.last().unwrap().rect.center());
+                }
+                assert!(!asks(s) && s.app.again.is_none(), "{about}");
+                assert!(matches!(s.app.export, ExportState::Idle), "{about}");
+                assert!(s.app.doc.is_some());
+            }
+            // Enter is «Добавить номер»; both answers go on at once.
+            for (enter, label, overwrite) in [
+                (true, "", false),
+                (false, t("taken.add_number"), false),
+                (false, t("name_ask.replace"), true),
+            ] {
+                s.app.again = None;
+                s.app.export = ExportState::Idle;
+                s.app.start_export(&ctx);
+                s.draw();
+                assert!(asks(s), "{about}");
+                if enter {
+                    s.key(egui::Key::Enter);
+                } else {
+                    s.click(button(s, label).center());
+                }
+                assert!(!asks(s) && s.app.taken_ask.is_none(), "{about}");
+                let wanted = Named {
+                    text: "clip_cut".into(),
+                    overwrite,
+                    asked: Some(vec![old.clone()]),
+                };
+                assert_eq!(named(s), Some(wanted), "{about}");
+                finished(s);
+                // It failed: the old file is there.
+                assert_eq!(std::fs::read(&old).unwrap(), b"old", "{about}");
+            }
+            // A free name is not asked about.
+            std::fs::remove_file(&old).unwrap();
+            s.app.again = None;
+            s.app.export = ExportState::Idle;
+            s.app.start_export(&ctx);
+            assert!(s.app.taken_ask.is_none() && s.app.again.is_some());
+            finished(s);
+            drop(dir);
+        });
+    }
+
+    /// Waits for an export that was really started.
+    fn finished(s: &mut Screen) {
+        let since = Instant::now();
+        while matches!(s.app.export, ExportState::Running { .. }) {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+            s.pass(Vec::new());
+        }
+        s.draw();
+    }
+
+    #[test]
+    fn the_name_window_asks_instead_when_it_is_on() {
+        let mut s = screen(true);
+        let ctx = s.context();
+        let (_dir, old) = taken(&mut s);
+        s.app.config.ask_name_before_export = true;
+        s.app.start_export(&ctx);
+        s.draw();
+        assert!(s.app.name_ask.is_some() && !asks(&s));
+        // A number, as it was: not asked about once more.
+        s.key(egui::Key::Enter);
+        assert!(!asks(&s) && s.app.name_ask.is_none());
+        assert_eq!(
+            named(&s).map(|n| (n.overwrite, n.asked)),
+            Some((false, None))
+        );
+        finished(&mut s);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+    }
+
+    #[test]
+    fn the_open_video_is_not_offered_to_be_replaced() {
+        each(|panel| {
+            let mut s = screen(panel);
+            let ctx = s.context();
+            let (dir, _) = taken(&mut s);
+            s.app.config.name_template = "{name}".into();
+            s.app.start_export(&ctx);
+            s.draw();
+            assert!(asks(&s) && shows(&s, t("taken.own")) && shows(&s, "clip_2.mp4"));
+            let replace = s.one(Role::Button, t("name_ask.replace"));
+            assert!(!replace.enabled);
+            s.click(replace.rect.center());
+            assert!(asks(&s) && s.app.again.is_none());
+            s.key(egui::Key::Escape);
+            // Nor in the window with the name.
+            s.app.config.ask_name_before_export = true;
+            s.app.start_export(&ctx);
+            s.app.name_ask.as_mut().unwrap().overwrite = true;
+            s.draw();
+            assert!(shows(&s, t("taken.own")) && shows(&s, "clip_2.mp4"));
+            assert!(s.all(Role::CheckBox, t("name_ask.overwrite")).is_empty());
+            s.key(egui::Key::Enter);
+            assert_eq!(named(&s).map(|n| n.overwrite), Some(false));
+            finished(&mut s);
+            let source = dir.path().join("clip.mp4");
+            assert_eq!(std::fs::read(source).unwrap(), b"source");
+        });
+    }
+
+    #[test]
+    fn every_folder_with_that_name_is_asked_about() {
+        let mut s = screen(true);
+        let ctx = s.context();
+        let (_dir, old) = taken(&mut s);
+        let second = tempfile::tempdir().unwrap();
+        s.app.config.export_dirs.insert(
+            0,
+            config::ExportDir {
+                path: second.path().into(),
+                selected: true,
+            },
+        );
+        // Only the second folder has one.
+        s.app.start_export(&ctx);
+        assert_eq!(
+            s.app.taken_ask.as_ref().unwrap().files,
+            std::slice::from_ref(&old)
+        );
+        s.app.taken_ask = None;
+        // Both, one of them with a number already.
+        for name in ["clip_cut.mp4", "clip_cut_2.mp4"] {
+            std::fs::write(second.path().join(name), b"old").unwrap();
+        }
+        s.app.start_export(&ctx);
+        s.draw();
+        let ask = s.app.taken_ask.clone().unwrap();
+        assert_eq!(ask.files, [second.path().join("clip_cut.mp4"), old]);
+        assert_eq!(ask.numbered, ["clip_cut_3.mp4", "clip_cut_2.mp4"]);
+        assert!(shows(&s, "clip_cut_3.mp4, clip_cut_2.mp4"));
+        // Another file is opened meanwhile: the question was not about it.
+        let doc = s.app.doc.as_mut().unwrap();
+        let mut info = (*doc.media.info).clone();
+        info.path = "no such folder/other.mp4".into();
+        doc.media.info = Arc::new(info);
+        s.draw();
+        assert!(!asks(&s) && s.app.taken_ask.is_none() && s.app.again.is_none());
+    }
+
+    /// From the button to the file, with ffmpeg.
+    #[test]
+    fn the_answer_is_what_becomes_of_the_file() {
+        let Ok(tools) = FfTools::locate() else {
+            eprintln!("ffmpeg/ffprobe not found, skipping");
+            return;
+        };
+        let mut s = screen(true);
+        let ctx = s.context();
+        let (dir, old) = taken(&mut s);
+        let source = dir.path().join("clip.mp4");
+        let made = process::command(&tools.ffmpeg, process::Priority::Normal)
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=320x240:rate=30:duration=4")
+            .args(["-c:v", "libx264", "-preset", "ultrafast"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let info = framecut_core::probe::probe(&tools, &source, &CancelToken::new()).unwrap();
+        s.app.tools = Ok(tools);
+        s.app.config.encoder = EncoderChoice::Cpu;
+        let doc = s.app.doc.as_mut().unwrap();
+        doc.sel = (0.5, 2.5);
+        doc.tracks.clear();
+        doc.media.info = Arc::new(info);
+        s.draw();
+        let before = std::fs::read(&source).unwrap();
+        let mut save = |label: &str| {
+            s.app.start_export(&ctx);
+            s.draw();
+            s.click(button(&s, label).center());
+            finished(&mut s);
+            if let ExportState::Failed(f) = &s.app.export {
+                panic!("{}", f.message);
+            }
+            s.app.last_done.as_ref().unwrap().path.clone()
+        };
+        let second = dir.path().join("clip_cut_2.mp4");
+        assert_eq!(save(t("taken.add_number")), second);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert_eq!(save(t("name_ask.replace")), old);
+        assert!(std::fs::metadata(&old).unwrap().len() > 1000);
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        names.sort();
+        assert_eq!(names, [source.clone(), old, second]);
+        assert_eq!(std::fs::read(&source).unwrap(), before);
     }
 
     #[test]

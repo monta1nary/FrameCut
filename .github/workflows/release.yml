@@ -4,9 +4,11 @@
 # self-update (-app.zip and its SHA-256), release-manifest.json and the
 # release notes: the CHANGELOG.md section of that version, kept out of the
 # repository, travels in the annotated tag's message below its first line.
+# The same notes are built into the program for «Что нового»: they are made
+# ready before the build, which fails if they do not get there.
 #
-#   git tag -a v0.6.6 -F notes.txt --cleanup=verbatim
-#   git push origin v0.6.6
+#   git tag -a v0.6.7 -F notes.txt --cleanup=verbatim
+#   git push origin v0.6.7
 name: Release
 
 on:
@@ -55,21 +57,28 @@ jobs:
           if ($tag -ne "v$version") { throw "The tag $tag does not match the version $version in Cargo.toml (expected v$version)." }
           "version=$version" >> $env:GITHUB_OUTPUT
 
-      # cargo build --release, the pinned ffmpeg 6.0 (gyan.dev full build)
-      # checked by size and SHA-256 (the archive, ffmpeg.exe, ffprobe.exe),
-      # the licenses, both zips, their SHA-256 and release-manifest.json.
-      - name: Build the release
-        shell: pwsh
-        run: ./scripts/build-release.ps1
-
       # The checkout may leave the tag lightweight: its message is the notes.
       - name: The annotated tag
         shell: pwsh
         run: git fetch --force --no-tags origin "+refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}"
 
+      # The release's text, and CHANGELOG.md for the build when the repository
+      # has none. Without notes in the tag there is no CHANGELOG.md either, and
+      # nothing for the build to check.
       - name: Release notes from the tag's message
+        id: notes
         shell: pwsh
-        run: ./scripts/release-notes.ps1 -Version "${{ steps.version.outputs.version }}" -OutFile "${{ runner.temp }}/notes.md"
+        run: |
+          $notes = "${{ runner.temp }}/notes.md"
+          ./scripts/release-notes.ps1 -Version "${{ steps.version.outputs.version }}" -OutFile $notes -WriteChangelog
+          if (Test-Path CHANGELOG.md) { "built_in=$notes" >> $env:GITHUB_OUTPUT }
+
+      # cargo build --release, the pinned ffmpeg 6.0 (gyan.dev full build)
+      # checked by size and SHA-256 (the archive, ffmpeg.exe, ffprobe.exe),
+      # the licenses, both zips, their SHA-256 and release-manifest.json.
+      - name: Build the release
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -Notes "${{ steps.notes.outputs.built_in }}"
 
       - name: Publish the GitHub Release
         shell: pwsh

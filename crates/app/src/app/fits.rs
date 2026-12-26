@@ -423,6 +423,23 @@ fn controls_have_one_height() {
     });
 }
 
+/// Without ffmpeg the middle of the window says so, with the link to get it,
+/// though no file is open (what is faded out is not drawn at all).
+#[test]
+fn the_missing_ffmpeg_is_seen() {
+    for lang in Lang::ALL {
+        i18n::scoped(lang, || {
+            let mut s = screen(false, 100);
+            s.app.tools = Err(vec!["ffmpeg", "ffprobe"]);
+            s.draw();
+            for words in [t("tools.how"), "ffmpeg.org/download.html"] {
+                let text = s.texts.iter().find(|x| x.0 == words);
+                assert!(whole(text.expect(words)), "{lang:?}: {words}");
+            }
+        });
+    }
+}
+
 /// Tab goes from one thing to the next, and whatever has the keyboard is
 /// seen to have it: a light line around it, or around its switch.
 #[test]
@@ -462,6 +479,13 @@ fn what_has_the_keyboard_is_seen() {
         assert!(seen > 3, "{about}: {seen}");
     };
     let mut s = screen(true, 100);
+    // Whether this computer has ffmpeg or not: both ways.
+    s.app.tools = Err(vec!["ffmpeg", "ffprobe"]);
+    walk(&mut s, None, "no ffmpeg");
+    s.app.tools = Ok(FfTools {
+        ffmpeg: "no-such-ffmpeg".into(),
+        ffprobe: "no-such-ffprobe".into(),
+    });
     walk(&mut s, None, "empty");
     s.open_video();
     s.resize(vec2(1920.0, 1400.0));

@@ -595,7 +595,9 @@ impl App {
             egui::CentralPanel::default()
                 .frame(frame_beside(BG, sides, 0.0, 0.0))
                 .show(ui, |ui| {
-                    if shown < 1.0 {
+                    // Without ffmpeg there is no file, and what to do about
+                    // it is said here: seen at once.
+                    if self.doc.is_some() && shown < 1.0 {
                         ui.multiply_opacity(shown.max(0.0));
                     }
                     self.preview(ui)

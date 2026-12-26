@@ -31,7 +31,7 @@ const CARDS: usize = 3;
 /// Below this the cards' pictures are too small to help: «Недавние» hides.
 const PREVIEW_MIN_H: f32 = 48.0;
 /// The open button of the zone.
-const OPEN_SIZE: egui::Vec2 = vec2(160.0, 42.0);
+const OPEN_SIZE: egui::Vec2 = vec2(160.0, widgets::BUTTON_H);
 /// A card whose file is gone.
 const MISSING_OPACITY: f32 = 0.45;
 
@@ -46,7 +46,7 @@ const STEP_TEXT_GAP: f32 = 14.0;
 /// Between two steps: the thin line that ties their circles runs across it.
 const STEP_GAP: f32 = 14.0;
 /// «Понятно».
-const HINT_BUTTON_H: f32 = 38.0;
+const HINT_BUTTON_H: f32 = widgets::BUTTON_H;
 const HINT_BUTTON_MIN_W: f32 = 120.0;
 /// The three steps: what to do, and a line about how.
 const STEPS: [(&str, &str); 3] = [
@@ -517,6 +517,7 @@ impl App {
                     StrokeKind::Inside,
                 );
             }
+            widgets::focus_ring(ui, &resp, pic, theme::R_CARD);
             if resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }

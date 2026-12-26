@@ -680,6 +680,7 @@ impl App {
                     }
                     if let Some(text) = &log_text {
                         ui.horizontal(|ui| {
+                            ui.set_width(w);
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let icon = if *log_open {
                                 Icon::ChevronDown
@@ -691,6 +692,14 @@ impl App {
                             if widgets::action_link(ui, t("export.details")).clicked() {
                                 *log_open = !*log_open;
                             }
+                            // The whole log, at the end of the same line.
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(log) = &failure.log
+                                    && widgets::action_link(ui, t("export.open_log")).clicked()
+                                {
+                                    open_log = Some(log.clone());
+                                }
+                            });
                         });
                         crate::anim::reveal(ui, egui::Id::unique("export-log"), *log_open, |ui| {
                             widgets::log_box(ui, text, 180.0)
@@ -723,11 +732,6 @@ impl App {
                                 failure.message.clone(),
                             )));
                             report_copied = true;
-                        }
-                        if let Some(log) = &failure.log
-                            && widgets::action_link(ui, t("export.open_log")).clicked()
-                        {
-                            open_log = Some(log.clone());
                         }
                     });
                     if failure.oversized.is_none()

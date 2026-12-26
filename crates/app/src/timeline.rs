@@ -191,7 +191,7 @@ impl Dims {
     fn new(look: Look) -> Self {
         if look.compact {
             Self {
-                header_w: 72.0,
+                header_w: COMPACT_HEADER_W,
                 strip_h: 0.0,
                 ruler_h: 18.0,
                 video_h: 32.0,
@@ -202,7 +202,7 @@ impl Dims {
             }
         } else {
             Self {
-                header_w: 132.0,
+                header_w: HEADER_W,
                 strip_h: if look.fragments { STRIP + 12.0 } else { 0.0 },
                 ruler_h: 22.0,
                 video_h: 48.0,
@@ -462,7 +462,10 @@ impl Timeline {
         let duration = info.duration;
         let frame = info.video.frame_duration();
         let audio_rows = info.audio.len();
-        let dims = Dims::new(look).fit(look.height, audio_rows);
+        let mut dims = Dims::new(look).fit(look.height, audio_rows);
+        if look.compact {
+            dims.header_w = compact_header_w(ui, &info.audio);
+        }
 
         let (rect, _) = ui.allocate_exact_size(
             vec2(ui.available_width(), dims.height(audio_rows)),
@@ -1079,7 +1082,7 @@ impl Timeline {
 
         // Track names: a click mutes; under each audio name its volume.
         let column = |top: f32, h: f32| {
-            Rect::from_min_size(pos2(rect.left(), top), vec2(dims.header_w - 12.0, h))
+            Rect::from_min_size(pos2(rect.left(), top), vec2(dims.header_w - HEADER_GAP, h))
         };
         if !look.compact {
             let mut child =
@@ -1171,7 +1174,7 @@ impl Timeline {
                 // Under the name, also when the row is made higher.
                 let slider = Rect::from_min_size(
                     pos2(rect.left(), row.top() + 21.0),
-                    vec2(dims.header_w - 12.0, 18.0),
+                    vec2(dims.header_w - HEADER_GAP, 18.0),
                 );
                 let mut s_ui = child.new_child(
                     UiBuilder::new()
@@ -1199,6 +1202,29 @@ impl Timeline {
         }
         out
     }
+}
+
+/// Room for the track names, with the gap to the lanes: in the full window;
+/// in the compact one, from this much (see [`compact_header_w`]).
+const HEADER_W: f32 = 132.0;
+const COMPACT_HEADER_W: f32 = 72.0;
+/// Between the names and the lanes.
+const HEADER_GAP: f32 = 12.0;
+
+/// The compact window has nothing but the names left of the lanes: as wide as
+/// the longest of them, up to the full window's; a longer one ends in "…".
+fn compact_header_w(ui: &Ui, audio: &[framecut_core::probe::AudioStream]) -> f32 {
+    let width = |text: &str| {
+        let font = theme::font(theme::SIZE_CAPTION);
+        let galley = ui.painter().layout_no_wrap(text.to_string(), font, TEXT);
+        galley.size().x
+    };
+    let names = audio.iter().enumerate().map(|(k, s)| width(&s.label(k)));
+    // 1: the label is cut when it is a hair wider than its place.
+    let widest = names.fold(width(t("timeline.video")), f32::max) + 1.0;
+    (widest + HEADER_GAP)
+        .ceil()
+        .clamp(COMPACT_HEADER_W, HEADER_W)
 }
 
 /// The width of the waveform switch by a track's name.

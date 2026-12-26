@@ -294,20 +294,35 @@ impl Screen {
 
     /// The wheel over `at`, down to the end of what scrolls there.
     pub fn scroll_down(&mut self, at: Pos2) {
+        self.scroll_by(at, 20_000.0);
+    }
+
+    /// The wheel over `at`, `down` points.
+    pub fn scroll_by(&mut self, at: Pos2, down: f32) {
         self.pass(vec![
             egui::Event::PointerMoved(at),
             egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0.0, -20_000.0),
+                delta: egui::vec2(0.0, -down),
                 phase: egui::TouchPhase::Move,
                 source: egui::MouseWheelSource::Wheel,
                 modifiers: egui::Modifiers::NONE,
             },
         ]);
         for _ in 0..20 {
+            let before = self.words();
             self.pass(Vec::new());
+            if self.words() == before {
+                break;
+            }
         }
         self.pass(vec![egui::Event::PointerGone]);
+    }
+
+    /// The texts and where they are; an empty one is nowhere.
+    pub fn words(&self) -> Vec<(String, Rect)> {
+        let some = self.texts.iter().filter(|x| !x.0.is_empty());
+        some.map(|x| (x.0.clone(), x.1)).collect()
     }
 
     /// The names and places of the buttons on the screen.
@@ -410,6 +425,22 @@ impl Screen {
                 );
                 let name = n.label().or(n.value()).unwrap_or_default();
                 Some((format!("{:?} {name}", n.role()), rect))
+            })
+            .collect()
+    }
+
+    /// The cells of the switches and the items of the side lists.
+    pub fn tabs(&self) -> Vec<(String, Rect)> {
+        self.nodes
+            .iter()
+            .filter(|n| n.role() == Role::Tab)
+            .filter_map(|n| {
+                let b = n.bounds()?;
+                let rect = Rect::from_min_max(
+                    pos2(b.x0 as f32, b.y0 as f32),
+                    pos2(b.x1 as f32, b.y1 as f32),
+                );
+                Some((n.label().unwrap_or_default().to_string(), rect))
             })
             .collect()
     }

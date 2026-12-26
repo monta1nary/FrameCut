@@ -198,10 +198,13 @@ impl App {
         let mut mode = self.config.mode;
         let can_save = self.compact_can_save();
         let row = ui.max_rect();
-        // Right: «Сохранить» 138×40 and «Отмена» left of it.
+        // Right: «Сохранить» and «Отмена» left of it.
         let save_rect = Rect::from_min_size(
-            pos2(row.right() - SAVE_W, row.center().y - 20.0),
-            vec2(SAVE_W, 40.0),
+            pos2(
+                row.right() - SAVE_W,
+                row.center().y - widgets::BUTTON_H / 2.0,
+            ),
+            vec2(SAVE_W, widgets::BUTTON_H),
         );
         let mut right = ui.new_child(
             UiBuilder::new()
@@ -214,7 +217,7 @@ impl App {
             t("folders.pick_one").into()
         };
         let save =
-            widgets::primary_button(&mut right, t("compact.save"), vec2(SAVE_W, 40.0), can_save)
+            widgets::primary_button(&mut right, t("compact.save"), save_rect.size(), can_save)
                 .on_hover_text(save_hint)
                 .clicked();
         let cancel_w = ui

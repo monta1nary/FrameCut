@@ -5,6 +5,8 @@
 mod compact;
 mod dialog;
 mod empty;
+#[cfg(test)]
+mod fits;
 mod info;
 mod minimums;
 mod outcome;
@@ -958,9 +960,6 @@ pub struct App {
     /// The menu's sizes were edited and the menu is to be rewritten.
     menu_dirty: bool,
     first_frame_traced: bool,
-    /// «Цикл» and «Ключевые кадры» did not fit in the transport row: the
-    /// export panel shows them.
-    checks_hidden: bool,
     /// «Свой» is chosen in the limit switch: the field for any value shows.
     custom_limit: bool,
     /// «Сжать до» in the settings: a size being typed in after «+ Добавить».
@@ -1009,7 +1008,7 @@ impl PanelSizes {
     fn side_widths(&self, window_w: f32, mins: &minimums::Minimums) -> (f32, f32) {
         let (ls, rs) = (mins.left_span(), mins.right_span());
         let (l, r) = (ls.clamp(self.left_w), rs.clamp(self.right_w));
-        let room = (window_w - mins.center_w).max(ls.min + rs.min);
+        let room = (window_w - mins.beside(true, true)).max(ls.min + rs.min);
         if l + r <= room {
             return (l, r);
         }
@@ -1023,7 +1022,7 @@ impl PanelSizes {
     fn right_alone(&self, window_w: f32, mins: &minimums::Minimums) -> f32 {
         let rs = mins.right_span();
         rs.clamp(self.right_w)
-            .min((window_w - mins.center_w).max(rs.min))
+            .min((window_w - mins.beside(false, true)).max(rs.min))
             .round()
     }
 }
@@ -1144,7 +1143,6 @@ impl App {
             close_due: false,
             menu_dirty: false,
             first_frame_traced: false,
-            checks_hidden: false,
             custom_limit: false,
             menu_draft: None,
             custom_fps: false,
@@ -4622,9 +4620,10 @@ mod tests {
             timeline_h: None,
         };
         assert_eq!(wide.side_widths(2560.0, &mins), (480.0, 480.0));
-        // 1400 wide: the middle keeps 560, both panels give up the same share
-        // of what they have above their content.
-        assert_eq!(wide.side_widths(1400.0, &mins), (393.0, 447.0));
+        // 1400 wide: the middle keeps 560 with its margins (the panels' gaps
+        // and edges stand for them, 8 less on each side), both panels give up
+        // the same share of what they have above their content.
+        assert_eq!(wide.side_widths(1400.0, &mins), (405.0, 451.0));
         let narrow = PanelSizes {
             left_w: 100.0,
             right_w: 100.0,
@@ -4642,7 +4641,7 @@ mod tests {
         };
         assert_eq!(broken.side_widths(2560.0, &mins), (280.0, 520.0));
         // The export panel alone.
-        assert_eq!(wide.right_alone(1000.0, &mins), 440.0);
+        assert_eq!(wide.right_alone(1000.0, &mins), 448.0);
         assert_eq!(wide.right_alone(900.0, &mins), 380.0);
     }
 

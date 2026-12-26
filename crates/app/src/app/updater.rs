@@ -951,6 +951,7 @@ fn progress_text(p: Progress) -> String {
 fn render_notes(ui: &mut Ui, text: &str) -> Option<String> {
     let mut clicked = None;
     let blocks = markdown::parse(text);
+    let line = notes_line(ui);
     ui.spacing_mut().item_spacing.y = 6.0;
     for (k, block) in blocks.iter().enumerate() {
         match block {
@@ -976,21 +977,21 @@ fn render_notes(ui: &mut Ui, text: &str) -> Option<String> {
             Block::Bullet(spans) => {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, line), Sense::hover());
                     ui.painter().circle_filled(
                         egui::pos2(r.left() + 5.0, r.center().y),
                         2.0,
                         MUTED,
                     );
                     ui.vertical(|ui| {
-                        if let Some(url) = render_spans(ui, spans) {
+                        if let Some(url) = render_spans(ui, spans, line) {
                             clicked = Some(url);
                         }
                     });
                 });
             }
             Block::Paragraph(spans) => {
-                if let Some(url) = render_spans(ui, spans) {
+                if let Some(url) = render_spans(ui, spans, line) {
                     clicked = Some(url);
                 }
             }
@@ -999,9 +1000,35 @@ fn render_notes(ui: &mut Ui, text: &str) -> Option<String> {
     clicked
 }
 
-/// A line of spans, wrapped word by word; links underlined and clickable.
-fn render_spans(ui: &mut Ui, spans: &[Span]) -> Option<String> {
+/// The font of `code` in the notes.
+fn code_font() -> egui::FontId {
+    egui::FontId::monospace(theme::SIZE_CAPTION)
+}
+
+/// The height of a line of the notes, on the pixels of the screen: the
+/// tallest of the fonts a line can have, so that all of them are the same.
+fn notes_line(ui: &Ui) -> f32 {
+    let fonts = [
+        theme::font(theme::SIZE_BODY),
+        theme::semibold(theme::SIZE_BODY),
+        code_font(),
+    ];
+    let tallest = ui.fonts_mut(|f| {
+        fonts
+            .iter()
+            .map(|font| f.row_height(font))
+            .fold(0.0, f32::max)
+    });
+    let ppp = ui.ctx().pixels_per_point();
+    (tallest * ppp).round() / ppp
+}
+
+/// Spans wrapped word by word in lines `line` high; links underlined and
+/// clickable.
+fn render_spans(ui: &mut Ui, spans: &[Span], line: f32) -> Option<String> {
     let mut clicked = None;
+    // The first line is never lower than this: by itself a button high.
+    ui.spacing_mut().interact_size.y = line;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         let body = theme::font(theme::SIZE_BODY);
@@ -1011,14 +1038,14 @@ fn render_spans(ui: &mut Ui, spans: &[Span]) -> Option<String> {
                 Span::Bold(s) => (s, |w| RichText::new(w).color(TEXT).strong()),
                 Span::Code(s) => (s, |w| {
                     RichText::new(w)
-                        .font(egui::FontId::monospace(theme::SIZE_CAPTION))
+                        .font(code_font())
                         .color(TEXT)
                         .background_color(theme::LINE)
                 }),
                 Span::Link { text, .. } => (text, |w| RichText::new(w).color(TEXT).underline()),
             };
             for word in words(text) {
-                let mut r = rich(word);
+                let mut r = rich(word).line_height(Some(line));
                 if !matches!(span, Span::Code(_)) {
                     r = r.font(if matches!(span, Span::Bold(_)) {
                         theme::semibold(theme::SIZE_BODY)
@@ -1062,6 +1089,126 @@ mod tests {
         let text = "Скорость  от 0,1× до 4×";
         assert_eq!(words(text).collect::<String>(), text);
         assert_eq!(words("один").count(), 1);
+    }
+
+    /// What `render_notes` draws in a column `width` wide, at a scale of the
+    /// screen and of the interface: the rows of text (top, height, text) from
+    /// the top down, the dots' middles and the height it took.
+    fn notes_drawn(
+        text: &str,
+        width: f32,
+        ppp: f32,
+        zoom: f32,
+    ) -> (Vec<(f32, f32, String)>, Vec<f32>, f32) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.set_zoom_factor(zoom);
+        let mut took = 0.0;
+        let mut frame = || {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(900.0, 4000.0),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(input, |ui| {
+                took = ui
+                    .scope(|ui| {
+                        ui.set_width(width);
+                        render_notes(ui, text);
+                    })
+                    .response
+                    .rect
+                    .height();
+            });
+            out.textures_delta.clear();
+            out
+        };
+        // The scale is taken by the second frame.
+        frame();
+        let out = frame();
+        assert!((ctx.pixels_per_point() - ppp * zoom).abs() < 1e-3);
+        let mut rows: Vec<(f32, f32, String)> = Vec::new();
+        let mut dots = Vec::new();
+        for s in &out.shapes {
+            match &s.shape {
+                egui::Shape::Text(t) => {
+                    for row in t.galley.rows.iter().filter(|r| !r.glyphs.is_empty()) {
+                        let (top, h) = (t.pos.y + row.pos.y, row.size.y);
+                        let word = row.text();
+                        match rows.last_mut() {
+                            // The same line: every piece as high as the others.
+                            Some(last) if (last.0 - top).abs() < 1.0 => {
+                                assert!((last.0 - top).abs() < 0.05, "«{word}» after {last:?}");
+                                assert!((last.1 - h).abs() < 0.05, "«{word}» {h}: {last:?}");
+                                last.2.push_str(&word);
+                            }
+                            _ => rows.push((top, h, word)),
+                        }
+                    }
+                }
+                egui::Shape::Circle(c) => dots.push(c.center.y),
+                _ => {}
+            }
+        }
+        (rows, dots, took)
+    }
+
+    /// Every line of an item and of a paragraph is as far from the one before
+    /// as the others, whatever is in it, and the dot is at the middle of the
+    /// first: at every scale of the interface and of the screen.
+    #[test]
+    fn the_lines_of_the_notes_are_even() {
+        let long = "слова обычного текста, которых хватает на несколько строк подряд";
+        let link = "[ссылка из нескольких слов](https://example.com/a)";
+        let bodies = [
+            long.to_string(),
+            format!("`код первым` {long} и ещё `код` {long}"),
+            format!("**Жирный первым** {long} **и жирный** {long}"),
+            format!("{link} {long} {link} {long}"),
+            format!("{long} `код` **жирный** {link} {long} `код в конце`"),
+            "`код` `код` `код` `код` `код` `код` `код` `код` `код` `код` `код` `код`".to_string(),
+            "короткий".to_string(),
+            "`код`".to_string(),
+        ];
+        for scale in framecut_core::config::UI_SCALES {
+            for ppp in [1.0, 1.25, 1.5, 2.0] {
+                let zoom = scale as f32 / 100.0;
+                // To a pixel of the screen, however the scales multiply.
+                let pixel = 1.0 / (ppp * zoom);
+                let mut pitch: Option<f32> = None;
+                for body in &bodies {
+                    for item in [true, false] {
+                        let text = if item {
+                            format!("- {body}")
+                        } else {
+                            body.clone()
+                        };
+                        let at = format!("{scale} %, ×{ppp}: {text}");
+                        let (rows, dots, took) = notes_drawn(&text, 300.0, ppp, zoom);
+                        let h = *pitch.get_or_insert(rows[0].1);
+                        for (k, (top, height, _)) in rows.iter().enumerate() {
+                            assert!((height - h).abs() < 0.05, "line {k}: {height}, {h}; {at}");
+                            let want = rows[0].0 + h * k as f32;
+                            assert!((top - want).abs() < 0.05, "line {k}: {rows:?}; {at}");
+                        }
+                        let all = h * rows.len() as f32;
+                        assert!((took - all).abs() < 0.1, "{took}, not {all}; {at}");
+                        assert_eq!(dots.len(), usize::from(item), "{at}");
+                        for dot in dots {
+                            let middle = rows[0].0 + h / 2.0;
+                            assert!((dot - middle).abs() <= pixel / 2.0, "{dot}, {middle}; {at}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

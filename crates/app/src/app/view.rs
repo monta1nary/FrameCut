@@ -149,9 +149,14 @@ pub(super) fn editor_range(needed: f32, window_h: f32) -> (f32, f32) {
 
 /// A panel's frame: a fill and side margins.
 pub(super) fn frame(fill: Color32, x: f32, top: f32, bottom: f32) -> Frame {
+    frame_beside(fill, [x, x], top, bottom)
+}
+
+/// [`frame`] with a margin of its own on the left and on the right.
+fn frame_beside(fill: Color32, [left, right]: [f32; 2], top: f32, bottom: f32) -> Frame {
     Frame::new().fill(fill).inner_margin(Margin {
-        left: x as i8,
-        right: x as i8,
+        left: left as i8,
+        right: right as i8,
         top: top as i8,
         bottom: bottom as i8,
     })
@@ -173,116 +178,122 @@ const BAR_CARD_H: config::Span = config::Span {
 };
 /// The folder in the bottom bar is at most this wide.
 const FOLDER_MAX_W: f32 = 260.0;
+/// Where the content of a side panel starts, from the window's edge: the top
+/// row starts and ends on the same lines.
+const PANEL_TEXT_X: f32 = theme::PANEL_EDGE + theme::PAD_SIDE;
+/// Room beside an icon in its square: the icon, not the square, ends on the line.
+const TOP_ICON_SIDE: f32 = (widgets::TOOLBAR_BUTTON - crate::icons::SIZE) / 2.0;
+/// Between the icons of the top row, and from them to the file's format.
+pub(super) const TOP_ICON_GAP: f32 = TOGGLE_GAP;
+pub(super) const TOP_ICONS_W: f32 = 3.0 * widgets::TOOLBAR_BUTTON + 2.0 * TOP_ICON_GAP;
 /// The speed control in the transport row: its height, its width with the
-/// slider, folded to the field alone, its distance from «Выбрано …» and the
-/// least distance from the frame step on its left.
-pub(super) const SPEED_H: f32 = 30.0;
+/// slider, with the shortest one, folded to the field alone, and its
+/// distance from «Выбрано …» and from the toggles.
+pub(super) const SPEED_H: f32 = theme::CONTROL_H;
 pub(super) const SPEED_FULL_W: f32 = 200.0;
+pub(super) const SPEED_SHORT_W: f32 = SLIDER_MIN_W + widgets::SPEED_GAP + SPEED_FOLDED_W;
 pub(super) const SPEED_FOLDED_W: f32 = widgets::SPEED_FIELD_W;
-pub(super) const SPEED_TO_CHOSEN: f32 = 20.0;
-pub(super) const SPEED_MIN_GAP: f32 = 24.0;
-/// Between the checkboxes and the speed control.
+const SPEED_TO_CHOSEN: f32 = 20.0;
+const SPEED_MIN_GAP: f32 = 24.0;
+/// The slider is never shorter: past it the control folds.
+const SLIDER_MIN_W: f32 = 60.0;
+/// Between the buttons and the two toggles.
 const CHECKS_GAP: f32 = 24.0;
+/// Between the time and «/ 00:40.120».
+const TOTAL_GAP: f32 = 10.0;
+/// Every gap between the row's groups shrinks to this at most; beside the
+/// toggles, whose icons have room around them, further.
+pub(super) const TIGHT_GAP: f32 = 12.0;
+/// Between the two toggles, and the least beside them.
+pub(super) const TOGGLE_GAP: f32 = 8.0;
+/// «Цикл» and «Ключевые кадры».
+pub(super) const TOGGLES_W: f32 = 2.0 * widgets::ICON_TOGGLE + TOGGLE_GAP;
 
 /// What the transport row holds, measured.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TransportWidths {
     pub time: f32,
     pub total: f32,
+    /// «Выбрано …» with the number of frames, and without.
     pub chosen: f32,
-    pub speed: f32,
-    pub checks: f32,
+    pub bare: f32,
 }
 
 /// Where the transport row's parts go.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct TransportPlan {
     pub show_total: bool,
+    /// The number of frames after «Выбрано 43,9 с».
+    pub frames: bool,
     pub buttons_x: f32,
     pub speed_x: f32,
     pub speed_w: f32,
     pub speed_folded: bool,
-    /// The checkboxes' left edge, when they fit.
-    pub checks_x: Option<f32>,
+    /// «Цикл» and «Ключевые кадры», always there.
+    pub toggles_x: f32,
 }
 
 /// The transport row from `left` to `right`: the time on the left; the frame
-/// steps and Play in the middle (moved aside only when there is no room);
-/// «Выбрано …» on the right with the speed switch 20 before it, folded to one
-/// button when the full one would come closer than 24 to the frame step; the
-/// checkboxes left of the switch when they fit.
+/// steps and Play in the middle, under the middle of the picture; the two
+/// toggles, the speed and «Выбрано …» against the right edge. Short of room
+/// on the right, it gives way in this order: the gaps shrink; the slider gets
+/// shorter; the number of frames goes (the slider takes its room); the
+/// buttons move left, by no more than it takes. Once they are at the time,
+/// the file's length goes, and at last the slider folds into its field. The
+/// window is never narrower than that needs ([`super::minimums`]).
+/// Only the row's width and the open file decide, never what is selected.
 pub(super) fn plan_transport(left: f32, right: f32, w: TransportWidths) -> TransportPlan {
-    let row_w = right - left;
-    let show_total = row_w
-        > w.time
-            + 10.0
-            + w.total
-            + 24.0
-            + BUTTONS_W
-            + SPEED_MIN_GAP
-            + w.speed
-            + SPEED_TO_CHOSEN
-            + w.chosen;
-    let left_end =
-        left + if show_total {
-            w.time + 10.0 + w.total
-        } else {
-            w.time
-        } + 24.0;
-    let right_start = right - w.chosen - SPEED_TO_CHOSEN;
     let centred = (left + right) / 2.0 - BUTTONS_W / 2.0;
-    let place = |speed_w: f32, checks: bool| {
-        let speed_x = right_start - speed_w;
-        let mut limit = speed_x - SPEED_MIN_GAP;
-        let checks_x = speed_x - CHECKS_GAP - w.checks;
-        if checks {
-            limit = checks_x - SPEED_MIN_GAP;
-        }
-        let buttons_x = centred.min(limit - BUTTONS_W).max(left_end);
-        let fits = buttons_x + BUTTONS_W <= limit + 0.01;
-        (
-            fits,
-            TransportPlan {
-                show_total,
-                buttons_x,
-                speed_x,
-                speed_w,
-                speed_folded: speed_w < w.speed,
-                checks_x: checks.then_some(checks_x),
-            },
-        )
-    };
-    for (speed_w, checks) in [(w.speed, true), (SPEED_FOLDED_W, true), (w.speed, false)] {
-        let (fits, plan) = place(speed_w, checks);
+    // Buttons to toggles, to the speed, to «Выбрано …».
+    let gaps = [CHECKS_GAP, SPEED_MIN_GAP, SPEED_TO_CHOSEN];
+    let tight = [TOGGLE_GAP, TOGGLE_GAP, TIGHT_GAP];
+    let sum = |g: [f32; 3]| g.iter().sum::<f32>();
+    let short = [SPEED_SHORT_W, SPEED_FULL_W];
+    let folded = [SPEED_FOLDED_W; 2];
+    // From the most to the least: the number of frames, the file's length,
+    // the speed's width from and to, and whether the buttons may move.
+    let steps = [
+        (true, true, short, false),
+        (false, true, short, false),
+        (false, true, short, true),
+        (false, false, short, true),
+        (false, false, folded, true),
+    ];
+    let mut plan = None;
+    for (frames, show_total, [speed_min, speed_max], may_move) in steps {
+        let time_w = w.time + if show_total { TOTAL_GAP + w.total } else { 0.0 };
+        let chosen_w = if frames { w.chosen } else { w.bare };
+        // Left for the speed and the gaps with the buttons in the middle.
+        let room = right - chosen_w - TOGGLES_W - (centred + BUTTONS_W);
+        let speed_w = (room - sum(tight)).clamp(speed_min, speed_max);
+        let wide = ((room - speed_w - sum(tight)) / (sum(gaps) - sum(tight))).clamp(0.0, 1.0);
+        let gap = |k: usize| tight[k] + (gaps[k] - tight[k]) * wide;
+        let speed_x = right - chosen_w - gap(2) - speed_w;
+        let toggles_x = speed_x - gap(1) - TOGGLES_W;
+        // As far as they may go to the right, and to the left.
+        let last = toggles_x - gap(0) - BUTTONS_W;
+        let first = left + time_w + TIGHT_GAP;
+        let fits = first <= last + 0.01
+            && (may_move || (centred <= last + 0.01 && centred >= first - 0.01));
+        plan = Some(TransportPlan {
+            show_total,
+            frames,
+            buttons_x: centred.min(last).max(first),
+            speed_x,
+            speed_w,
+            speed_folded: speed_max == SPEED_FOLDED_W,
+            toggles_x,
+        });
         if fits {
-            return plan;
+            break;
         }
     }
-    place(SPEED_FOLDED_W, false).1
-}
-
-/// [`plan_transport`] with the number of frames after «Выбрано 43,9 с»
-/// (`w.chosen` wide) when all the rest fits beside it, the speed at least
-/// folded to its field; else the frames go first (`bare` wide), before the
-/// length of the file or the checkboxes.
-/// Returns whether the frames are shown.
-pub(super) fn plan_chosen(
-    left: f32,
-    right: f32,
-    w: TransportWidths,
-    bare: f32,
-) -> (TransportPlan, bool) {
-    let plan = plan_transport(left, right, w);
-    if plan.show_total && plan.checks_x.is_some() {
-        return (plan, true);
-    }
-    let w = TransportWidths { chosen: bare, ..w };
-    (plan_transport(left, right, w), false)
+    plan.expect("there are steps")
 }
 
 /// Where a picture of `size` pixels goes to be drawn pixel for pixel in
-/// `place` (in points, at `ppp` pixels a point): centred on it, its corner
-/// on a whole pixel. `None` when it is not about that size (a smaller file
+/// `place` (in points, at `ppp` pixels a point): in the middle of its width,
+/// from its top, its corner on a whole pixel. `None` when it is not about that size (a smaller file
 /// is scaled up, a picture for another size scaled until the right one comes).
 pub(super) fn one_to_one(place: Rect, size: [usize; 2], ppp: f32) -> Option<Rect> {
     let (w, h) = (size[0] as f32, size[1] as f32);
@@ -292,16 +303,23 @@ pub(super) fn one_to_one(place: Rect, size: [usize; 2], ppp: f32) -> Option<Rect
         return None;
     }
     let left = (place.center().x * ppp - w / 2.0).round() / ppp;
-    let top = (place.center().y * ppp - h / 2.0).round() / ppp;
+    let top = (place.top() * ppp).round() / ppp;
     Some(Rect::from_min_size(pos2(left, top), vec2(w / ppp, h / ppp)))
 }
 
 /// The picture's place in `area`: as big as fits with its proportions
-/// (`size`, as shown), centred. No bars around it: the card is the frame.
-pub(super) fn fit_frame(area: Rect, size: (u32, u32)) -> Rect {
+/// (`size`, as shown), in the middle of its width, at its top or in the
+/// middle of its height. No bars around it: the card is the frame.
+pub(super) fn fit_frame(area: Rect, size: (u32, u32), at_top: bool) -> Rect {
     let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
     let scale = (area.width() / w).min(area.height() / h).max(0.0);
-    Rect::from_center_size(area.center(), vec2(w * scale, h * scale))
+    let size = vec2(w * scale, h * scale);
+    let place = Rect::from_center_size(area.center(), size);
+    if at_top {
+        place.translate(vec2(0.0, area.top() - place.top()))
+    } else {
+        place
+    }
 }
 
 /// Widths of the size line's parts, as [`App::size_line`] draws them: the
@@ -328,7 +346,9 @@ fn size_parts(ui: &Ui, s: &SizeStatus, size_font: f32) -> [f32; 3] {
 }
 
 /// The dot before a size compared with the limit, with its gap.
-const DOT_W: f32 = 16.0;
+pub(super) const DOT_W: f32 = 16.0;
+/// The expected size in the bottom bar is this big.
+pub(super) const BAR_SIZE: f32 = 14.0;
 
 /// The dot: green when the file fits the limit, else dim; always there, so
 /// that the text after it does not jump when that changes.
@@ -446,7 +466,15 @@ impl App {
         let hold_thumbs = self.thumbs_held(&ctx);
         egui::Panel::top("row")
             .exact_size(ROW_H)
-            .frame(frame(BG, theme::PAD, 0.0, 0.0))
+            .frame(frame_beside(
+                BG,
+                [
+                    if show_left { PANEL_TEXT_X } else { theme::PAD },
+                    if show_right { PANEL_TEXT_X } else { theme::PAD } - TOP_ICON_SIDE,
+                ],
+                0.0,
+                0.0,
+            ))
             .show_separator_line(false)
             .show(ui, |ui| self.top_row(ui, show_left || show_right));
         let mut look = timeline::Look {
@@ -488,6 +516,9 @@ impl App {
                 .show(ui, |ui| self.export_bar(ui, status.as_ref(), base, cap));
             bar = Some((shown.response.rect, bar_max, extra));
         }
+        // The middle: a margin of its own, or the gap to the panel there.
+        let sides =
+            [show_left, show_right].map(|panel| if panel { theme::PANEL_GAP } else { theme::PAD });
         let (mut left, mut right) = (None, None);
         let (left_w, right_w) = if show_left {
             self.sizes.side_widths(window.width(), &mins)
@@ -516,7 +547,7 @@ impl App {
             };
             look.height = height.map(|h| h - fixed);
             let mut panel = egui::Panel::bottom("editor")
-                .frame(frame(BG, theme::PAD, PREVIEW_GAP, 0.0))
+                .frame(frame_beside(BG, sides, PREVIEW_GAP, 0.0))
                 .show_separator_line(false)
                 .resizable(false);
             if let Some(h) = height {
@@ -550,13 +581,19 @@ impl App {
             theme::ANIM_VIEW_MS,
         );
         if self.doc.is_none() && self.tools.is_ok() {
-            // No file: the drop zone and «Недавние», no player or timeline.
+            // No file: the drop zone and «Недавние», no player or timeline;
+            // as high as the panels beside them.
+            let bottom = if show_left || show_right {
+                theme::PANEL_EDGE
+            } else {
+                theme::PAD
+            };
             egui::CentralPanel::default()
-                .frame(frame(BG, theme::PAD, theme::PAD, theme::PAD))
+                .frame(frame_beside(BG, sides, 0.0, bottom))
                 .show(ui, |ui| self.empty_state(ui));
         } else {
             egui::CentralPanel::default()
-                .frame(frame(BG, theme::PAD, 0.0, 0.0))
+                .frame(frame_beside(BG, sides, 0.0, 0.0))
                 .show(ui, |ui| {
                     if shown < 1.0 {
                         ui.multiply_opacity(shown.max(0.0));
@@ -588,23 +625,29 @@ impl App {
             (None, None) => (0.0, 0.0),
         };
         let (left_span, right_span) = (mins.left_span(), mins.right_span());
+        // Taken hold of in the middle of the gap beside a panel; the line
+        // over the transport stops short of the panels.
+        let half_gap = theme::PANEL_GAP / 2.0;
+        let gap = |panel: bool| if panel { theme::PANEL_GAP } else { 0.0 };
         // A panel stops at what its content needs, and cannot push into the
         // middle's least width either.
         let side_max = |other: f32, span: config::Span| {
-            (window.width() - mins.center_w - other).clamp(span.min, span.max)
+            (window.width() - mins.beside(left.is_some(), right.is_some()) - other)
+                .clamp(span.min, span.max)
         };
         if let Some(r) = left {
             let s = widgets::splitter(
                 ui,
                 egui::Id::unique("split-left"),
                 Split::Vertical {
-                    x: r.right() - 0.5,
+                    x: r.right() + half_gap,
                     y: r.y_range(),
                 },
+                false,
             );
             if let Some(x) = s.dragging {
-                self.sizes.left_w =
-                    (x - window.left()).clamp(left_span.min, side_max(right_w, left_span));
+                self.sizes.left_w = (x - half_gap - theme::PANEL_EDGE - window.left())
+                    .clamp(left_span.min, side_max(right_w, left_span));
                 // Squeezed by a narrow window, the other panel now keeps what it shows.
                 self.sizes.right_w = right_w;
                 moved = true;
@@ -622,13 +665,14 @@ impl App {
                 ui,
                 egui::Id::unique("split-right"),
                 Split::Vertical {
-                    x: r.left() + 0.5,
+                    x: r.left() - half_gap,
                     y: r.y_range(),
                 },
+                false,
             );
             if let Some(x) = s.dragging {
-                self.sizes.right_w =
-                    (window.right() - x).clamp(right_span.min, side_max(left_w, right_span));
+                self.sizes.right_w = (window.right() - theme::PANEL_EDGE - half_gap - x)
+                    .clamp(right_span.min, side_max(left_w, right_span));
                 if left.is_some() {
                     self.sizes.left_w = left_w;
                 }
@@ -650,6 +694,7 @@ impl App {
                     y: r.top() + 0.5,
                     x: r.x_range(),
                 },
+                true,
             );
             if let Some(y) = s.dragging {
                 let base = window.bottom() - y - extra;
@@ -669,8 +714,12 @@ impl App {
                 egui::Id::unique("split-editor"),
                 Split::Horizontal {
                     y: r.top() + 0.5,
-                    x: r.x_range(),
+                    x: egui::Rangef::new(
+                        r.left() + gap(left.is_some()),
+                        r.right() - gap(right.is_some()),
+                    ),
                 },
+                true,
             );
             if let Some(y) = s.dragging {
                 self.sizes.timeline_h = Some((r.bottom() - y).clamp(low, high).round());
@@ -745,6 +794,7 @@ impl App {
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = TOP_ICON_GAP;
                 let mins = self.minimums();
                 let hint =
                     if self.config.show_panels && ctx.content_rect().width() < mins.both_from() {
@@ -762,14 +812,9 @@ impl App {
                     } else {
                         self.hint(t("view.show_panels"), Action::TogglePanels)
                     };
-                toggle_panels = widgets::icon_button(ui, Icon::Panels, 28.0, &hint).clicked();
-                settings = widgets::icon_button(
-                    ui,
-                    Icon::Gear,
-                    28.0,
-                    &self.hint(t("settings.title"), Action::OpenSettings),
-                )
-                .clicked();
+                toggle_panels = widgets::toolbar_button(ui, Icon::Panels, &hint).clicked();
+                let settings_hint = self.hint(t("settings.title"), Action::OpenSettings);
+                settings = widgets::toolbar_button(ui, Icon::Gear, &settings_hint).clicked();
                 // «i»: the same window as Ctrl+I; dim without a file.
                 let info_hint = self.hint(t("info.button_hint"), Action::FileInfo);
                 info = ui
@@ -778,6 +823,7 @@ impl App {
                     })
                     .inner
                     .clicked();
+                ui.spacing_mut().item_spacing.x = 16.0;
                 if let Some(doc) = &self.doc {
                     let info = &doc.media.info;
                     let v = &info.video;
@@ -922,48 +968,22 @@ impl App {
         }
 
         // Right: "Выбрано 18,7 с (1122 кадра)" against the edge, in the room
-        // the longest cut of this file takes; the two checkboxes left of it.
+        // the longest cut of this file takes.
         let [chosen_full, chosen_bare] = chosen_widths(ui, duration, frame);
-        let checks_w = 14.0
-            + 8.0
-            + painter
-                .layout_no_wrap(
-                    t("action.loop").into(),
-                    theme::font(theme::SIZE_BODY),
-                    MUTED,
-                )
-                .size()
-                .x
-            + 20.0
-            + 14.0
-            + 8.0
-            + painter
-                .layout_no_wrap(
-                    t("view.keyframes").into(),
-                    theme::font(theme::SIZE_BODY),
-                    MUTED,
-                )
-                .size()
-                .x;
 
         // The speed: L's or the slider's; J's backward speed is shown too.
         let reverse = self.reverse_speed();
         let current = self.play_speed();
-        let (plan, frames) = plan_chosen(
-            rect.left(),
-            rect.right(),
-            TransportWidths {
-                time: time_w,
-                total: total_w,
-                chosen: chosen_full,
-                speed: SPEED_FULL_W,
-                checks: checks_w,
-            },
-            chosen_bare,
-        );
+        let w = TransportWidths {
+            time: time_w,
+            total: total_w,
+            chosen: chosen_full,
+            bare: chosen_bare,
+        };
+        let plan = plan_transport(rect.left(), rect.right(), w);
         let chosen = painter.layout_job(theme::tabular(
             ui.ctx(),
-            &chosen_text(selected, frames),
+            &chosen_text(selected, plan.frames),
             theme::font(theme::SIZE_BODY),
             TEXT,
         ));
@@ -971,14 +991,16 @@ impl App {
             pos2(rect.right() - chosen.size().x, cy - chosen.size().y / 2.0),
             chosen.size(),
         );
-        if !frames && chosen_full > chosen_bare {
+        if !plan.frames && chosen_full > chosen_bare {
             ui.interact(chosen_rect, ui.scope_id().with("chosen"), Sense::hover())
                 .on_hover_text(chosen_text(selected, true));
         }
-        self.checks_hidden = plan.checks_x.is_none();
         if plan.show_total {
             painter.galley(
-                pos2(rect.left() + time_w + 10.0, base - total.size().y * 0.78),
+                pos2(
+                    rect.left() + time_w + TOTAL_GAP,
+                    base - total.size().y * 0.78,
+                ),
                 total,
                 MUTED,
             );
@@ -998,7 +1020,7 @@ impl App {
             self.hint(t("view.prev_frame"), Action::PrevFrame),
             self.hint(t("view.play_pause"), Action::PlayPause),
             self.hint(t("view.next_frame"), Action::NextFrame),
-            self.hint(t("view.loop_hint"), Action::Loop),
+            self.hint(t("action.loop"), Action::Loop),
         );
         // Whatever happens around it, nothing of the row is drawn outside it.
         middle.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -1044,7 +1066,7 @@ impl App {
                 .layout(Layout::left_to_right(Align::Center)),
         );
         switch.set_clip_rect(rect.intersect(ui.clip_rect()));
-        switch.spacing_mut().item_spacing.x = 8.0;
+        switch.spacing_mut().item_spacing.x = widgets::SPEED_GAP;
         let mut speed = current;
         let new_speed = widgets::speed(
             &mut switch,
@@ -1057,31 +1079,30 @@ impl App {
         .changed()
         .then_some(speed);
 
-        if let Some(checks_x) = plan.checks_x {
-            let mut right = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(Rect::from_min_max(
-                        pos2(checks_x, cy - 14.0),
-                        pos2(checks_x + checks_w, cy + 14.0),
-                    ))
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            right.spacing_mut().item_spacing.x = 20.0;
-            widgets::checkbox(
-                &mut right,
-                &mut self.config.loop_playback,
-                t("action.loop"),
-                MUTED,
-            )
-            .on_hover_text(&hints.3);
-            widgets::checkbox(
-                &mut right,
-                &mut self.config.show_keyframes,
-                t("view.keyframes"),
-                MUTED,
-            )
-            .on_hover_text(t("view.keyframes_hint"));
-        }
+        let mut toggles = ui.new_child(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_size(
+                    pos2(plan.toggles_x, cy - widgets::ICON_TOGGLE / 2.0),
+                    vec2(TOGGLES_W, widgets::ICON_TOGGLE),
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        toggles.spacing_mut().item_spacing.x = TOGGLE_GAP;
+        widgets::icon_toggle(
+            &mut toggles,
+            Icon::Loop,
+            &mut self.config.loop_playback,
+            t("action.loop"),
+            &hints.3,
+        );
+        // It has no shortcut: its name alone.
+        widgets::icon_toggle(
+            &mut toggles,
+            Icon::Keyframes,
+            &mut self.config.show_keyframes,
+            t("view.keyframes"),
+            t("view.keyframes"),
+        );
         if prev {
             self.step(-self.frame_step());
         }
@@ -1557,8 +1578,11 @@ impl App {
         let row = ui.max_rect();
         // The switch on the left and «Экспорт» on the right always stay whole.
         let export_rect = Rect::from_min_size(
-            pos2(row.right() - EXPORT_W, row.center().y - 20.0),
-            vec2(EXPORT_W, 40.0),
+            pos2(
+                row.right() - EXPORT_W,
+                row.center().y - widgets::BUTTON_H / 2.0,
+            ),
+            vec2(EXPORT_W, widgets::BUTTON_H),
         );
         let can_export = status.is_some_and(|s| s.can_export);
         let press = self.bar_button(ui, export_rect, can_export);
@@ -1570,10 +1594,10 @@ impl App {
         let modes = modes_for(self.config.output_format);
         let size_x = row.left() + widgets::tabs_width(ui, &mode_tab_list(modes)) + 28.0;
         let between = export_rect.left() - 12.0 - 16.0 - size_x;
-        let [mut bare, _, _] = size_parts(ui, status, 14.0);
+        let [mut bare, _, _] = size_parts(ui, status, BAR_SIZE);
         if self.config.mode == ExportMode::FitSize {
             // A longer cut may not fit at all: the folder keeps its width.
-            bare = bare.max(DOT_W + size_width(ui, t("size.wont_fit"), 14.0));
+            bare = bare.max(DOT_W + size_width(ui, t("size.wont_fit"), BAR_SIZE));
         }
         let folder_room = self
             .folder_width(ui, FOLDER_MAX_W)
@@ -1614,10 +1638,11 @@ impl App {
                 .layout(Layout::left_to_right(Align::Center)),
         );
         left.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+        left.spacing_mut().item_spacing.x = 0.0;
         mode_tabs(&mut left, &mut mode, modes, None);
         left.add_space(28.0);
         let room = left_rect.right() - left.cursor().left();
-        let fit = self.size_line(&mut left, status, 14.0, true, room);
+        let fit = self.size_line(&mut left, status, BAR_SIZE, true, room);
         ui.allocate_rect(row, Sense::hover());
         if fit {
             mode = ExportMode::FitSize;
@@ -1672,7 +1697,9 @@ impl App {
         let room = (max_width - 20.0 - width(prefix)).max(0.0);
         let shown = match ticked.as_slice() {
             [] if self.config.export_dirs.is_empty() => t("folders.folder").to_string(),
-            [] => t("folders.none_ticked").to_string(),
+            [] if width(t("folders.none_ticked")) <= room => t("folders.none_ticked").to_string(),
+            // Short of room; the hover says that none is picked.
+            [] => t("folders.folder").to_string(),
             [one] => {
                 let short = short_path(one, |t| width(t) <= room);
                 if width(&short) <= room {
@@ -1708,7 +1735,9 @@ impl App {
         };
         let shown = self.folder_text(ui, max_width, prefix);
         let text_w = width(&shown);
-        let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 20.0, 30.0), Sense::click());
+        let size = vec2(text_w + 20.0, widgets::BUTTON_H);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        widgets::focus_ring(ui, &resp, rect, theme::R_BUTTON);
         let color = if resp.hovered() || resp.is_pointer_button_down_on() {
             TEXT
         } else {
@@ -1961,7 +1990,10 @@ impl App {
                     px(area.height(), preview::STILL_BOX.1),
                 );
                 doc.resize_preview(&ctx, wanted, self.player.is_playing());
-                let image = theme::snap(&ctx, fit_frame(area, doc.media.info.video.display_size()));
+                // In the full window level with the panels beside it.
+                let at_top = self.mode == Mode::Full;
+                let size = doc.media.info.video.display_size();
+                let image = theme::snap(&ctx, fit_frame(area, size, at_top));
                 match &doc.texture {
                     Some(texture) => {
                         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -2068,7 +2100,7 @@ mod tests {
             ((1080, 1920), (337.5, 600.0)),
             ((100, 1000), (60.0, 600.0)),
         ] {
-            let card = fit_frame(area(), size);
+            let card = fit_frame(area(), size, false);
             assert!(
                 close(card.width(), want.0) && close(card.height(), want.1),
                 "{size:?}: {card:?}"
@@ -2089,14 +2121,15 @@ mod tests {
         }
         // A window narrower than the frame: the width decides.
         let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0));
-        let card = fit_frame(narrow, (1920, 1080));
+        let card = fit_frame(narrow, (1920, 1080), false);
         assert!(close(card.width(), 320.0) && close(card.height(), 180.0));
         // A broken size or an empty area draws nothing wrong.
-        assert!(fit_frame(area(), (0, 0)).width().is_finite());
+        assert!(fit_frame(area(), (0, 0), true).width().is_finite());
         assert!(close(
             fit_frame(
                 Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 0.0)),
-                (1920, 1080)
+                (1920, 1080),
+                true
             )
             .width(),
             0.0
@@ -2119,82 +2152,600 @@ mod tests {
 
     fn widths() -> TransportWidths {
         TransportWidths {
-            time: 120.0,
-            total: 90.0,
-            chosen: 100.0,
-            speed: SPEED_FULL_W,
-            checks: 220.0,
+            time: 130.0,
+            total: 80.0,
+            chosen: 200.0,
+            bare: 105.0,
         }
     }
 
-    /// Nothing of the row runs into anything else.
-    fn apart(plan: &TransportPlan, left: f32, right: f32, w: TransportWidths) {
-        let buttons_end = plan.buttons_x + BUTTONS_W;
-        assert!(plan.buttons_x >= left + w.time + 24.0 - 0.01, "{plan:?}");
-        assert!(
-            plan.speed_x - buttons_end >= SPEED_MIN_GAP - 0.01,
-            "{plan:?}"
-        );
-        assert!(
-            (right - w.chosen - SPEED_TO_CHOSEN - (plan.speed_x + plan.speed_w)).abs() < 0.01,
-            "{plan:?}"
-        );
-        if let Some(x) = plan.checks_x {
+    /// The row's groups from the left: where each starts and ends.
+    fn groups(p: &TransportPlan, left: f32, right: f32, w: TransportWidths) -> Vec<(f32, f32)> {
+        let time_w = w.time
+            + if p.show_total {
+                TOTAL_GAP + w.total
+            } else {
+                0.0
+            };
+        let chosen_w = if p.frames { w.chosen } else { w.bare };
+        vec![
+            (left, left + time_w),
+            (p.buttons_x, p.buttons_x + BUTTONS_W),
+            (p.toggles_x, p.toggles_x + TOGGLES_W),
+            (p.speed_x, p.speed_x + p.speed_w),
+            (right - chosen_w, right),
+        ]
+    }
+
+    /// Nothing of the row comes closer to its neighbour than the least gap.
+    fn apart(p: &TransportPlan, left: f32, right: f32, w: TransportWidths) {
+        let least = [TIGHT_GAP, TOGGLE_GAP, TOGGLE_GAP, TIGHT_GAP];
+        for (pair, least) in groups(p, left, right, w).windows(2).zip(least) {
             assert!(
-                x - buttons_end >= SPEED_MIN_GAP - 0.01 && x + w.checks <= plan.speed_x - 0.01,
-                "{plan:?}"
+                pair[1].0 - pair[0].1 >= least - 0.02,
+                "{left}..{right}: {pair:?} {p:?}"
             );
         }
     }
 
-    #[test]
-    fn the_speed_control_sits_before_the_selection_and_folds_when_short() {
-        let w = widths();
-        // Wide: the buttons right in the middle, the full switch, the checkboxes.
-        let wide = plan_transport(0.0, 1700.0, w);
-        assert!(
-            (wide.buttons_x + BUTTONS_W / 2.0 - 850.0).abs() < 0.01,
-            "{wide:?}"
-        );
-        assert!(!wide.speed_folded && wide.checks_x.is_some() && wide.show_total);
-        apart(&wide, 0.0, 1700.0, w);
-        // Narrower: the checkboxes stay, the speed folds to its field.
-        let mid = plan_transport(0.0, 1050.0, w);
-        assert!(mid.speed_folded && mid.checks_x.is_some(), "{mid:?}");
-        assert!((mid.speed_w - SPEED_FOLDED_W).abs() < 0.01);
-        apart(&mid, 0.0, 1050.0, w);
-        // The least width: the folded switch still fits, the checkboxes go.
-        let least =
-            w.time + 24.0 + BUTTONS_W + SPEED_MIN_GAP + SPEED_FOLDED_W + SPEED_TO_CHOSEN + w.chosen;
-        let small = plan_transport(0.0, least, w);
-        assert!(
-            small.speed_folded && small.checks_x.is_none() && !small.show_total,
-            "{small:?}"
-        );
-        apart(&small, 0.0, least, w);
-        for right in [800.0, 1000.0, 1200.0, 1400.0, 1700.0] {
-            apart(&plan_transport(0.0, right, w), 0.0, right, w);
+    /// How far the row has given way, step by step.
+    fn given(p: &TransportPlan, right: f32) -> usize {
+        let centred = right / 2.0 - BUTTONS_W / 2.0;
+        let moved = p.buttons_x < centred - 0.01;
+        match (p.frames, moved, p.show_total, p.speed_folded) {
+            (true, false, true, false) => 0,
+            (false, false, true, false) => 1,
+            (false, true, true, false) => 2,
+            (false, true, false, false) => 3,
+            (false, _, false, true) => 4,
+            _ => panic!("out of order at {right}: {p:?}"),
         }
     }
 
     #[test]
-    fn the_frames_go_before_anything_else_of_the_row() {
-        let w = TransportWidths {
-            chosen: 180.0,
-            ..widths()
-        };
-        let mut before = true;
-        for right in (700..1700).rev().step_by(5).map(|r| r as f32) {
-            let (plan, frames) = plan_chosen(0.0, right, w, 100.0);
-            let chosen = if frames { 180.0 } else { 100.0 };
-            apart(&plan, 0.0, right, TransportWidths { chosen, ..w });
-            assert!(before || !frames, "back at {right}");
-            before = frames;
-            if plan.checks_x.is_none() || !plan.show_total {
-                assert!(!frames, "{right}: {plan:?}");
+    fn the_transport_row_gives_way_in_its_order() {
+        let w = widths();
+        let wide = plan_transport(0.0, 1700.0, w);
+        assert!((wide.buttons_x + BUTTONS_W / 2.0 - 850.0).abs() < 0.01);
+        assert_eq!(given(&wide, 1700.0), 0);
+        assert_eq!(wide.speed_w, SPEED_FULL_W);
+        // One pixel at a time: only ever further along, nothing overlaps.
+        let mut last = wide;
+        let mut seen = vec![0];
+        let gaps = 2.0 * (TIGHT_GAP + TOGGLE_GAP);
+        let least = w.time + BUTTONS_W + TOGGLES_W + SPEED_FOLDED_W + w.bare + gaps;
+        let mut right = 1700.0;
+        while right > least {
+            let p = plan_transport(0.0, right, w);
+            apart(&p, 0.0, right, w);
+            let now = given(&p, right);
+            assert!(now >= *seen.last().unwrap(), "back at {right}: {p:?}");
+            let g = groups(&p, 0.0, right, w);
+            let tight = (g[2].0 - g[1].1 - TOGGLE_GAP).abs() < 0.01;
+            // The slider is short only once the gaps are, the frames go only
+            // once it is at its shortest, and so do the buttons, by no more
+            // than it takes; never under its least, by the pixel.
+            if !p.speed_folded {
+                assert!(p.speed_w >= SPEED_SHORT_W - 0.01, "{right}: {p:?}");
+                assert!(last.speed_w - p.speed_w < 1.01, "{right}: {p:?}");
+                assert!(tight || p.speed_w > SPEED_FULL_W - 0.01, "{right}: {p:?}");
             }
+            if now == 1 && seen.last() == Some(&0) {
+                assert!(last.speed_w < SPEED_SHORT_W + 1.0, "{right}: {last:?}");
+            }
+            if (2..4).contains(&now) {
+                assert!(tight && p.speed_w < SPEED_SHORT_W + 0.01, "{right}: {p:?}");
+            }
+            if now != *seen.last().unwrap() {
+                seen.push(now);
+            }
+            last = p;
+            right -= 1.0;
         }
-        assert!(!before);
+        assert_eq!(seen, [0, 1, 2, 3, 4]);
+    }
+
+    /// A maximized 1920×1080 window (its title bar and the taskbar take 72),
+    /// all scales of the interface and of Windows together `zoom` percent.
+    fn maximized(s: &mut Screen, zoom: u32) {
+        s.app.config.ui_scale = zoom;
+        s.resize(vec2(1920.0, 1008.0) * (100.0 / zoom as f32));
+        s.draw();
+    }
+
+    /// 90 % and 100 % on a screen at 100, 125 and 150 %.
+    const ZOOMS: [u32; 6] = [90, 100, 112, 125, 135, 150];
+
+    fn with_panels() -> Config {
+        Config {
+            show_panels: true,
+            onboarding_dismissed: true,
+            ..Config::default()
+        }
+    }
+
+    /// The side panels drawn, from the left: at the window's edges (other
+    /// things have their colour too).
+    fn blocks(s: &Screen) -> Vec<Rect> {
+        let window = s.context().content_rect();
+        let at_edge = |r: Rect| {
+            (r.left() - theme::PANEL_EDGE).abs() < 1.0
+                || (window.right() - theme::PANEL_EDGE - r.right()).abs() < 1.0
+        };
+        let mut all: Vec<_> = s
+            .fills
+            .iter()
+            .filter(|f| f.1 == SIDE && f.0.height() > 200.0 && at_edge(f.0))
+            .map(|f| f.0)
+            .collect();
+        all.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        all
+    }
+
+    /// The card of the picture (nothing is decoded in tests: its stand-in).
+    fn picture(s: &Screen) -> Rect {
+        let card = |f: &&(Rect, Color32)| f.1 == theme::PREVIEW_BG && f.0.height() > 100.0;
+        s.fills.iter().find(card).expect("a picture").0
+    }
+
+    /// Within a pixel of the screen.
+    fn level(a: f32, b: f32, about: &str) {
+        assert!((a - b).abs() < 1.0, "{a}, not {b}: {about}");
+    }
+
+    #[test]
+    fn the_side_panels_are_rounded_blocks_level_with_the_picture() {
+        let (edge, gap) = (theme::PANEL_EDGE, theme::PANEL_GAP);
+        for lang in framecut_core::i18n::Lang::ALL {
+            framecut_core::i18n::scoped(lang, || {
+                let mut s = Screen::new(vec2(1920.0, 1008.0), with_panels());
+                // Without a file first: the zone is level with them too.
+                for open in [false, true] {
+                    if open {
+                        s.open_video();
+                    } else {
+                        s.app.tools = Ok(FfTools {
+                            ffmpeg: "no-such-ffmpeg".into(),
+                            ffprobe: "no-such-ffprobe".into(),
+                        });
+                    }
+                    s.draw();
+                    let least = s.app.minimums();
+                    for zoom in ZOOMS.into_iter().chain([0]) {
+                        if zoom == 0 {
+                            s.app.config.ui_scale = 100;
+                            s.resize(vec2(least.both_from(), least.full.y));
+                            s.draw();
+                        } else {
+                            maximized(&mut s, zoom);
+                        }
+                        let window = s.context().content_rect();
+                        let about = format!("{lang:?} {zoom} % {window} open: {open}");
+                        let all = blocks(&s);
+                        let both = window.width() >= least.both_from();
+                        assert_eq!(all.len(), if both { 2 } else { 1 }, "{about}");
+                        for b in &all {
+                            let round = CornerRadius::same(theme::R_CARD);
+                            assert!(s.corners(*b, 0.0).contains(&round), "{about}: {b}");
+                            level(b.top(), ROW_H, &about);
+                            level(b.bottom(), window.bottom() - edge, &about);
+                        }
+                        let right = *all.last().unwrap();
+                        level(right.right(), window.right() - edge, &about);
+                        let from = if both {
+                            level(all[0].left(), edge, &about);
+                            all[0].right() + gap
+                        } else {
+                            theme::PAD
+                        };
+                        let to = right.left() - gap;
+                        if open {
+                            // At the top, in the middle of what is between them.
+                            let p = picture(&s);
+                            level(p.top(), right.top(), &about);
+                            level(p.center().x, (from + to) / 2.0, &about);
+                            assert!(p.left() > from - 1.0 && p.right() < to + 1.0, "{about}");
+                            // «Экспорт» whole, inside its block.
+                            let export = s.one(egui::Role::Button, t("export.button")).rect;
+                            let inside = right.shrink(theme::PAD_SIDE).expand(1.0);
+                            assert!(inside.contains_rect(export), "{about}: {export}");
+                        } else {
+                            let title = s.texts.iter().find(|x| x.0 == t("empty.drop"));
+                            let zone = s.around(title.expect(&about).1, 12).expect(&about);
+                            level(zone.top(), right.top(), &about);
+                            level(zone.left(), from, &about);
+                            level(zone.right(), to, &about);
+                        }
+                        // The top row's buttons are over all of them.
+                        let gear = s.app.hint(t("settings.title"), Action::OpenSettings);
+                        let gear = s.one(egui::Role::Button, &gear).rect;
+                        assert!(gear.bottom() < ROW_H && gear.top() >= 0.0, "{about}");
+                        // Of the middle's texts none is cut or under a panel.
+                        for (text, rect, seen) in &s.texts {
+                            // (An empty text has no place.)
+                            let middle = (from..to).contains(&rect.left());
+                            if !middle || rect.top() < ROW_H {
+                                continue;
+                            }
+                            assert!(rect.right() <= to + 1.0, "{about}: «{text}» {rect}");
+                            assert!(rect.bottom() <= window.bottom(), "{about}: «{text}»");
+                            assert!(
+                                (seen.height() - rect.height()).abs() < 1.0,
+                                "{about}: «{text}»"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn tab_hides_the_panels_and_the_picture_stays_at_the_top() {
+        let mut s = Screen::new(vec2(1920.0, 1008.0), with_panels());
+        s.open_video();
+        for zoom in ZOOMS {
+            maximized(&mut s, zoom);
+            assert!(!blocks(&s).is_empty());
+            let top = picture(&s).top();
+            s.app.config.show_panels = false;
+            s.draw();
+            let window = s.context().content_rect();
+            assert!(blocks(&s).is_empty(), "{zoom} %");
+            let alone = picture(&s);
+            level(alone.top(), top, "hidden panels");
+            level(alone.center().x, window.center().x, "hidden panels");
+            assert!(alone.bottom() < s.one(egui::Role::Slider, &speed_label()).rect.top());
+            s.app.config.show_panels = true;
+            s.draw();
+            assert!(!blocks(&s).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_panel_is_resized_by_the_gap_beside_it() {
+        let mut s = Screen::new(vec2(1920.0, 1008.0), with_panels());
+        s.open_video();
+        let before = blocks(&s);
+        let half = theme::PANEL_GAP / 2.0;
+        for (k, by) in [(0, 60.0), (1, -30.0)] {
+            let b = before[k];
+            let x = if k == 0 {
+                b.right() + half
+            } else {
+                b.left() - half
+            };
+            let at = pos2(x, b.center().y);
+            s.point(at, false);
+            assert_eq!(s.cursor, egui::CursorIcon::ResizeHorizontal);
+            s.point(at, true);
+            // Taken hold of, it stays; then it goes with the mouse.
+            level(blocks(&s)[k].width(), b.width(), "pressed");
+            for step in [0.2, 0.6, 1.0] {
+                s.pass(vec![egui::Event::PointerMoved(at + vec2(by * step, 0.0))]);
+            }
+            s.pass(vec![Screen::button(at + vec2(by, 0.0), false)]);
+            s.leave(false);
+            s.draw();
+            level(blocks(&s)[k].width(), b.width() + by.abs(), "dragged");
+        }
+        assert_eq!(s.app.config.panel_left_w, before[0].width() + 60.0);
+    }
+
+    fn speed_label() -> String {
+        framecut_core::speed::label(1.0)
+    }
+
+    /// The transport row of the open file: its texts and controls, from the
+    /// left, and the slider of the speed.
+    fn row(s: &Screen) -> (Vec<(String, Rect)>, Option<Rect>) {
+        let chosen = t("view.selected").split("{time}").next().unwrap();
+        let chosen = s.texts.iter().find(|x| x.0.starts_with(chosen)).unwrap().1;
+        let y = chosen.center().y;
+        let all = blocks(s);
+        let window = s.context().content_rect();
+        let (from, to) = match all[..] {
+            [l, r] => (l.right(), r.left()),
+            [r] => (0.0, r.left()),
+            _ => (0.0, window.right()),
+        };
+        let here = |r: &Rect| {
+            (r.center().y - y).abs() < 6.0
+                && r.height() < 45.0
+                && r.left() >= from
+                && r.right() <= to
+        };
+        let mut parts: Vec<_> = s.places().into_iter().filter(|p| here(&p.1)).collect();
+        // The time's figures, the length of the file, «Выбрано …».
+        let label = |x: &&(String, Rect, Rect)| {
+            here(&x.1) && !parts.iter().any(|p| p.1.intersects(x.1.shrink(1.0)))
+        };
+        let texts: Vec<_> = s.texts.iter().filter(label).collect();
+        let texts: Vec<_> = texts.iter().map(|x| (x.0.clone(), x.1)).collect();
+        parts.extend(texts);
+        parts.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        let slider = parts
+            .iter()
+            .find(|p| p.0.starts_with("Slider"))
+            .map(|p| p.1);
+        (parts, slider)
+    }
+
+    /// «Цикл» and «Ключевые кадры», drawn as icons alone.
+    fn toggles(s: &Screen) -> [Rect; 2] {
+        ["action.loop", "view.keyframes"].map(|name| {
+            assert!(!s.texts.iter().any(|x| x.0 == t(name)), "{name} in words");
+            s.one(egui::Role::CheckBox, t(name)).rect
+        })
+    }
+
+    /// Muted without a plate; the hover's plate; on, the chosen accent on a
+    /// plate. A click and the shortcut change what is kept in the settings.
+    #[test]
+    fn the_loop_and_the_keyframes_are_icon_toggles() {
+        let mut s = Screen::new(vec2(1600.0, 900.0), with_panels());
+        s.app.config.accent = framecut_core::config::Rgb([0x5a, 0x95, 0xee]);
+        s.app.config.loop_playback = false;
+        s.app.config.show_keyframes = false;
+        s.open_video();
+        s.draw();
+        let accent = theme::acc(&s.context());
+        assert_ne!(accent, theme::ACC_DEFAULT);
+        let [a, b] = toggles(&s);
+        for r in [a, b] {
+            assert!(
+                (r.size() - vec2(32.0, 32.0)).abs().max_elem() < 0.01,
+                "{r:?}"
+            );
+        }
+        assert!((b.left() - a.right() - 8.0).abs() < 0.01 && a.top() == b.top());
+        // Its plate and the colour of its lines (seen by their round ends).
+        let look = |s: &Screen, r: Rect| {
+            let plate = s.fills.iter().find(|f| {
+                (f.0.min - r.min).length() < 1.0
+                    && (f.0.max - r.max).length() < 1.0
+                    && f.1 != Color32::TRANSPARENT
+            });
+            let mut colors: Vec<Color32> = s
+                .circles
+                .iter()
+                .filter(|c| r.contains(c.0))
+                .map(|c| c.2)
+                .collect();
+            colors.dedup();
+            assert_eq!(colors.len(), 1, "{colors:?}");
+            (plate.map(|f| f.1), colors[0])
+        };
+        s.leave(false);
+        s.draw();
+        let icons: [fn(&App) -> bool; 2] =
+            [|a| a.config.loop_playback, |a| a.config.show_keyframes];
+        let hints = [
+            s.app.hint(t("action.loop"), Action::Loop),
+            t("view.keyframes").to_string(),
+        ];
+        assert!(hints[0].ends_with("L)"), "{hints:?}");
+        for ((r, on), hint) in [a, b].into_iter().zip(icons).zip(hints) {
+            assert_eq!(look(&s, r), (None, MUTED));
+            s.point(r.center(), false);
+            assert_eq!(look(&s, r), (Some(theme::HOVER), MUTED));
+            for _ in 0..3 {
+                s.frame_after(1.0, Vec::new());
+            }
+            assert!(s.texts.iter().any(|x| x.0 == hint), "no «{hint}»");
+            s.click(r.center());
+            assert!(on(&s.app));
+            s.leave(false);
+            s.draw();
+            assert_eq!(look(&s, r), (Some(theme::SELECTED), accent));
+            assert_eq!(toggles(&s), [a, b], "nothing moves");
+        }
+        assert!(s.around(a.shrink(1.0), theme::R_BUTTON).is_some());
+        s.pass(vec![egui::Event::Key {
+            key: egui::Key::L,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        }]);
+        s.draw();
+        assert!(!s.app.config.loop_playback && s.app.config.show_keyframes);
+        assert_eq!(look(&s, a), (None, MUTED));
+    }
+
+    /// The narrowest window with the panels hidden, and with them: the two
+    /// toggles are there, nothing runs into anything.
+    #[test]
+    fn the_toggles_are_there_in_the_narrowest_window() {
+        for lang in framecut_core::i18n::Lang::ALL {
+            framecut_core::i18n::scoped(lang, || {
+                for length in [60, 5000] {
+                    let mut s = Screen::new(vec2(1600.0, 900.0), with_panels());
+                    s.open_video_of(length);
+                    s.draw();
+                    let m = s.app.minimums();
+                    println!(
+                        "{lang:?} {length} s: middle {}, window {}, export panel from {}, \
+                         both from {}",
+                        m.center_w,
+                        m.full.x,
+                        m.right_from(),
+                        m.both_from()
+                    );
+                    for width in [m.full.x, m.right_from(), m.both_from()] {
+                        s.resize(vec2(width.ceil(), 900.0));
+                        s.draw();
+                        let shown = toggles(&s);
+                        let (parts, _) = row(&s);
+                        assert!(shown.iter().all(|r| parts.iter().any(|p| p.1 == *r)));
+                        for pair in parts.windows(2) {
+                            assert!(
+                                pair[1].1.left() >= pair[0].1.right() - 0.5,
+                                "{lang:?} {length} s {width}: {pair:?}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// The middle of Play, on the row's middle line.
+    fn play(s: &Screen) -> f32 {
+        let hint = s.app.hint(t("view.play_pause"), Action::PlayPause);
+        let by_name = s.all(egui::Role::Button, &hint);
+        let of = |p: &&(String, Rect)| (p.1.width() - 2.0 * PLAY_R).abs() < 0.1;
+        match by_name[..] {
+            [one] => one.rect.center().x,
+            _ => row(s).0.iter().find(of).expect("Play").1.center().x,
+        }
+    }
+
+    /// The row alone from 900 to 1700 wide (and narrower, to the least): the
+    /// slider is there; nothing runs into anything or out of the row; Play is
+    /// under the picture's middle, and the cut moves nothing.
+    #[test]
+    fn play_is_in_the_middle_and_the_slider_seen_from_900_to_1700() {
+        for lang in framecut_core::i18n::Lang::ALL {
+            framecut_core::i18n::scoped(lang, || {
+                for length in [60, 700, 5000] {
+                    let mut s = Screen::new(vec2(1100.0, 900.0), Config::default());
+                    s.app.config.show_panels = false;
+                    s.open_video_of(length);
+                    let (mut some, mut middle, mut full) = (None, None, None);
+                    s.draw();
+                    // The narrowest the middle may be, its margins off.
+                    let least = s.app.minimums().center_w - 2.0 * theme::PAD;
+                    let least = (least / 5.0).ceil() as i32 * 5;
+                    for width in (least..=1700).step_by(5) {
+                        s.resize(vec2(width as f32 + 2.0 * theme::PAD, 900.0));
+                        s.draw();
+                        let about = format!("{lang:?} {length} s {width}");
+                        let (parts, slider) = row(&s);
+                        for pair in parts.windows(2) {
+                            assert!(
+                                pair[1].1.left() >= pair[0].1.right() - 0.5,
+                                "{about}: {pair:?}"
+                            );
+                        }
+                        let (from, to) = (theme::PAD, theme::PAD + width as f32);
+                        let ends = [parts[0].1.left(), parts.last().unwrap().1.right()];
+                        assert!(
+                            ends[0] >= from - 0.5 && ends[1] <= to + 0.5,
+                            "{about}: {ends:?}"
+                        );
+                        let off = play(&s) - (from + to) / 2.0;
+                        if off.abs() < 1.0 {
+                            middle.get_or_insert(width);
+                        } else {
+                            assert!(off < 0.0 && middle.is_none(), "{about}: {off}");
+                        }
+                        let Some(slider) = slider else {
+                            assert!(width < 900 && some.is_none(), "{about}: no slider");
+                            continue;
+                        };
+                        some.get_or_insert(width);
+                        assert!(slider.width() >= SLIDER_MIN_W - 0.5, "{about}: {slider}");
+                        let whole = SPEED_FULL_W - SPEED_FOLDED_W - widgets::SPEED_GAP;
+                        if slider.width() < whole - 0.5 {
+                            full = None;
+                        } else if full.is_none() {
+                            full = Some(width);
+                        }
+                        if width == 1150 {
+                            assert!(off.abs() < 1.0, "{about}: {off}");
+                        }
+                        toggles(&s);
+                        // Another cut: only its own text changes.
+                        let still = |s: &Screen| {
+                            let mut parts = row(s).0;
+                            let last = parts.pop().unwrap();
+                            (parts, last.1.right())
+                        };
+                        let whole_cut = s.app.doc.as_ref().unwrap().sel;
+                        let before = still(&s);
+                        for cut in [(0.0, 0.0), (0.0, 5.1), (0.0, f64::from(length) / 3.0)] {
+                            s.app.doc.as_mut().unwrap().sel = cut;
+                            s.pass(Vec::new());
+                            let now = still(&s);
+                            assert_eq!(now.0, before.0, "{about}: {cut:?}");
+                            level(now.1, before.1, &about);
+                        }
+                        s.app.doc.as_mut().unwrap().sel = whole_cut;
+                    }
+                    println!(
+                        "{lang:?} {length} s: slider from {some:?}, Play in the middle \
+                         from {middle:?}, always whole from {full:?}"
+                    );
+                }
+            });
+        }
+    }
+
+    /// The room kept for «Выбрано …» is what the whole file needs, no more
+    /// than a letter or two over it.
+    #[test]
+    fn no_more_is_kept_for_the_selection_than_the_whole_file_takes() {
+        for length in [7, 60, 700, 5000] {
+            let mut s = Screen::new(vec2(1920.0, 1008.0), Config::default());
+            s.open_video_of(length);
+            let doc = s.app.doc.as_ref().unwrap();
+            let (duration, frame) = (
+                doc.media.info.duration,
+                doc.media.info.video.frame_duration(),
+            );
+            let ctx = s.context();
+            let mut seen = [0.0; 3];
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let [full, bare] = chosen_widths(ui, duration, frame);
+                let font = theme::font(theme::SIZE_BODY);
+                let whole = widgets::tabular_width(ui, &chosen_text(duration, true), font);
+                seen = [full, bare, whole];
+            });
+            let [full, bare, whole] = seen;
+            println!("{length} s: {full} kept, {whole} needed, {bare} without the frames");
+            assert!(full >= whole && full - whole < 10.0, "{length}: {seen:?}");
+        }
+    }
+
+    /// A maximized window on a 1920×1080 screen at 100 %, both panels open:
+    /// the slider, and Play under the picture's middle, for a short clip and
+    /// for one with hours.
+    #[test]
+    fn both_panels_the_slider_and_play_in_the_middle_fit_a_1920_window() {
+        for lang in framecut_core::i18n::Lang::ALL {
+            framecut_core::i18n::scoped(lang, || {
+                for length in [60, 700, 5000] {
+                    let mut s = Screen::new(vec2(1920.0, 1008.0), with_panels());
+                    s.open_video_of(length);
+                    for zoom in ZOOMS {
+                        maximized(&mut s, zoom);
+                        let (parts, slider) = row(&s);
+                        let about = format!("{lang:?} {length} s {zoom} %");
+                        let (a, b) = (picture(&s), play(&s));
+                        println!(
+                            "{about}: slider {:?}, Play off by {}",
+                            slider.map(|r| r.width()),
+                            b - a.center().x
+                        );
+                        for pair in parts.windows(2) {
+                            assert!(
+                                pair[1].1.left() >= pair[0].1.right() - 0.5,
+                                "{about}: {pair:?}"
+                            );
+                        }
+                        // Windows at 125 % leaves room for it too.
+                        if zoom <= 125 {
+                            assert!(slider.is_some(), "{about}");
+                        }
+                        if zoom <= 100 {
+                            assert_eq!(blocks(&s).len(), 2, "{about}");
+                            level(b, a.center().x, &about);
+                        }
+                    }
+                }
+            });
+        }
     }
 
     /// The window with an open file and what of the timeline is drawn.

@@ -52,14 +52,22 @@ impl Default for Content {
 }
 
 impl Minimums {
+    /// What a window needs beside the panels shown on its left and right:
+    /// the middle, and the gaps and edges of the panels, which take the
+    /// place of its margin on their side.
+    pub fn beside(&self, left: bool, right: bool) -> f32 {
+        let panels = f32::from(u8::from(left) + u8::from(right));
+        self.center_w + panels * (theme::PANEL_EDGE + theme::PANEL_GAP - PAD)
+    }
+
     /// Window width from which the export panel fits next to the middle.
     pub fn right_from(&self) -> f32 {
-        self.center_w + self.right_w
+        self.beside(false, true) + self.right_w
     }
 
     /// Window width from which both side panels fit.
     pub fn both_from(&self) -> f32 {
-        self.right_from() + self.left_w
+        self.beside(true, true) + self.left_w + self.right_w
     }
 
     /// Which side panels fit a window `width` wide, (left, right): the left
@@ -132,8 +140,8 @@ impl Minimums {
         ];
         let left_w = (max(&left_inner) + 2.0 * PAD_SIDE).ceil();
 
-        // Right: the widest row inside a card, the card's sides, the scroll
-        // bar's column and the panel's margins. The switches are the widest.
+        // Right: the widest row inside a card, the card's sides and the panel's
+        // margins, the scroll bar in the right one. The switches are the widest.
         // The mode switch of each format: MP4, WebM and GIF name their modes apart.
         let mode_tabs = i18n::scoped(lang, || {
             [
@@ -176,37 +184,47 @@ impl Minimums {
             // A track: its name, a slider of at least 60 and the value.
             80.0 + 8.0 + 60.0 + 36.0,
         ];
-        let right_w =
-            (max(&right_rows) + widgets::SECTION_SIDES + theme::SCROLL_COLUMN + 2.0 * PAD_SIDE)
-                .ceil();
+        let right_w = (max(&right_rows) + widgets::SECTION_SIDES + 2.0 * PAD_SIDE).ceil();
 
-        // Middle: the time, the buttons, the speed switch folded to one
-        // button and «Выбрано …»; «/ total» and the checkboxes go when they
-        // do not fit.
+        // Middle: the time, the buttons, the two toggles, the speed folded to
+        // its field and «Выбрано …», their gaps at the least; «/ total» goes
+        // when it does not fit.
         let transport = m.tabular(time, theme::light(theme::SIZE_TIMECODE))
-            + 24.0
+            + view::TIGHT_GAP
             + BUTTONS_W
-            + view::SPEED_MIN_GAP
+            + view::TOGGLE_GAP
+            + view::TOGGLES_W
+            + view::TOGGLE_GAP
             + view::SPEED_FOLDED_W
-            + view::SPEED_TO_CHOSEN
+            + view::TIGHT_GAP
             + m.tabular(&selected, theme::font(theme::SIZE_BODY));
         let center_w = (transport + 2.0 * PAD).max(theme::CENTER_MIN_W).ceil();
 
-        // The bottom bar: the size with its dot, «D:\…» with its arrow.
-        let size_w = 16.0
+        // The bottom bar: the size with its dot, «D:\…» with its arrow (or
+        // «Папка…», «6 папок», which do not get shorter).
+        let big_gb = i18n::scoped(lang, || {
+            format!("≈ {}", tr!("unit.gb", value = i18n::decimal(99.9, 1)))
+        });
+        let size_w = view::DOT_W
             + [
                 big_size.as_str(),
+                big_gb.as_str(),
                 tl("size.wont_fit"),
                 tl("size.empty"),
                 tl("size.past_end"),
             ]
             .iter()
-            .map(|t| m.tabular(t, theme::semibold(theme::SIZE_BODY)))
+            .map(|t| m.tabular(t, theme::semibold(view::BAR_SIZE)))
             .fold(0.0, f32::max);
-        let folder_w = m.plain("D:\\…", theme::font(theme::SIZE_BODY)) + 20.0;
+        let many = i18n::scoped(lang, || super::folders(6));
+        let folder_w = ["D:\\…", tl("folders.folder"), many.as_str()]
+            .iter()
+            .map(|t| m.plain(t, theme::font(theme::SIZE_BODY)))
+            .fold(0.0, f32::max)
+            + 20.0;
         let bar_w =
             (2.0 * PAD + mode_tabs + 28.0 + size_w + 16.0 + folder_w + 12.0 + EXPORT_W).ceil();
-        // The row over the picture: «Открыть…», the file, the gear, the panels.
+        // The row over the picture: «Открыть…», the file, «i», the gear, the panels.
         let top_w = 2.0 * PAD
             + m.plain(tl("view.open"), theme::font(theme::SIZE_BODY))
             + 16.0
@@ -218,10 +236,8 @@ impl Minimums {
                 },
                 theme::font(theme::SIZE_BODY),
             )
-            + 16.0
-            + 28.0
-            + 16.0
-            + 28.0;
+            + view::TOP_ICON_GAP
+            + view::TOP_ICONS_W;
 
         // Heights: the row, the picture, the editor at its least, the bar.
         let look = |compact, fragments| timeline::Look {

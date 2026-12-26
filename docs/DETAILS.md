@@ -230,7 +230,7 @@ question, unblock the zip before unpacking (file properties → "Unblock", or
 administrator rights are needed. Check the file against `checksums.txt`:
 
 ```powershell
-Get-FileHash .\FrameCut-0.6.5.zip -Algorithm SHA256
+Get-FileHash .\FrameCut-0.6.6.zip -Algorithm SHA256
 ```
 
 ### Installing with a script (for development)
@@ -325,9 +325,14 @@ the list.
 ### Panel sizes
 
 While the ends of the cut are dragged, nothing else moves: "Selected 43.9 s
-(2633 frames)" has the room of the longest cut of the file (in a narrow window
-the number of frames goes first), and the notes under the settings keep the
-height of the longest one possible.
+(2633 frames)" has the room of the longest cut of the file, and the notes under
+the settings keep the height of the longest one possible.
+
+Play stands under the middle of the picture. When the row gets short of room,
+it gives way in this order: the gaps shrink, the speed slider gets shorter, the
+number of frames goes, the player's buttons move left just as far as needed,
+the length of the file goes, and at last the slider folds into its field. "Loop"
+and "Keyframes" are always there, as icons: colored when on, named on hover.
 
 A card of the "Export" panel folds by its title. Folded, it says what is chosen
 in it on the right of the title: the format; the mode and codec; the
@@ -335,7 +340,8 @@ resolution, frame rate and bitrate; the size limit; how the sound is mixed and
 how many tracks are on; the expected size and the folder. A sign before it
 means a warning, which is said on hover.
 
-Panel borders are dragged with the mouse; a double click returns the default.
+The side panels are dragged by the gap beside them, the timeline by the line
+over it; a double click returns the default.
 The left panel (files and fragments), the "Export" panel and the timeline
 keep the sizes you set; the least sizes come from the width of their content
 in the program's font. In a narrow window the side panels shrink, then hide
@@ -592,9 +598,10 @@ A mono track (usually the microphone) goes to both channels at full volume.
   `2218f` (a frame number).
 - **Speed**: a slider of fixed steps (0.1×, 0.25×, 0.5×, 1×, 1.5×, 2×, 4×,
   10×, evenly apart) and a field for any speed from 0.1× to 10×. Up to 4× the
-  sound keeps its pitch (`atempo`); above 4× playback is silent. J and L go a
-  step of the scale at a time. When decoding falls behind, frames are skipped
-  so the picture stays with the clock.
+  sound keeps its pitch (`atempo`); above 4× playback is silent: a
+  crossed loudspeaker stands in the field. J and L go a step of the scale at a
+  time. When decoding falls behind, frames are skipped so the picture stays with
+  the clock.
 - **Preview quality** (Settings → General → Performance): Auto (default; as
   large as the preview, a step down to 720p or 480p while frames come late),
   High, Medium (720p, bicubic) or Low (480p). The export is not affected.
@@ -618,10 +625,11 @@ A mono track (usually the microphone) goes to both channels at full volume.
 Settings → Appearance → "Accent color": 24 colors, or any other with "Custom
 color" (a square of shades, a bar of hues, or a code such as `#e9b44c`). It
 colors the frame of the selection, its handles outside, its part of the strip
-over the ruler, the plate with its length and the number of the fragment, at
-once. A color too dark to be seen on the window is shown lighter, in the same
-hue; the settings file (`accent` in `config.toml`) keeps the one that was
-chosen. Warnings, "fits" and the marks of clipping keep their own colors.
+over the ruler, the plate with its length, the number of the fragment, and the
+"Loop" and "Keyframes" icons when they are on, at once. A color too dark to be
+seen on the window is shown lighter, in the same hue; the settings file
+(`accent` in `config.toml`) keeps the one that was chosen. Warnings, "fits" and
+the marks of clipping keep their own colors.
 
 ### Settings window
 
@@ -660,7 +668,7 @@ Defaults:
 | Ctrl+← / Ctrl+→ | Previous / next file in the folder |
 | I / O | Selection start / end at the playhead |
 | Home / End | To the selection start / end |
-| L | Loop |
+| Shift+L | Loop |
 | Ctrl+E | Export |
 | Ctrl+O | Open a file |
 | Ctrl+, | Settings |
@@ -766,7 +774,7 @@ this workflow may write (`contents: write`), with the token GitHub gives the
 run; no secrets are stored. To release:
 
 ```powershell
-git tag v0.6.5
+git tag v0.6.6
 git push --tags
 ```
 

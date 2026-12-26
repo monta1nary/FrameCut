@@ -133,6 +133,9 @@ pub const FIELD_EDGE: Color32 = SELECTED;
 pub const FIELD_FOCUS: Color32 = FOCUS;
 /// Height of fields and buttons in the export panel.
 pub const FIELD_H: f32 = 34.0;
+/// Every control one works with is as high as a field: buttons, switches,
+/// lists, the speed. Only Play and the icons on squares of 32 are not.
+pub const CONTROL_H: f32 = FIELD_H;
 /// The key that reaches a field («Ctrl+F»), on its right while it is empty.
 pub const KEY_HINT: Color32 = DIM;
 /// Under a progress bar.
@@ -177,7 +180,7 @@ pub fn hover(c: Color32) -> Color32 {
 
 // --- The accent: the frame of the cut, its handles outside, its part of the
 // strip over the ruler, the plate with its length, the number of the selected
-// fragment. Chosen in the settings; kept in egui's memory, so a change is seen
+// fragment, the icons of «Цикл» and «Ключевые кадры» when on. Chosen in the settings; kept in egui's memory, so a change is seen
 // with the next frame.
 
 pub const fn rgb(c: Rgb) -> Color32 {
@@ -231,7 +234,8 @@ pub fn set_accent(ctx: &egui::Context, chosen: Rgb) {
     }
 }
 
-/// The one accent: the cut's edges and the selected fragment, nothing else.
+/// The one accent: the cut's edges, the selected fragment, and «Цикл» and
+/// «Ключевые кадры» when on; nothing else.
 pub fn acc(ctx: &egui::Context) -> Color32 {
     ctx.data(|d| d.get_temp::<(Rgb, Color32)>(acc_id()))
         .map_or(ACC_DEFAULT, |(_, shown)| shown)
@@ -308,7 +312,7 @@ pub fn contrast(fg: Color32, bg: Color32) -> f32 {
 pub const R_BUTTON: u8 = 6;
 /// Tracks, the thumbnail strip, selected rows, the limit switch.
 pub const R: u8 = 6;
-/// The preview card.
+/// The preview card and the side panels.
 pub const R_CARD: u8 = 8;
 /// Checkboxes.
 pub const R_CHECK: u8 = 3;
@@ -323,6 +327,11 @@ pub const R_CUT: u8 = 8;
 pub const PAD: f32 = 24.0;
 /// Inside side panels.
 pub const PAD_SIDE: f32 = 20.0;
+/// The side panels are rounded blocks: this far from the window's left, right
+/// and bottom edges...
+pub const PANEL_EDGE: f32 = 8.0;
+/// ...and this far from the middle, the same on both sides.
+pub const PANEL_GAP: f32 = 8.0;
 /// In the compact window.
 pub const PAD_MINI: f32 = 16.0;
 /// Between tracks.
@@ -706,11 +715,14 @@ pub fn mask_corners(painter: &egui::Painter, rect: Rect, r: f32, bg: Color32) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// The program's fonts outside a window, for measuring in tests.
-#[cfg(test)]
-pub fn test_fonts() -> egui::epaint::text::Fonts {
+/// The program's fonts outside a window, for measuring what a window will
+/// hold before there is one.
+pub fn measuring_fonts() -> egui::epaint::text::Fonts {
     egui::epaint::text::Fonts::new(Default::default(), fonts())
 }
+
+#[cfg(test)]
+pub use measuring_fonts as test_fonts;
 
 #[cfg(test)]
 mod tests {

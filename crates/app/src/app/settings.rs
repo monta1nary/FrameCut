@@ -46,11 +46,13 @@ const ROW_GRID: f32 = 4.0;
 const TEXT_GAP: f32 = 16.0;
 /// The text keeps at least this much: a wider control gets narrower.
 const TEXT_MIN_W: f32 = 180.0;
+/// From the text to a control that goes under it for want of room.
+const UNDER_GAP: f32 = 8.0;
 /// «Сбросить»'s slot left of every control, and from the slot to the control.
 pub(super) const RESET_SLOT_W: f32 = 72.0;
 const RESET_GAP: f32 = 12.0;
 /// Controls of the window: segmented switches, fields, chips, buttons.
-const CONTROL_H: f32 = theme::FIELD_H;
+const CONTROL_H: f32 = theme::CONTROL_H;
 /// A row that only matters with the one above: moved in, a line on its left.
 const NEST_INDENT: f32 = 16.0;
 /// A drop-down list in a row.
@@ -80,6 +82,12 @@ fn control_room(width: f32, wanted: f32) -> f32 {
     wanted
         .min(width - RESET_SLOT_W - RESET_GAP - TEXT_GAP - TEXT_MIN_W)
         .max(0.0)
+}
+
+/// Whether a control that wants `wanted` goes under the text of a row `width`
+/// wide: beside it, it would be squeezed and its labels cut.
+fn goes_under(width: f32, wanted: f32) -> bool {
+    control_room(width, wanted) + 0.5 < wanted
 }
 
 /// Width of the row's text: what the control, the slot and the gaps leave.
@@ -187,6 +195,9 @@ pub(super) struct Row {
     /// What is chosen now, against the rows' right edge: for a row whose
     /// control is under it.
     pub value: Option<fn(&Config) -> String>,
+    /// How wide its control is in the room given to it, when only the window
+    /// knows; without it a control with no room goes under the text.
+    pub measure: Option<fn(&Ui, f32) -> f32>,
 }
 
 /// How a setting is changed.
@@ -326,6 +337,7 @@ fn toggle(
         when: None,
         beta: false,
         value: None,
+        measure: None,
     }
 }
 
@@ -354,6 +366,7 @@ fn choice(
         when: None,
         beta: false,
         value: None,
+        measure: None,
     }
 }
 
@@ -376,6 +389,7 @@ fn custom(
         when: None,
         beta: false,
         value: None,
+        measure: None,
     }
 }
 
@@ -387,6 +401,12 @@ impl Row {
 
     fn extra(mut self, extra: fn(&mut App, &mut Ui, f32)) -> Self {
         self.extra = Some(extra);
+        self
+    }
+
+    /// A control the window draws as wide as `measure` says for the room it is given.
+    fn measured(mut self, measure: fn(&Ui, f32) -> f32) -> Self {
+        self.measure = Some(measure);
         self
     }
 
@@ -477,7 +497,8 @@ pub(super) fn rows() -> Vec<Row> {
             App::language_control,
             0.0,
             None,
-        ),
+        )
+        .measured(|ui, _| widgets::tabs_width(ui, &language_tabs())),
         toggle(
             General,
             "set.open_last",
@@ -624,6 +645,7 @@ pub(super) fn rows() -> Vec<Row> {
             when: None,
             beta: false,
             value: None,
+            measure: None,
         },
         custom(
             Export,
@@ -901,6 +923,7 @@ pub(super) fn rows() -> Vec<Row> {
         when: None,
         beta: false,
         value: None,
+        measure: None,
     }));
     rows.extend([
         // Appearance.
@@ -984,6 +1007,7 @@ pub(super) fn rows() -> Vec<Row> {
             when: None,
             beta: false,
             value: Some(accent_name),
+            measure: None,
         },
         custom(
             Appearance,
@@ -1016,6 +1040,7 @@ pub(super) fn rows() -> Vec<Row> {
             when: None,
             beta: false,
             value: None,
+            measure: None,
         },
         toggle(
             About,
@@ -1038,7 +1063,8 @@ pub(super) fn rows() -> Vec<Row> {
             App::report_control,
             0.0,
             None,
-        ),
+        )
+        .measured(report_width),
         custom(
             About,
             "about.onboarding",
@@ -1398,8 +1424,11 @@ impl App {
         theme::hline(p, x, rows_top + 0.5, theme::LINE);
     }
 
-    /// How wide a row's control would like to be.
-    fn control_width(&self, ui: &Ui, row: &Row) -> f32 {
+    /// How wide a row's control would like to be in a row `width` wide.
+    fn control_width(&self, ui: &Ui, row: &Row, width: f32) -> f32 {
+        if let Some(measure) = row.measure {
+            return measure(ui, control_room(width, f32::INFINITY));
+        }
         match &row.control {
             Control::Toggle { .. } => 40.0,
             Control::Choice { list: true, .. } => LIST_W,
@@ -1421,6 +1450,8 @@ impl App {
     /// against the rows' right edge, centred on the row; «Сбросить» in its
     /// slot left of the control, on the control's middle line, when the
     /// setting differs from its default; notes under the description.
+    /// A control that does not fit beside the text goes under it, «Сбросить»
+    /// then on the line of the name.
     /// A thin line above all but the first. A row that depends on the one
     /// above is moved in, with a line on its left.
     fn setting_row(&mut self, ui: &mut Ui, row: &Row, width: f32, first: bool) {
@@ -1434,10 +1465,16 @@ impl App {
         let text_left = left + indent;
         let block = matches!(row.control, Control::Block { .. });
         let changed = row.resettable() && !row.is_default(&self.config);
-        let wanted = self.control_width(ui, row);
+        let wanted = self.control_width(ui, row, width);
         // A control with no width of its own (0) takes what it needs, up to half the row.
+        let sized = matches!(row.control, Control::Choice { .. } | Control::Custom { .. });
+        let under = sized && row.measure.is_none() && goes_under(width - indent, wanted);
         let control_w = if block {
             0.0
+        } else if under {
+            wanted.min(width - indent)
+        } else if row.measure.is_some() {
+            wanted
         } else if wanted > 0.0 {
             control_room(width, wanted)
         } else {
@@ -1448,7 +1485,11 @@ impl App {
             p.layout_no_wrap(value(&self.config), font, MUTED)
         });
         let value_w = value.as_ref().map_or(0.0, |g| g.size().x);
-        let text_w = text_room(width, control_w + value_w, indent);
+        let text_w = if under {
+            width - indent - RESET_GAP - RESET_SLOT_W
+        } else {
+            text_room(width, control_w + value_w, indent)
+        };
         let mark = row.beta.then(|| {
             let font = theme::semibold(theme::SIZE_BADGE);
             p.layout_no_wrap(t("set.beta").to_string(), font, MUTED)
@@ -1471,10 +1512,16 @@ impl App {
         let text_h = name_g.size().y + desc_g.as_ref().map_or(0.0, |g| 3.0 + g.size().y);
         let base_h = on_grid((text_h + 2.0 * ROW_PAD).max(ROW_H));
         // The control: against the right edge, in the middle of the row.
-        let right = Rect::from_min_max(
-            pos2(left + width - control_w, top + ROW_PAD),
-            pos2(left + width, top + base_h - ROW_PAD),
-        );
+        // Or under the text, from the text's left edge.
+        let right = if under {
+            let min = pos2(text_left, top + ROW_PAD + text_h + UNDER_GAP);
+            Rect::from_min_size(min, vec2(control_w, CONTROL_H))
+        } else {
+            Rect::from_min_max(
+                pos2(left + width - control_w, top + ROW_PAD),
+                pos2(left + width, top + base_h - ROW_PAD),
+            )
+        };
         let mut c = ui.new_child(
             UiBuilder::new()
                 .max_rect(right)
@@ -1493,7 +1540,15 @@ impl App {
         };
         let mut h = on_grid(base_h.max(control.bottom() - top + ROW_PAD));
         // «Сбросить»: its slot is kept whether it shows or not.
-        let slot = reset_slot(control);
+        let slot = if under {
+            let name = pos2(
+                left + width - RESET_SLOT_W / 2.0,
+                top + ROW_PAD + name_g.size().y / 2.0,
+            );
+            Rect::from_center_size(name, vec2(RESET_SLOT_W, CONTROL_H))
+        } else {
+            reset_slot(control)
+        };
         let mut reset = false;
         if changed {
             let mut s = ui.new_child(
@@ -1506,7 +1561,9 @@ impl App {
                 .clicked();
         }
         // The text: in the middle of the row, or level with a tall control's first line.
-        let text_top = if h > base_h {
+        let text_top = if under {
+            top + ROW_PAD
+        } else if h > base_h {
             (control.top() + (CONTROL_H - name_g.size().y) / 2.0).max(top + ROW_PAD)
         } else {
             top + (base_h - text_h) / 2.0
@@ -1524,7 +1581,11 @@ impl App {
         if let Some(g) = desc_g {
             p.galley(pos2(text_left, text_top + name_h + 3.0), g, theme::DESC);
         }
-        let mut bottom = text_top + text_h;
+        let mut bottom = if under {
+            control.bottom()
+        } else {
+            text_top + text_h
+        };
         let below = |app: &mut App,
                      ui: &mut Ui,
                      at: f32,
@@ -1769,10 +1830,7 @@ impl App {
     // (right to left) or, for notes, the room under its description.
 
     fn language_control(&mut self, ui: &mut Ui) {
-        let tabs: Vec<widgets::Tab> = Lang::ALL
-            .iter()
-            .map(|l| widgets::Tab::new(l.native_name(), ""))
-            .collect();
+        let tabs = language_tabs();
         let mut k = index_of(&Lang::ALL, &i18n::current());
         let width = widgets::tabs_width(ui, &tabs).min(ui.max_rect().width());
         if widgets::segmented(ui, &mut k, &tabs, Some(width), CONTROL_H).changed() {
@@ -2412,19 +2470,33 @@ impl App {
         );
     }
 
-    /// «Скопировать отчёт» and «Открыть папку журналов».
+    /// «Скопировать отчёт» and «Открыть папку журналов»: side by side, or
+    /// one under the other, as wide, where there is no room for both.
     fn report_control(&mut self, ui: &mut Ui) {
-        if widgets::secondary_button(ui, t("report.copy"))
-            .on_hover_text(t("report.copy_hint"))
-            .clicked()
-        {
+        let [copy_w, logs_w] = report_buttons(ui);
+        let width = ui.max_rect().width();
+        let beside = copy_w + CHIP_GAP + logs_w <= width + 0.5;
+        let (size, layout) = if beside {
+            (None, Layout::right_to_left(Align::Center))
+        } else {
+            // It starts level with the row's name and grows down.
+            let size = vec2(copy_w.max(logs_w), CONTROL_H);
+            (Some(size), Layout::top_down(Align::Max))
+        };
+        let (copy, logs) = ui
+            .allocate_ui_with_layout(vec2(width, CONTROL_H), layout, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::splat(CHIP_GAP);
+                (
+                    widgets::secondary_button_sized(ui, t("report.copy"), size),
+                    widgets::secondary_button_sized(ui, t("report.open_logs"), size),
+                )
+            })
+            .inner;
+        if copy.on_hover_text(t("report.copy_hint")).clicked() {
             ui.ctx().copy_text(crate::crash::report_text(None));
             self.notice = Some((t("report.copied").into(), true, Instant::now()));
         }
-        if widgets::secondary_button(ui, t("report.open_logs"))
-            .on_hover_text(t("report.open_logs_hint"))
-            .clicked()
-        {
+        if logs.on_hover_text(t("report.open_logs_hint")).clicked() {
             crate::crash::open_logs();
         }
     }
@@ -2489,6 +2561,23 @@ impl App {
     }
 }
 
+fn language_tabs() -> Vec<widgets::Tab<'static>> {
+    let names = Lang::ALL.iter().map(|l| l.native_name());
+    names.map(|name| widgets::Tab::new(name, "")).collect()
+}
+
+/// Widths of «Скопировать отчёт» and «Открыть папку журналов».
+fn report_buttons(ui: &Ui) -> [f32; 2] {
+    [t("report.copy"), t("report.open_logs")].map(|label| widgets::secondary_width(ui, label))
+}
+
+/// What the two take in `room`: both side by side, or the wider one alone.
+fn report_width(ui: &Ui, room: f32) -> f32 {
+    let [copy, logs] = report_buttons(ui);
+    let both = copy + CHIP_GAP + logs;
+    if both <= room { both } else { copy.max(logs) }
+}
+
 /// Room kept in a chip's field for its cross.
 const CHIP_CROSS: f32 = 20.0;
 
@@ -2538,6 +2627,7 @@ fn chip_cross(ui: &mut Ui, chip: Rect, enabled: bool, hint: &str) -> bool {
         MUTED.gamma_multiply(0.45)
     };
     icons::paint(p, Icon::Close, rect.center(), 12.0, color);
+    widgets::focus_ring(ui, &resp, rect, theme::R_INNER);
     enabled && resp.clicked()
 }
 
@@ -2826,7 +2916,8 @@ mod tests {
         assert_eq!(swatches_per_line(443.0), 11);
         assert_eq!(swatches_per_line(2000.0), 12);
         assert_eq!(swatches_per_line(10.0), 1);
-        // Narrower than the smallest window: still all of them in the row.
+        // Narrower than the smallest window: still all of them in the row; the
+        // button of «Свой цвет» is under its text there.
         let mut s = appearance(vec2(560.0, 1200.0));
         s.draw();
         let all = swatches(&s);
@@ -2838,7 +2929,8 @@ mod tests {
         }
         let button = s.one(egui::Role::Button, t("set.accent_pick")).rect;
         assert!(all[23].bottom() < button.top());
-        assert!(all[line - 1].right() <= button.right());
+        let (_, name, _) = s.texts.iter().find(|x| x.0 == t("color.amber")).unwrap();
+        assert!(all[line - 1].right() <= name.right() + 0.5);
     }
 
     #[test]

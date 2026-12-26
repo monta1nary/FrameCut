@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use eframe::egui::epaint::text::FontsView;
 use eframe::egui::{self, Align, Layout, Margin, vec2};
 use framecut_core::i18n::t;
 use framecut_core::{applog, process, report};
@@ -112,9 +113,11 @@ pub const CRASH_FLAG: &str = "--crash-report";
 /// «Произошла ошибка»: the window of `--crash-report <file>`.
 pub fn show(report: PathBuf) -> eframe::Result {
     let text = std::fs::read_to_string(&report).unwrap_or_default();
+    let mut fonts = theme::measuring_fonts();
+    let width = window_width(button_widths(&mut fonts.with_pixels_per_point(1.0)));
     let viewport = egui::ViewportBuilder::default()
         .with_title(crate::APP_NAME)
-        .with_inner_size([500.0, 250.0])
+        .with_inner_size([width, WINDOW_H])
         .with_resizable(false)
         .with_minimize_button(false)
         .with_maximize_button(false);
@@ -145,9 +148,47 @@ struct CrashWindow {
     copied: bool,
 }
 
+/// The window of a crash: its margin, the room between its buttons, its
+/// height and the least width (the buttons may need more).
+const WINDOW_PAD: f32 = 24.0;
+const BUTTON_GAP: f32 = 10.0;
+const WINDOW_H: f32 = 250.0;
+const WINDOW_MIN_W: f32 = 500.0;
+
+/// «Скопировать отчёт», «Открыть папку журналов» and «Закрыть», each as wide
+/// as its label needs.
+fn button_widths(fonts: &mut FontsView<'_>) -> [f32; 3] {
+    let mut width = |label: &str, size: f32, sides: f32| {
+        let font = theme::semibold(size);
+        let galley = fonts.layout_no_wrap(label.to_string(), font, TEXT);
+        (galley.size().x + sides).ceil()
+    };
+    [
+        width(t("report.copy"), theme::SIZE_BUTTON, 40.0),
+        width(t("report.open_logs"), theme::SIZE_BODY, 32.0),
+        width(t("crash.close"), theme::SIZE_BODY, 32.0),
+    ]
+}
+
+/// Wide enough for the three buttons in one row.
+fn window_width(buttons: [f32; 3]) -> f32 {
+    let row = buttons.iter().sum::<f32>() + 2.0 * BUTTON_GAP;
+    (row + 2.0 * WINDOW_PAD).ceil().max(WINDOW_MIN_W)
+}
+
 impl eframe::App for CrashWindow {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let frame = egui::Frame::new().fill(BG).inner_margin(Margin::same(24));
+        self.draw(ui);
+    }
+}
+
+impl CrashWindow {
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let [copy_w, logs_w, close_w] = ui.fonts_mut(button_widths);
+        let size = |w: f32| vec2(w, widgets::BUTTON_H);
+        let frame = egui::Frame::new()
+            .fill(BG)
+            .inner_margin(Margin::same(WINDOW_PAD as i8));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             widgets::text(
@@ -158,12 +199,14 @@ impl eframe::App for CrashWindow {
             );
             widgets::text(ui, t("crash.body"), theme::font(theme::SIZE_BODY), MUTED);
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                // As high as the buttons, else they would hang under the margin.
+                let row = vec2(ui.available_width(), widgets::BUTTON_H);
+                ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = BUTTON_GAP;
                     let copy = widgets::primary_button(
                         ui,
                         t("report.copy"),
-                        vec2(180.0, 34.0),
+                        size(copy_w),
                         !self.text.is_empty(),
                     )
                     .on_hover_text(t("report.copy_hint"));
@@ -171,13 +214,15 @@ impl eframe::App for CrashWindow {
                         ui.ctx().copy_text(self.text.clone());
                         self.copied = true;
                     }
-                    if widgets::secondary_button(ui, t("report.open_logs"))
+                    let logs = t("report.open_logs");
+                    if widgets::secondary_button_sized(ui, logs, Some(size(logs_w)))
                         .on_hover_text(t("report.open_logs_hint"))
                         .clicked()
                     {
                         open_logs();
                     }
-                    if widgets::secondary_button(ui, t("crash.close")).clicked() {
+                    let close = t("crash.close");
+                    if widgets::secondary_button_sized(ui, close, Some(size(close_w))).clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
@@ -200,5 +245,76 @@ pub fn open_logs() {
     let _ = std::fs::create_dir_all(&dir);
     if let Err(e) = process::open_with_default_app(&dir) {
         applog::warn(format_args!("could not open {}: {e}", dir.display()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Rect, Shape};
+    use framecut_core::i18n::{self, Lang};
+
+    use super::*;
+
+    /// The three buttons in one row between the margins, their labels inside
+    /// them, the words above not cut, at each scale.
+    #[test]
+    fn the_window_is_as_wide_as_its_buttons_need() {
+        for (lang, scale) in Lang::ALL
+            .into_iter()
+            .flat_map(|l| [0.9, 1.0, 1.25].map(|s| (l, s)))
+        {
+            i18n::scoped(lang, || {
+                let about = format!("{lang:?} {scale}");
+                let mut fonts = theme::measuring_fonts();
+                let widths = button_widths(&mut fonts.with_pixels_per_point(1.0));
+                let size = vec2(window_width(widths), WINDOW_H);
+                let ctx = egui::Context::default();
+                theme::apply(&ctx);
+                let mut window = CrashWindow {
+                    text: "report".into(),
+                    copied: true,
+                };
+                let input = || {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    };
+                    let root = input.viewports.entry(egui::ViewportId::ROOT);
+                    root.or_default().native_pixels_per_point = Some(scale);
+                    input
+                };
+                let mut draw = || {
+                    let mut out = ctx.run_ui(input(), |ui| window.draw(ui));
+                    out.textures_delta.clear();
+                    out
+                };
+                draw();
+                let out = draw();
+                let place = Rect::from_min_size(egui::Pos2::ZERO, size).shrink(WINDOW_PAD - 1.0);
+                let (mut buttons, mut texts) = (Vec::new(), Vec::new());
+                for s in &out.shapes {
+                    match &s.shape {
+                        Shape::Rect(r) if (r.rect.height() - widgets::BUTTON_H).abs() < 1.0 => {
+                            buttons.push(r.rect);
+                        }
+                        Shape::Text(t) => texts.push(t.visual_bounding_rect()),
+                        _ => {}
+                    }
+                }
+                buttons.sort_by(|a, b| a.left().total_cmp(&b.left()));
+                assert_eq!(buttons.len(), 3, "{about}: {buttons:?}");
+                assert_eq!(texts.len(), 6, "{about}: {texts:?}");
+                for r in buttons.iter().chain(&texts) {
+                    assert!(place.contains_rect(*r), "{about}: {r} {place}");
+                }
+                for pair in buttons.windows(2) {
+                    assert!(pair[1].left() - pair[0].right() > 8.0, "{about}: {pair:?}");
+                }
+                for t in &texts {
+                    let on = buttons.iter().filter(|b| b.intersects(*t));
+                    assert!(on.clone().all(|b| b.contains_rect(*t)), "{about}: {t}");
+                }
+            });
+        }
     }
 }

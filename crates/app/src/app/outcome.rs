@@ -13,7 +13,7 @@ use crate::icons::{self, Icon};
 use crate::widgets::BUTTON_H;
 
 /// «Экспорт» at the bottom of the export panel.
-pub(super) const EXPORT_H: f32 = 44.0;
+pub(super) const EXPORT_H: f32 = BUTTON_H;
 /// The line about the file saved before, under the button.
 const LAST_H: f32 = 20.0;
 const GAP: f32 = 8.0;

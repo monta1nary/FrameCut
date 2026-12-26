@@ -173,6 +173,7 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str, color: Color32) ->
                 faded(ui, c),
             );
         }
+        focus_ring(ui, &resp, rect.expand2(vec2(3.0, 0.0)), theme::R_INNER);
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -209,6 +210,7 @@ pub fn radio(ui: &mut Ui, selected: bool, label: &str) -> Response {
             g,
             faded(ui, color),
         );
+        focus_ring(ui, &resp, rect.expand2(vec2(3.0, 0.0)), theme::R_INNER);
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -251,7 +253,7 @@ impl<'a> Tab<'a> {
 }
 
 /// Height of [`segmented_tabs`].
-pub const TABS_H: f32 = 36.0;
+pub const TABS_H: f32 = theme::CONTROL_H;
 /// The small caption under a cell's label.
 const CAPTION: f32 = theme::MIN_TEXT;
 const TABS_PAD: f32 = 4.0;
@@ -530,8 +532,9 @@ pub struct Splitter {
 const GRIP: f32 = 6.0;
 
 /// A 1 px line between two areas, lit on hover and more while dragged, with a
-/// 6 px grip. Add it after what it separates, so it is on top.
-pub fn splitter(ui: &mut Ui, id: egui::Id, at: Split) -> Splitter {
+/// 6 px grip. Add it after what it separates, so it is on top. Without
+/// `line` (a gap already parts them) it is seen only under the mouse.
+pub fn splitter(ui: &mut Ui, id: egui::Id, at: Split, line_shown: bool) -> Splitter {
     let (rect, line, cursor) = match at {
         Split::Vertical { x, y } => (
             Rect::from_x_y_ranges((x - GRIP / 2.0)..=(x + GRIP / 2.0), y),
@@ -550,8 +553,10 @@ pub fn splitter(ui: &mut Ui, id: egui::Id, at: Split) -> Splitter {
         theme::FOCUS
     } else if resp.hovered() {
         theme::EDGE_HOVER
-    } else {
+    } else if line_shown {
         theme::LINE
+    } else {
+        Color32::TRANSPARENT
     };
     ui.painter()
         .rect_filled(theme::snap(ui.ctx(), line), CornerRadius::ZERO, color);
@@ -699,8 +704,9 @@ pub fn volume(
     resp
 }
 
-/// Width of the speed field.
+/// Width of the speed field, and its distance from the slider.
 pub const SPEED_FIELD_W: f32 = 64.0;
+pub const SPEED_GAP: f32 = 8.0;
 
 /// The playback speed: a slider of the fixed steps of
 /// [`framecut_core::speed::SCALE`] (0,1× to 10×, evenly apart, the knob
@@ -709,8 +715,9 @@ pub const SPEED_FIELD_W: f32 = 64.0;
 /// knob between them); without `slider` the field alone. Double click on
 /// either: 1×. While the knob is dragged the speed shown follows it, and
 /// `changed()` comes once it is let go, so that playback is not started over
-/// at every step. Above 4× «звук выкл.» shows under the field. `reverse`: J
-/// plays backward at this speed, shown in the field («◀ 2×»).
+/// at every step. Above 4×, where playback is silent, a crossed loudspeaker
+/// stands in the field and «звук выкл.» is said on hover. `reverse`: J plays
+/// backward at this speed, shown in the field («−2×»).
 pub fn speed(
     ui: &mut Ui,
     speed: &mut f64,
@@ -725,7 +732,7 @@ pub fn speed(
     let mut changed = false;
     let mut resp = None;
     if slider {
-        let slider_w = (width - SPEED_FIELD_W - 8.0).max(40.0);
+        let slider_w = (width - SPEED_FIELD_W - SPEED_GAP).max(40.0);
         let (rect, r) = ui.allocate_exact_size(vec2(slider_w, height), Sense::click_and_drag());
         let line = Rect::from_min_max(
             pos2(rect.left() + 7.0, rect.center().y - 1.5),
@@ -787,11 +794,17 @@ pub fn speed(
         if r.hovered() && enabled {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
-        resp = Some(r.on_hover_text(format!("{label}\n{}", t("view.speed_hint"))));
+        let about = if sp::sounds_at(shown) {
+            label
+        } else {
+            format!("{label}: {}", t("speed.sound_off"))
+        };
+        resp = Some(r.on_hover_text(format!("{about}\n{}", t("view.speed_hint"))));
         if let Some(d) = ui.data(|d| d.get_temp::<f64>(dragging_id)) {
             // The field follows the knob while it moves.
             let mut v = d;
-            let field = value_field(
+            let at = ui.cursor().left_center();
+            value_field(
                 ui,
                 ("speed-field", 0),
                 &mut v,
@@ -800,11 +813,15 @@ pub fn speed(
                 |v| sp::label(*v),
                 sp::parse,
             );
-            sound_off_note(ui, field.rect, d);
+            if !sp::sounds_at(d) {
+                sound_off_mark(ui, at);
+            }
             return resp.expect("set above");
         }
     }
     let mut typed = *speed;
+    let silent = reverse.is_none() && !sp::sounds_at(typed);
+    let at = ui.cursor().left_center();
     let field = value_field(
         ui,
         ("speed-field", 0),
@@ -816,10 +833,17 @@ pub fn speed(
             None => sp::label(*v),
         },
         sp::parse,
-    )
-    .on_hover_text(t("view.speed_field_hint"));
-    if reverse.is_none() {
-        sound_off_note(ui, field.rect, typed);
+    );
+    let hint = t("view.speed_field_hint");
+    let field = field.on_hover_text(if silent {
+        let off = t("speed.sound_off");
+        format!("{}: {off}\n{hint}", sp::label(typed))
+    } else {
+        hint.to_string()
+    });
+    // While a speed is typed its text has the whole field.
+    if silent && !field.has_focus() {
+        sound_off_mark(ui, at);
     }
     if typed != *speed {
         *speed = typed;
@@ -832,25 +856,24 @@ pub fn speed(
     out
 }
 
-/// «звук выкл.» in small grey letters under the speed field at `speed` above
-/// 4×, where playback is silent. Drawn without taking room: the transport
-/// bar is taller than the field.
-fn sound_off_note(ui: &Ui, field: Rect, speed: f64) {
-    if framecut_core::speed::sounds_at(speed) {
-        return;
-    }
-    ui.painter().text(
-        pos2(field.center().x, field.bottom() + 1.0),
-        Align2::CENTER_TOP,
-        t("speed.sound_off"),
-        theme::font(theme::SIZE_BADGE),
+/// The crossed loudspeaker in the speed field, by its left edge (`at` is the
+/// middle of that edge): above 4× playback is silent.
+fn sound_off_mark(ui: &Ui, at: egui::Pos2) {
+    let center = at + vec2(6.0 + SOUND_OFF_SIZE / 2.0, 0.0);
+    icons::paint(
+        ui.painter(),
+        Icon::Muted,
+        center,
+        SOUND_OFF_SIZE,
         faded(ui, MUTED),
     );
 }
 
-/// Height of the main and the secondary buttons of settings and dialogs: the
-/// same, so their corners look the same side by side.
-pub const BUTTON_H: f32 = 36.0;
+/// Side of [`sound_off_mark`]: «10,0×» stays clear of it.
+const SOUND_OFF_SIZE: f32 = 13.0;
+
+/// Height of every button with a label.
+pub const BUTTON_H: f32 = theme::CONTROL_H;
 
 /// The main action: light fill, dark bold text.
 pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Response {
@@ -885,6 +908,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Re
             theme::semibold(theme::SIZE_BUTTON),
             color,
         );
+        focus_ring(ui, &resp, rect, theme::R_BUTTON);
     }
     if resp.hovered() && on {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -893,11 +917,12 @@ pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Re
 }
 
 /// A quiet button for secondary actions in dialogs: a field's surface with
-/// a thin edge, 30 high, lighter on hover.
+/// a thin edge, lighter on hover.
 pub fn button(ui: &mut Ui, label: &str) -> Response {
     let g = galley(ui, label, theme::semibold(theme::SIZE_BODY), TEXT);
     let pad = ui.spacing().button_padding.x;
-    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 2.0 * pad, 30.0), Sense::click());
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(g.size().x + 2.0 * pad, BUTTON_H), Sense::click());
     let enabled = ui.is_enabled();
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
     if ui.is_rect_visible(rect) {
@@ -1162,7 +1187,8 @@ pub struct Field<'a> {
 /// field (its margins too) puts the keyboard in it. Returns the text edit's
 /// response.
 pub fn text_field(ui: &mut Ui, text: &mut String, width: f32, field: Field<'_>) -> Response {
-    let (rect, around) = ui.allocate_exact_size(vec2(width, theme::FIELD_H), Sense::click());
+    // Clicked, but no stop for Tab: that is the text in it.
+    let (rect, around) = ui.allocate_exact_size(vec2(width, theme::FIELD_H), Sense::CLICK);
     let r = theme::snap(ui.ctx(), rect);
     let font = theme::font(FIELD_FONT);
     let suffix = (!field.suffix.is_empty()).then(|| galley(ui, field.suffix, font.clone(), MUTED));
@@ -1706,6 +1732,51 @@ pub fn transport_button(ui: &mut Ui, icon: Icon, size: f32, active: bool, hint: 
     }
 }
 
+/// Side of [`icon_toggle`].
+pub const ICON_TOGGLE: f32 = icons::STEP_HIT;
+
+/// A checkbox drawn as an icon: on, in the accent on a plate; off, muted,
+/// on a plate only under the mouse. `label` is its name for screen readers,
+/// `hint` is said on hover.
+pub fn icon_toggle(
+    ui: &mut Ui,
+    icon: Icon,
+    checked: &mut bool,
+    label: &str,
+    hint: &str,
+) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(ICON_TOGGLE), Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, *checked, label));
+    if ui.is_rect_visible(rect) {
+        let r = theme::snap(ui.ctx(), rect);
+        let h = anim::hover(ui.ctx(), resp.id, resp.hovered() && enabled);
+        let (plate, color) = if *checked {
+            (theme::SELECTED, theme::acc(ui.ctx()))
+        } else {
+            (theme::HOVER.gamma_multiply(h), MUTED)
+        };
+        ui.painter()
+            .rect_filled(r, CornerRadius::same(theme::R_BUTTON), plate);
+        icons::paint(
+            ui.painter(),
+            icon,
+            r.center(),
+            icons::TOGGLE_SIZE,
+            faded(ui, color),
+        );
+        focus_ring(ui, &resp, r, theme::R_BUTTON);
+    }
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(hint)
+}
+
 /// A 16-point icon that acts as a button, `size` across (at least 28):
 /// muted, white on hover, dim when off.
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, hint: &str) -> Response {
@@ -1723,6 +1794,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, hint: &str) -> Response {
         }
         let color = anim::mix(MUTED, TEXT, h);
         icons::paint(ui.painter(), icon, rect.center(), icons::SIZE, color);
+        focus_ring(ui, &resp, rect, theme::R_BUTTON);
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1791,6 +1863,7 @@ pub fn icon_box_button(ui: &mut Ui, icon: Icon, size: Vec2, hint: &str) -> Respo
         );
         let color = if enabled { TEXT } else { MUTED };
         icons::paint(ui.painter(), icon, rect.center(), icons::SIZE, color);
+        focus_ring(ui, &resp, rect, theme::R_BUTTON);
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2394,6 +2467,7 @@ pub fn action_link(ui: &mut Ui, label: &str) -> Response {
         }
         ui.painter()
             .galley_with_override_text_color(pos2(rect.left(), top), g, color);
+        focus_ring(ui, &resp, rect.expand2(vec2(4.0, 0.0)), theme::R_INNER);
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2404,6 +2478,14 @@ pub fn action_link(ui: &mut Ui, label: &str) -> Response {
 /// A secondary action in dialogs: no fill, a 1 px edge, [`BUTTON_H`] high.
 pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     secondary_button_sized(ui, label, None)
+}
+
+/// How wide [`secondary_button`] is.
+pub fn secondary_width(ui: &Ui, label: &str) -> f32 {
+    galley(ui, label, theme::semibold(theme::SIZE_BODY), TEXT)
+        .size()
+        .x
+        + 32.0
 }
 
 /// [`secondary_button`] of a given `size`; `None` for the label's own.

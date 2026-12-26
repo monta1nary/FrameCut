@@ -5,8 +5,8 @@
 # release notes: the CHANGELOG.md section of that version, kept out of the
 # repository, travels in the annotated tag's message below its first line.
 #
-#   git tag -a v0.6.5 -F notes.txt --cleanup=verbatim
-#   git push origin v0.6.5
+#   git tag -a v0.6.6 -F notes.txt --cleanup=verbatim
+#   git push origin v0.6.6
 name: Release
 
 on:

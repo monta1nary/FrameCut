@@ -14,6 +14,8 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2
 pub const STROKE: f32 = 1.7;
 /// Icons in rows and on buttons.
 pub const SIZE: f32 = 16.0;
+/// The field of [`Icon::Loop`] and [`Icon::Keyframes`], drawn at this size.
+pub const TOGGLE_SIZE: f32 = 20.0;
 /// A button holding an icon is at least this big.
 pub const HIT: f32 = 28.0;
 /// The click area of a frame step (and any transport button but Play).
@@ -58,6 +60,12 @@ pub enum Icon {
     PrevFile,
     /// A page with a chevron on its right: the file after this one.
     NextFile,
+    /// Two arrows chasing each other: play in a loop.
+    Loop,
+    /// A diamond: the keyframes.
+    Keyframes,
+    /// A loudspeaker with a cross: playback is silent.
+    Muted,
 }
 
 // --- The transport: Play, Pause and the frame steps share one grid, in
@@ -270,6 +278,19 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Colo
             round_line(painter, &[at(0.0, -5.0), at(0.0, 5.0)], line, color);
             round_line(painter, &[at(-5.0, 0.0), at(5.0, 0.0)], line, color);
         }
+        Icon::Muted => {
+            let body = [
+                at(-6.4, -2.0),
+                at(-4.0, -2.0),
+                at(-0.8, -4.8),
+                at(-0.8, 4.8),
+                at(-4.0, 2.0),
+                at(-6.4, 2.0),
+            ];
+            rounded_polygon(painter, &body, 0.8 * s, color);
+            round_line(painter, &[at(2.2, -2.2), at(6.6, 2.2)], line, color);
+            round_line(painter, &[at(2.2, 2.2), at(6.6, -2.2)], line, color);
+        }
         Icon::Check => round_line(
             painter,
             &[at(-4.6, 0.2), at(-1.4, 3.4), at(4.8, -3.4)],
@@ -341,6 +362,19 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Colo
                 color,
             );
         }
+        Icon::Loop | Icon::Keyframes => {
+            let s = size / TOGGLE_SIZE;
+            let line = 1.5 * s;
+            let on_field = |&(x, y): &(f32, f32)| center + vec2(x - 10.0, y - 10.0) * s;
+            for path in toggle_paths(icon) {
+                let path: Vec<Pos2> = path.iter().map(on_field).collect();
+                // Edge by edge: a sharp bend of one line would get a mitre,
+                // out of its round join.
+                for edge in path.windows(2) {
+                    round_line(painter, edge, line, color);
+                }
+            }
+        }
         Icon::PrevFile | Icon::NextFile => {
             // A page 14 high with rounded corners and two lines of text, the
             // chevron beside it pointing the way; lines 1.5 wide.
@@ -367,6 +401,43 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Colo
                 color,
             );
         }
+    }
+}
+
+/// The lines of Loop or Keyframes on their 20 × 20 field, as in SVG:
+/// `M4 10V9a3 3 0 0 1 3-3h9 M13.5 3.5L16 6l-2.5 2.5 M16 10v1a3 3 0 0 1-3 3H4
+/// M6.5 16.5L4 14l2.5-2.5` and `M10 4l5 6-5 6-5-6z`; nothing for the others.
+fn toggle_paths(icon: Icon) -> Vec<Vec<(f32, f32)>> {
+    // A quarter of a circle of 3 around `c`, clockwise from the angle `from`.
+    let quarter = |c: (f32, f32), from: f32| {
+        (0..=8).map(move |k| {
+            let (sin, cos) = (from + PI / 2.0 * k as f32 / 8.0).sin_cos();
+            (c.0 + 3.0 * cos, c.1 + 3.0 * sin)
+        })
+    };
+    match icon {
+        Icon::Loop => {
+            let mut over = vec![(4.0, 10.0)];
+            over.extend(quarter((7.0, 9.0), PI));
+            over.push((16.0, 6.0));
+            let mut under = vec![(16.0, 10.0)];
+            under.extend(quarter((13.0, 11.0), 0.0));
+            under.push((4.0, 14.0));
+            vec![
+                over,
+                vec![(13.5, 3.5), (16.0, 6.0), (13.5, 8.5)],
+                under,
+                vec![(6.5, 16.5), (4.0, 14.0), (6.5, 11.5)],
+            ]
+        }
+        Icon::Keyframes => vec![vec![
+            (10.0, 4.0),
+            (15.0, 10.0),
+            (10.0, 16.0),
+            (5.0, 10.0),
+            (10.0, 4.0),
+        ]],
+        _ => Vec::new(),
     }
 }
 
@@ -505,6 +576,34 @@ mod tests {
             .filter(|t| t.abs() > 1e-4)
             .collect();
         assert!(turns.iter().all(|t| *t > 0.0) || turns.iter().all(|t| *t < 0.0));
+    }
+
+    #[test]
+    fn the_loop_and_the_keyframes_stay_on_their_field() {
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1) < 0.01;
+        let [over, _, under, _] = &toggle_paths(Icon::Loop)[..] else {
+            panic!()
+        };
+        // Up, round the corner, to the right; the other is it turned round.
+        assert!(
+            near(over[1], (4.0, 9.0)) && near(over[9], (7.0, 6.0)),
+            "{over:?}"
+        );
+        assert!(near(under[1], (16.0, 11.0)) && near(under[9], (13.0, 14.0)));
+        for (a, b) in over.iter().zip(under) {
+            assert!(near(*a, (20.0 - b.0, 20.0 - b.1)), "{a:?} {b:?}");
+        }
+        for icon in [Icon::Loop, Icon::Keyframes] {
+            let all: Vec<Pos2> = toggle_paths(icon)
+                .concat()
+                .iter()
+                .map(|p| pos2(p.0, p.1))
+                .collect();
+            // In the middle of the field, the line's width inside it.
+            let b = bounds(&all);
+            assert!((b.center() - pos2(10.0, 10.0)).length() < 0.01, "{b:?}");
+            assert!(b.min.x >= 0.75 && b.min.y >= 0.75, "{b:?}");
+        }
     }
 
     /// The box a transport shape covers.

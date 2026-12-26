@@ -15,8 +15,8 @@ use crate::widgets::Summary;
 /// The lines of the fragment's card, all as high as its checkbox, so that
 /// the first and the last are as far from its edges.
 const FRAGMENT_LINE_H: f32 = 22.0;
-/// Room under the file list: the fragments block and the bottom link.
-const LEFT_RESERVE: f32 = 290.0;
+/// How high the fragments block came out: the file list ends over it.
+const FRAGMENTS_H: &str = "fragments-block-height";
 /// The size, status and bar at the bottom of the export panel, over the
 /// button (or what is in its place): room for all its lines at once, so
 /// that the button stays where it is when one comes or goes.
@@ -189,6 +189,29 @@ fn pair<S>(
         right(ui, col, state);
     });
 }
+
+/// A side panel: a rounded block, off the window's side and bottom edges.
+/// The scroll bar's column of the right one is in its margin, so that its
+/// content is as far from both sides.
+fn block(left: bool) -> egui::Frame {
+    let edge = theme::PANEL_EDGE as i8;
+    let column = if left { 0.0 } else { theme::SCROLL_COLUMN };
+    frame(SIDE, theme::PAD_SIDE, theme::PAD_SIDE, theme::PAD_SIDE)
+        .inner_margin(egui::Margin {
+            left: theme::PAD_SIDE as i8,
+            right: (theme::PAD_SIDE - column) as i8,
+            top: theme::PAD_SIDE as i8,
+            bottom: theme::PAD_SIDE as i8,
+        })
+        .corner_radius(theme::R_CARD)
+        .outer_margin(egui::Margin {
+            left: if left { edge } else { 0 },
+            right: if left { 0 } else { edge },
+            top: 0,
+            bottom: edge,
+        })
+}
+
 impl App {
     /// Files of a folder, the fragments, «Показать в проводнике», `width`
     /// wide. Returns where it was drawn.
@@ -203,21 +226,21 @@ impl App {
         let export_dir = self.config.usable_export_dir().map(Path::to_path_buf);
         let mut reveal = false;
         let shown = egui::Panel::left("files")
-            .exact_size(width)
+            .exact_size(theme::PANEL_EDGE + width)
             .resizable(false)
             .show_separator_line(false)
-            .frame(frame(
-                SIDE,
-                theme::PAD_SIDE,
-                theme::PAD_SIDE,
-                theme::PAD_SIDE,
-            ))
+            .frame(block(true))
             .show(ui, |ui| {
-                let reserve = if self.doc.is_some() {
-                    LEFT_RESERVE
-                } else {
-                    60.0
+                // Under the list: the fragments, and the line with the link,
+                // which end where the block's margin starts.
+                let gap = ui.spacing().item_spacing.y;
+                let foot = 17.0 + gap + 20.0;
+                let block_id = egui::Id::unique(FRAGMENTS_H);
+                let block_h = match &self.doc {
+                    Some(_) => ui.data(|d| d.get_temp(block_id)).unwrap_or(0.0),
+                    None => 0.0,
                 };
+                let reserve = gap + block_h + foot;
                 self.browser.compact =
                     self.config.list_density == framecut_core::config::ListDensity::Compact;
                 self.browser.thumbs = self.config.list_thumbs;
@@ -230,6 +253,7 @@ impl App {
                     reserve,
                 );
                 if let Some(doc) = &self.doc {
+                    let top = ui.cursor().top();
                     widgets::divider(ui, 10.0);
                     ui.horizontal(|ui| {
                         widgets::text(
@@ -250,8 +274,15 @@ impl App {
                     })
                     .response
                     .on_disabled_hover_text(t("panels.add_soon"));
+                    let h = ui.cursor().top() - top;
+                    if (h - block_h).abs() > 0.5 {
+                        ui.data_mut(|d| d.insert_temp(block_id, h));
+                        // Laid out anew at once: nothing is seen moving.
+                        ui.ctx()
+                            .request_discard("the fragments block has another height");
+                    }
                 }
-                let left = ui.available_height() - 40.0;
+                let left = ui.available_height() - foot;
                 if left > 0.0 {
                     ui.add_space(left);
                 }
@@ -266,7 +297,7 @@ impl App {
                     .clicked();
                 action
             });
-        let rect = shown.response.rect;
+        let rect = shown.response.rect - block(true).outer_margin;
         self.browser_rect = Some(rect);
         self.config.browse_dir = self.browser.dir().map(Path::to_path_buf);
         if reveal {
@@ -304,15 +335,10 @@ impl App {
         let mut fit = false;
         let slot_h = self.slot_height(ui.ctx());
         let shown = egui::Panel::right("export-settings")
-            .exact_size(width)
+            .exact_size(width + theme::PANEL_EDGE)
             .resizable(false)
             .show_separator_line(false)
-            .frame(frame(
-                SIDE,
-                theme::PAD_SIDE,
-                theme::PAD_SIDE,
-                theme::PAD_SIDE,
-            ))
+            .frame(block(false))
             .show(ui, |ui| {
                 // Everything lines up with the cards: the panel less its
                 // margins and the scroll bar's column.
@@ -329,7 +355,8 @@ impl App {
                 let Some(status) = status else {
                     let cap = (ui.available_height() - SETTINGS_MIN_H).max(CARD_MIN_H);
                     let slot_h = slot_h.min(cap);
-                    let room = (ui.available_height() - slot_h).max(0.0);
+                    let gap = ui.spacing().item_spacing.y;
+                    let room = (ui.available_height() - gap - slot_h).max(0.0);
                     let (middle, _) = ui.allocate_exact_size(vec2(width, room), Sense::hover());
                     let note = ui.painter().layout(
                         t("panels.open_first").to_string(),
@@ -360,7 +387,7 @@ impl App {
         if fit {
             self.set_export_mode(ExportMode::FitSize);
         }
-        shown.response.rect
+        shown.response.rect - block(false).outer_margin
     }
 
     /// «Пресет [Свои настройки ▾] Кодек [H.264 ▾] [+]» in one line, the
@@ -466,14 +493,17 @@ impl App {
                     }
                     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        let save =
-                            ui.add_enabled(!name.is_empty(), egui::Button::new(t("compact.save")));
+                        let save = ui
+                            .add_enabled_ui(!name.is_empty(), |ui| {
+                                widgets::button(ui, t("compact.save"))
+                            })
+                            .inner;
                         if save.clicked() || enter && !name.is_empty() {
                             self.config.save_precise_preset(&name);
                             self.preset_name.clear();
                             ui.close();
                         }
-                        if ui.button(t("common.cancel")).clicked() {
+                        if widgets::button(ui, t("common.cancel")).clicked() {
                             ui.close();
                         }
                     });
@@ -1028,23 +1058,6 @@ impl App {
         format!("{} · {folder}", status.size)
     }
 
-    /// «Цикл · Ключевые кадры»: what is ticked in «Просмотр».
-    fn view_summary(&self) -> String {
-        let on: Vec<&str> = [
-            (self.config.loop_playback, "action.loop"),
-            (self.config.show_keyframes, "view.keyframes"),
-        ]
-        .iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, name)| t(name))
-        .collect();
-        if on.is_empty() {
-            t("panels.sum_off").into()
-        } else {
-            on.join(" · ")
-        }
-    }
-
     /// Why a file of this length would not fit the limit even in «Под
     /// размер», with the longest numbers a cut of it can give.
     fn longest_refusal(&self) -> Option<String> {
@@ -1500,27 +1513,6 @@ impl App {
                     TEXT,
                 );
             });
-        }
-        if self.checks_hidden {
-            let summary = Summary::new(self.view_summary());
-            self.card(
-                ui,
-                "view",
-                t("panels.view"),
-                &summary,
-                |_| {},
-                |app, ui, _| {
-                    widgets::checkbox(ui, &mut app.config.loop_playback, t("action.loop"), TEXT)
-                        .on_hover_text(t("view.loop_hint"));
-                    widgets::checkbox(
-                        ui,
-                        &mut app.config.show_keyframes,
-                        t("view.keyframes"),
-                        TEXT,
-                    )
-                    .on_hover_text(t("view.keyframes_hint"));
-                },
-            );
         }
         self.set_export_mode(mode);
     }
@@ -2097,9 +2089,10 @@ mod tests {
         });
     }
 
-    /// Where the frames go first, and that they do.
+    /// Short of room «Выбрано» loses its frames; the two toggles stay, and are
+    /// icons in a wide window too.
     #[test]
-    fn the_frames_are_left_out_first() {
+    fn the_frames_are_left_out_and_the_toggles_stay() {
         i18n::scoped(Lang::Ru, || {
             let shown = |width: f32| {
                 let config = Config {
@@ -2112,16 +2105,16 @@ mod tests {
                 s.draw();
                 let text = s.texts.iter().find(|x| x.0.starts_with("Выбрано"));
                 let checks = !s.all(Role::CheckBox, t("view.keyframes")).is_empty();
-                (text.unwrap().0.clone(), checks)
+                assert!(checks, "{width}: no toggles");
+                assert!(!s.texts.iter().any(|x| x.0 == t("view.keyframes")));
+                text.unwrap().0.clone()
             };
-            assert_eq!(shown(1900.0), ("Выбрано 43,9 с (2634 кадра)".into(), true));
-            // Here they went, and the checkboxes stay thanks to that.
-            let narrower = [1150.0, 1100.0, 1050.0, 1000.0, 950.0].map(shown);
-            assert!(
-                narrower.contains(&("Выбрано 43,9 с".into(), true)),
-                "{narrower:?}"
-            );
-            assert_eq!(shown(850.0), ("Выбрано 43,9 с".into(), false));
+            let whole = "Выбрано 43,9 с (2634 кадра)".to_string();
+            let bare = "Выбрано 43,9 с".to_string();
+            for width in [1900.0, 1150.0] {
+                assert_eq!(shown(width), whole);
+            }
+            assert_eq!(shown(850.0), bare);
         });
     }
 

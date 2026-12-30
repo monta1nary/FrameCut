@@ -46,7 +46,7 @@ pub fn show(ui: &mut Ui, id: egui::Id, color: &mut Rgb) -> bool {
         .filter(|s| s.of == *color)
         .unwrap_or_else(|| State::of(*color));
     ui.set_width(WIDTH);
-    ui.spacing_mut().item_spacing.y = 10.0;
+    ui.spacing_mut().item_spacing.y = theme::GAP_MARK;
 
     let [h, s, v] = &mut state.hsv;
     let mut moved = false;

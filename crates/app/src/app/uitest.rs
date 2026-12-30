@@ -260,6 +260,14 @@ impl Screen {
         }
     }
 
+    /// A press so short that its release comes in the same frame: a touchpad's tap.
+    pub fn tap(&mut self, at: Pos2) {
+        self.pass(vec![egui::Event::PointerMoved(at)]);
+        self.pass(vec![Self::button(at, true), Self::button(at, false)]);
+        self.pass(vec![egui::Event::PointerGone]);
+        self.draw();
+    }
+
     pub fn click(&mut self, at: Pos2) {
         self.press(at);
         self.pass(vec![egui::Event::PointerGone]);

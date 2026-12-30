@@ -206,6 +206,15 @@ pub const JOBS_SIZE: [f32; 2] = [460.0, 230.0];
 /// The program's name: the window's title, alone or before an open dialog's.
 pub const APP_NAME: &str = "FrameCut";
 
+/// The disk cache. The tests have an empty one of their own: hundreds of them
+/// at once went through all of this computer's, and wrote into it.
+fn cache_root() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join("framecut-test-cache"));
+    }
+    config::cache_root()
+}
+
 fn main() -> eframe::Result {
     trace::init();
     trace!("main: started");

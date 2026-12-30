@@ -104,7 +104,7 @@ impl App {
                     &self.hint(t("view.next_frame"), Action::NextFrame),
                 )
                 .clicked();
-                ui.add_space(6.0);
+                ui.add_space(theme::GAP_ROW);
                 widgets::tabular_text(
                     ui,
                     timecode(doc.cursor),
@@ -138,16 +138,16 @@ impl App {
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.spacing_mut().item_spacing.x = theme::GAP_BLOCK;
                 full = ui
-                    .add_enabled_ui(idle, |ui| widgets::link(ui, t("compact.full"), false))
+                    .add_enabled_ui(idle, |ui| widgets::link(ui, t("compact.full")))
                     .inner
                     .on_hover_text(t("compact.full_hint"))
                     .clicked();
                 if !self.queue.is_empty() {
                     next = ui
                         .add_enabled_ui(idle, |ui| {
-                            widgets::link(ui, &tr!("compact.next", count = self.queue.len()), false)
+                            widgets::link(ui, &tr!("compact.next", count = self.queue.len()))
                         })
                         .inner
                         .on_hover_text(
@@ -238,7 +238,7 @@ impl App {
                 .max_rect(cancel_rect)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        let cancel = widgets::link(&mut cancel_ui, t("common.cancel"), false)
+        let cancel = widgets::link(&mut cancel_ui, t("common.cancel"))
             .on_hover_text(self.hint(t("compact.close_hint"), Action::CompactClose))
             .clicked();
         // Left: tabs and the size, up to «Отмена».
@@ -254,7 +254,7 @@ impl App {
             other => super::view::modes_for(other),
         };
         mode_tabs(&mut left, &mut mode, modes, None);
-        left.add_space(20.0);
+        left.add_space(theme::GAP_SECTION);
         let room = left_rect.right() - left.cursor().left();
         left.scope(|ui| {
             ui.set_clip_rect(left_rect);

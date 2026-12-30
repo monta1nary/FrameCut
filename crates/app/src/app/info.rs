@@ -54,23 +54,23 @@ impl App {
             widgets::scroll_area(ui, "file-info-rows", area, theme::CARD, |ui, cw| {
                 ui.set_width(cw);
                 for section in &report.sections {
-                    ui.add_space(6.0);
+                    ui.add_space(theme::GAP_ROW);
                     widgets::section_title(ui, &section.title);
                     for row in &section.rows {
                         info_row(ui, cw, row);
                     }
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(theme::GAP_TIGHT);
             Frame::new()
                 .fill(theme::BG)
                 .stroke(Stroke::new(1.0, theme::CARD_EDGE))
                 .corner_radius(CornerRadius::same(theme::R))
-                .inner_margin(Margin::same(12))
+                .inner_margin(Margin::same(theme::PAD_CARD as i8))
                 .show(ui, |ui| {
-                    ui.set_width(w - 24.0);
+                    ui.set_width(w - 2.0 * theme::PAD_CARD);
                     ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.spacing_mut().item_spacing.x = theme::GAP_MARK;
                         let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
                         let (icon, color) = if report.advice == Advice::Compatible {
                             (Icon::Check, theme::OK)
@@ -83,7 +83,7 @@ impl App {
                             icons::paint(ui.painter(), icon, r.center(), 14.0, color);
                         }
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.spacing_mut().item_spacing.y = theme::GAP;
                             widgets::text(
                                 ui,
                                 t("info.compatibility"),

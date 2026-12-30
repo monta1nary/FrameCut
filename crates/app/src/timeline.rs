@@ -727,7 +727,7 @@ impl Timeline {
                 x_of(0.0).max(strip.left())..=x_of(duration).min(strip.right()),
                 strip.y_range(),
             );
-            painter.rect_filled(file, CornerRadius::same(4), theme::FRAGMENT);
+            painter.rect_filled(file, CornerRadius::same(theme::R_INNER), theme::FRAGMENT);
             let active = Rect::from_x_y_ranges(
                 hs.max(strip.left())..=he.min(strip.right()),
                 strip.y_range(),
@@ -738,7 +738,7 @@ impl Timeline {
                 } else {
                     accent
                 };
-                painter.rect_filled(active, CornerRadius::same(4), color);
+                painter.rect_filled(active, CornerRadius::same(theme::R_INNER), color);
             }
         }
 
@@ -1087,7 +1087,7 @@ impl Timeline {
         if !look.compact {
             let mut child =
                 ui.new_child(UiBuilder::new().max_rect(column(ruler.top(), ruler.height())));
-            if widgets::link_sized(&mut child, t("timeline.whole"), false, theme::SIZE_CAPTION)
+            if widgets::link_sized(&mut child, t("timeline.whole"), theme::SIZE_CAPTION)
                 .on_hover_text(t("timeline.whole_hint"))
                 .clicked()
             {
@@ -1117,7 +1117,7 @@ impl Timeline {
                     .id_salt(("track", k))
                     .max_rect(column(row.top(), row.height())),
             );
-            child.spacing_mut().item_spacing.y = 2.0;
+            child.spacing_mut().item_spacing.y = theme::GAP_LINE;
             let text = RichText::new(&name).font(theme::font(name_size));
             let text = if setting.enabled {
                 text.color(TEXT)

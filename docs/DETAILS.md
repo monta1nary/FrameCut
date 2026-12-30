@@ -230,7 +230,7 @@ question, unblock the zip before unpacking (file properties → "Unblock", or
 administrator rights are needed. Check the file against `checksums.txt`:
 
 ```powershell
-Get-FileHash .\FrameCut-0.6.7.zip -Algorithm SHA256
+Get-FileHash .\FrameCut-0.6.8.zip -Algorithm SHA256
 ```
 
 ### Installing with a script (for development)
@@ -804,8 +804,8 @@ this workflow may write (`contents: write`), with the token GitHub gives the
 run; no secrets are stored. To release:
 
 ```powershell
-git tag -a v0.6.7 -F notes.txt --cleanup=verbatim
-git push origin v0.6.7
+git tag -a v0.6.8 -F notes.txt --cleanup=verbatim
+git push origin v0.6.8
 ```
 
 `scripts\make-test-videos.ps1` makes a similar set of files in `testdata\`

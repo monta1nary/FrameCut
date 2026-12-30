@@ -17,11 +17,11 @@ const FRAGMENTS_H: &str = "fragments-block-height";
 /// The size, status and bar at the bottom of the export panel, over the
 /// button (or what is in its place): room for all its lines at once, so
 /// that the button stays where it is when one comes or goes.
-const SUMMARY_H: f32 = 194.0;
+const SUMMARY_H: f32 = 196.0;
 /// The bar and the room left under the expected size, and those with
 /// «Подогнать под лимит» under them, the gaps included.
-const LIMIT_H: f32 = 32.0;
-const LIMIT_LINK_H: f32 = 54.0;
+const LIMIT_H: f32 = 34.0;
+const LIMIT_LINK_H: f32 = 56.0;
 /// The settings over them keep at least this much.
 const SETTINGS_MIN_H: f32 = 80.0;
 /// A card in the button's place gets at least this much, however low the window.
@@ -137,7 +137,7 @@ fn part<R>(
     }
     let width = ui.available_width();
     let out = ui.push_id(id, |ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.spacing_mut().item_spacing.y = theme::GAP_ROW;
         add(ui, width)
     });
     ui.add_space(-under);
@@ -149,7 +149,7 @@ fn part<R>(
 fn column<R>(ui: &mut Ui, width: f32, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
         ui.set_width(width);
-        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().item_spacing.y = theme::GAP_TIGHT;
         let (row, _) = ui.allocate_exact_size(vec2(width, LABEL_H), Sense::hover());
         if !label.is_empty() {
             let mut head = ui.new_child(
@@ -288,13 +288,13 @@ impl App {
                         );
                         widgets::text(ui, "1", theme::font(theme::SIZE_BODY), MUTED);
                     });
-                    ui.add_space(2.0);
+                    ui.add_space(theme::GAP_LINE);
                     // One fragment: the selection. Export takes one at a time.
                     let status = status.map(|s| s.size.as_str());
                     fragment_card(ui, doc.sel, doc.media.info.duration, status);
-                    ui.add_space(6.0);
+                    ui.add_space(theme::GAP_ROW);
                     ui.add_enabled_ui(false, |ui| {
-                        widgets::link(ui, t("panels.add_from_selection"), false)
+                        widgets::link(ui, t("panels.add_from_selection"))
                     })
                     .response
                     .on_disabled_hover_text(t("panels.add_soon"));
@@ -313,9 +313,7 @@ impl App {
                 widgets::divider(ui, 8.0);
                 let target = current.is_some() || self.browser.dir().is_some();
                 reveal = ui
-                    .add_enabled_ui(target, |ui| {
-                        widgets::link(ui, t("common.show_in_explorer"), false)
-                    })
+                    .add_enabled_ui(target, |ui| widgets::link(ui, t("common.show_in_explorer")))
                     .inner
                     .on_hover_text(t("panels.reveal_hint"))
                     .clicked();
@@ -377,7 +375,7 @@ impl App {
                     theme::semibold(theme::SIZE_BODY),
                     TEXT,
                 );
-                ui.add_space(4.0);
+                ui.add_space(theme::GAP_TIGHT);
                 let Some(status) = status else {
                     let cap = (ui.available_height() - SETTINGS_MIN_H).max(CARD_MIN_H);
                     let slot_h = slot_h.min(cap);
@@ -491,7 +489,7 @@ impl App {
                 .gap(6.0)
                 .show(|ui| {
                     ui.set_width(240.0);
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = theme::GAP_ROW;
                     widgets::caption(ui, t("presets.new"));
                     let field = widgets::text_field(
                         ui,
@@ -720,7 +718,7 @@ impl App {
                 }
                 ui.allocate_ui_with_layout(vec2(col, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(col);
-                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.spacing_mut().item_spacing.y = theme::GAP_TIGHT;
                     let (row, _) = ui.allocate_exact_size(vec2(col, LABEL_H), Sense::hover());
                     let mut head = ui.new_child(
                         UiBuilder::new()
@@ -844,15 +842,15 @@ impl App {
             );
             if resolved.missing == Some(Encoder::Nvenc) {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    if widgets::link_sized(ui, t("nvidia.to_cpu"), false, theme::SIZE_CAPTION)
+                    ui.spacing_mut().item_spacing.x = theme::GAP_WIDE;
+                    if widgets::link_sized(ui, t("nvidia.to_cpu"), theme::SIZE_CAPTION)
                         .on_hover_text(t("nvidia.to_cpu_hint"))
                         .clicked()
                     {
                         self.encoder_override = (self.config.encoder != EncoderChoice::Cpu)
                             .then_some(EncoderChoice::Cpu);
                     }
-                    if widgets::link_sized(ui, t("nvidia.more"), false, theme::SIZE_CAPTION)
+                    if widgets::link_sized(ui, t("nvidia.more"), theme::SIZE_CAPTION)
                         .on_hover_text(t("nvidia.more_hint"))
                         .clicked()
                     {
@@ -886,8 +884,8 @@ impl App {
         }
         if self.encoder_override.is_some() {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                if widgets::link_sized(ui, t("common.reset"), false, theme::SIZE_CAPTION)
+                ui.spacing_mut().item_spacing.x = theme::GAP_WIDE;
+                if widgets::link_sized(ui, t("common.reset"), theme::SIZE_CAPTION)
                     .on_hover_text(format!(
                         "{}\n{}",
                         t("panels.encoder_once"),
@@ -897,7 +895,7 @@ impl App {
                 {
                     self.encoder_override = None;
                 }
-                if widgets::link_sized(ui, t("panels.encoder_default"), false, theme::SIZE_CAPTION)
+                if widgets::link_sized(ui, t("panels.encoder_default"), theme::SIZE_CAPTION)
                     .on_hover_text(t("panels.encoder_default_hint"))
                     .clicked()
                 {
@@ -1170,7 +1168,9 @@ impl App {
                             .layout(Layout::right_to_left(Align::Center)),
                     );
                     if right
-                        .add_enabled_ui(differs, |ui| widgets::action_link(ui, t("precise.reset")))
+                        .add_enabled_ui(differs, |ui| {
+                            widgets::link_sized(ui, t("precise.reset"), theme::SIZE_CAPTION)
+                        })
                         .inner
                         .on_hover_text(&hint)
                         .on_disabled_hover_text(&hint)
@@ -1237,7 +1237,7 @@ impl App {
                         continue;
                     };
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = theme::GAP;
                         let (name_rect, _) =
                             ui.allocate_exact_size(vec2(TRACK_NAME_W, 22.0), Sense::hover());
                         let mut name = ui.new_child(
@@ -1332,7 +1332,7 @@ impl App {
                 ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
             }
             if self.config.export_name.is_some()
-                && widgets::action_link(ui, t("panels.back_to_template"))
+                && widgets::link_sized(ui, t("panels.back_to_template"), theme::SIZE_CAPTION)
                     .on_hover_text(tr!(
                         "panels.back_to_template_hint",
                         template = self.config.name_template.as_str()
@@ -1342,9 +1342,9 @@ impl App {
                 self.config.export_name = None;
                 self.name_edit.clear();
             }
-            ui.add_space(2.0);
+            ui.add_space(theme::GAP_LINE);
             self.folders_ui(ui, w);
-            ui.add_space(2.0);
+            ui.add_space(theme::GAP_LINE);
             widgets::checkbox(
                 ui,
                 &mut self.config.auto_copy_to_clipboard,
@@ -1375,8 +1375,8 @@ impl App {
         let rise = Rect::from_x_y_ranges(across, (top - 10.0)..=top);
         widgets::gradient(ui.painter(), rise, egui::Color32::TRANSPARENT, theme::LIFT);
         theme::hline(ui.painter(), across, top, theme::LINE);
-        ui.add_space(16.0);
-        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.add_space(theme::GAP_BLOCK);
+        ui.spacing_mut().item_spacing.y = theme::GAP_ROW;
         widgets::tabular_text(ui, &s.size, theme::semibold(theme::SIZE_TITLE), TEXT)
             .on_hover_text(&s.hover);
         let mut fit = false;
@@ -1396,7 +1396,7 @@ impl App {
         // without them: the time under them does not move with the cut.
         let below = ui.cursor().min.y;
         if let (Some(used), Some(spare)) = (s.used, s.spare) {
-            widgets::progress(ui, used as f32, width);
+            widgets::share_bar(ui, used as f32, width);
             let text = if spare >= 0.0 {
                 tr!("size.spare", size = size_text(spare as u64))
             } else {
@@ -1406,7 +1406,7 @@ impl App {
             if let Some(Ok(())) = &s.fit_link
                 && !s.fits
             {
-                fit = widgets::link_sized(ui, t("size.fit_link"), true, theme::SIZE_CAPTION)
+                fit = widgets::link_sized(ui, t("size.fit_link"), theme::SIZE_CAPTION)
                     .on_hover_text(t("size.fit_link_hint"))
                     .clicked();
             }
@@ -1418,7 +1418,7 @@ impl App {
         let saving = self.saving_line();
         if let Some(text) = saving.or_else(|| self.time_text(ui.ctx())) {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = theme::GAP_ROW;
                 let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
                 icons::paint(ui.painter(), Icon::Clock, r.center(), 13.0, MUTED);
                 widgets::tabular_truncated(ui, text, theme::font(theme::SIZE_CAPTION), MUTED)
@@ -1438,13 +1438,16 @@ fn fragment_card(ui: &mut Ui, (start, end): (f64, f64), duration: f64, size: Opt
     let card = egui::Frame::new()
         .fill(theme::ROW_SEL)
         .corner_radius(theme::R)
-        .inner_margin(egui::Margin::symmetric(12, 8));
+        .inner_margin(egui::Margin::symmetric(
+            theme::PAD_CARD as i8,
+            theme::GAP as i8,
+        ));
     card.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = theme::GAP_LINE;
         ui.spacing_mut().interact_size.y = FRAGMENT_LINE_H;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().item_spacing.x = theme::GAP_MARK;
             let accent = theme::acc(ui.ctx());
             widgets::text(ui, "1", theme::semibold(theme::SIZE_BODY), accent);
             widgets::tabular_text(
@@ -1803,7 +1806,7 @@ mod tests {
             let bare = "Выбрано 43,9 с".to_string();
             // The row's room at the ends (12 points each) is not given for
             // the frames: they go first.
-            for width in [1900.0, 1174.0] {
+            for width in [1900.0, 1178.0] {
                 assert_eq!(shown(width), whole);
             }
             assert_eq!(shown(850.0), bare);

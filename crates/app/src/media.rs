@@ -15,7 +15,7 @@ use framecut_core::probe::{self, Pacing};
 use framecut_core::process::{self, lock};
 use framecut_core::sizes::{self, SizeIndex};
 use framecut_core::waveform::{self, Waveform};
-use framecut_core::{CancelToken, FfTools, MediaInfo, config, thumbs};
+use framecut_core::{CancelToken, FfTools, MediaInfo, thumbs};
 
 use crate::trace::trace;
 
@@ -759,7 +759,7 @@ impl Media {
     ) -> Self {
         let info = Arc::new(info);
         let first_frame = Arc::new(Gate::default());
-        let root = config::cache_root();
+        let root = crate::cache_root();
         let cache = root
             .as_ref()
             .and_then(|root| MediaCache::open(root, &info.path).ok());

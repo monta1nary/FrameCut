@@ -261,7 +261,7 @@ impl Browser {
                 TEXT,
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::link_sized(ui, t("browser.folder"), false, theme::SIZE_CAPTION)
+                if widgets::link_sized(ui, t("browser.folder"), theme::SIZE_CAPTION)
                     .on_hover_text(t("browser.folder_hint"))
                     .clicked()
                 {
@@ -276,14 +276,14 @@ impl Browser {
             });
         });
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.spacing_mut().item_spacing.x = theme::GAP_WIDE;
             let parent = self
                 .dir
                 .as_deref()
                 .map(|d| d.parent().map(Path::to_path_buf));
             if ui
                 .add_enabled_ui(parent.is_some(), |ui| {
-                    widgets::link_sized(ui, t("browser.up"), false, theme::SIZE_CAPTION)
+                    widgets::link_sized(ui, t("browser.up"), theme::SIZE_CAPTION)
                 })
                 .inner
                 .on_hover_text(t("browser.up_hint"))
@@ -292,25 +292,25 @@ impl Browser {
             {
                 self.go(parent);
             }
-            if widgets::link_sized(ui, t("browser.drives"), false, theme::SIZE_CAPTION).clicked() {
+            if widgets::link_sized(ui, t("browser.drives"), theme::SIZE_CAPTION).clicked() {
                 self.go(None);
             }
             if let Some(videos) = browse::default_dir()
-                && widgets::link_sized(ui, t("browser.videos"), false, theme::SIZE_CAPTION)
+                && widgets::link_sized(ui, t("browser.videos"), theme::SIZE_CAPTION)
                     .on_hover_text(videos.display().to_string())
                     .clicked()
             {
                 self.go(Some(videos));
             }
             if let Some(export) = export_dir
-                && widgets::link_sized(ui, t("browser.cuts"), false, theme::SIZE_CAPTION)
+                && widgets::link_sized(ui, t("browser.cuts"), theme::SIZE_CAPTION)
                     .on_hover_text(export.display().to_string())
                     .clicked()
             {
                 self.go(Some(export.to_path_buf()));
             }
             if let Some(folder) = current.and_then(Path::parent)
-                && widgets::link_sized(ui, t("browser.file_folder"), false, theme::SIZE_CAPTION)
+                && widgets::link_sized(ui, t("browser.file_folder"), theme::SIZE_CAPTION)
                     .on_hover_text(folder.display().to_string())
                     .clicked()
             {
@@ -345,7 +345,7 @@ impl Browser {
                 ..widgets::Field::default()
             },
         );
-        ui.add_space(4.0);
+        ui.add_space(theme::GAP_TIGHT);
 
         let filter = self.filter.to_lowercase();
         let now = SystemTime::now();
@@ -539,7 +539,7 @@ impl Browser {
                 }
             }
             if self.dir.is_some() && !any_video && self.error.is_none() {
-                ui.add_space(8.0);
+                ui.add_space(theme::GAP);
                 widgets::text(
                     ui,
                     if self.reading.is_some() {

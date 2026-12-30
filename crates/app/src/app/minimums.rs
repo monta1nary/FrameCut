@@ -222,8 +222,15 @@ impl Minimums {
             .map(|t| m.plain(t, theme::font(theme::SIZE_BODY)))
             .fold(0.0, f32::max)
             + 20.0;
-        let bar_w =
-            (2.0 * PAD + mode_tabs + 28.0 + size_w + 16.0 + folder_w + 12.0 + EXPORT_W).ceil();
+        let bar_w = (2.0 * PAD
+            + mode_tabs
+            + super::view::MODES_TO_SIZE
+            + size_w
+            + 16.0
+            + folder_w
+            + 12.0
+            + EXPORT_W)
+            .ceil();
         // The row over the picture: «Открыть…», the file, «i», the gear, the panels.
         let top_w = 2.0 * PAD
             + m.plain(tl("view.open"), theme::font(theme::SIZE_BODY))

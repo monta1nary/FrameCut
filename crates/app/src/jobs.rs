@@ -52,6 +52,8 @@ pub enum State {
         /// Only encoding helps (a video MP4 cannot hold): «Точный» is offered.
         needs_encoding: bool,
     },
+    /// Under the limit as it is: left alone. Its size.
+    Fits(u64),
     /// Over the limit after the retries: the user decides.
     Oversized(Box<Oversized>, String),
     Cancelled,
@@ -92,6 +94,31 @@ enum Msg {
     Remuxed(Result<remux::Done, remux::Failure>),
 }
 
+/// What an over-the-limit result is offered as: it may be kept only when it
+/// is smaller than the source, or compressing would have made the file bigger.
+fn oversized_state(o: Box<Oversized>, message: String, source: Option<u64>) -> State {
+    match source {
+        Some(source) if o.size >= source => {
+            if !export::discard_oversized(&o) {
+                return State::failed(tr!("jobs.delete_failed", path = o.tmp.display()));
+            }
+            State::failed(tr!(
+                "jobs.not_smaller",
+                size = i18n::size(o.size),
+                source = i18n::size(source)
+            ))
+        }
+        _ => State::Oversized(o, message),
+    }
+}
+
+/// A list that is done: what was made, and the files that fit as they were.
+#[derive(Debug, Default, PartialEq)]
+pub struct Finished {
+    pub made: Vec<PathBuf>,
+    pub fit: Vec<PathBuf>,
+}
+
 struct Worker {
     index: usize,
     /// The codec it encodes to, for remembering a failed video card.
@@ -115,7 +142,7 @@ pub struct Jobs {
     pub items: Vec<Item>,
     worker: Option<Worker>,
     /// Finished outputs not yet put on the clipboard.
-    unreported: Vec<PathBuf>,
+    unreported: Finished,
     /// Video card encoders that failed and were replaced by the processor,
     /// for the app to remember.
     pub failed_encoders: Vec<(VideoCodec, Encoder)>,
@@ -241,11 +268,20 @@ impl Jobs {
             .iter()
             .map(|i| match &i.state {
                 State::Running(stage) => stage_fraction(stage),
-                State::Done { .. } | State::Failed { .. } | State::Oversized(..) => 1.0,
+                State::Done { .. }
+                | State::Fits(_)
+                | State::Failed { .. }
+                | State::Oversized(..) => 1.0,
                 State::Waiting | State::Cancelled => 0.0,
             })
             .sum();
         Some(done / counted as f64)
+    }
+
+    /// `path` is a source that was under its limit: nothing was made of it.
+    pub fn left_alone(&self, path: &Path) -> bool {
+        let fits = |i: &Item| matches!(i.state, State::Fits(_)) && i.path == path;
+        self.items.iter().any(fits)
     }
 
     pub fn any_failed(&self) -> bool {
@@ -284,15 +320,15 @@ impl Jobs {
         }
     }
 
-    /// Advances the work. Returns the files to put on the clipboard once the
-    /// whole batch is finished.
+    /// Advances the work. Returns what came of the whole batch once it is
+    /// finished.
     pub fn poll(
         &mut self,
         tools: &FfTools,
         config: &Config,
         known: Option<&Known>,
         ctx: &egui::Context,
-    ) -> Option<Vec<PathBuf>> {
+    ) -> Option<Finished> {
         if let Some(w) = &mut self.worker {
             let mut finished = None;
             while let Ok(msg) = w.rx.try_recv() {
@@ -313,7 +349,7 @@ impl Jobs {
                             self.failed_encoders.push((codec, encoder));
                         }
                         let size = std::fs::metadata(&done.path).map_or(0, |m| m.len());
-                        self.unreported.push(done.path.clone());
+                        self.unreported.made.push(done.path.clone());
                         State::Done {
                             path: done.path,
                             size,
@@ -323,7 +359,10 @@ impl Jobs {
                     }
                     Msg::Exported(Err(f)) if f.cancelled => State::Cancelled,
                     Msg::Exported(Err(f)) => match f.oversized {
-                        Some(o) => State::Oversized(o, f.message),
+                        Some(o) => {
+                            let source = std::fs::metadata(&self.items[index].path);
+                            oversized_state(o, f.message, source.ok().map(|m| m.len()))
+                        }
                         None => State::Failed {
                             message: f.message,
                             log: f.log,
@@ -331,7 +370,7 @@ impl Jobs {
                         },
                     },
                     Msg::Remuxed(Ok(done)) => {
-                        self.unreported.push(done.path.clone());
+                        self.unreported.made.push(done.path.clone());
                         self.converted.push(Converted {
                             index,
                             source: self.items[index].path.clone(),
@@ -361,18 +400,40 @@ impl Jobs {
                 };
             }
         }
-        if self.worker.is_none()
+        // A file that fits as it is needs no work: on to the next.
+        while self.worker.is_none()
             && let Some(index) = self
                 .items
                 .iter()
                 .position(|i| matches!(i.state, State::Waiting))
         {
-            self.start(index, tools, config, known, ctx);
+            if !self.fits_already(index) {
+                self.start(index, tools, config, known, ctx);
+            }
         }
-        if !self.busy() && !self.unreported.is_empty() {
+        if !self.busy() && self.unreported != Finished::default() {
             return Some(std::mem::take(&mut self.unreported));
         }
         None
+    }
+
+    /// Under its limit as it is: said so and left alone.
+    fn fits_already(&mut self, index: usize) -> bool {
+        let item = &mut self.items[index];
+        let Kind::Compress { limit_mb } = item.kind else {
+            return false;
+        };
+        // One that cannot be read is told about by the work itself.
+        let size = std::fs::metadata(&item.path).ok().filter(|m| m.is_file());
+        let Some(size) = size.map(|m| m.len()).filter(|&n| n > 0) else {
+            return false;
+        };
+        if !export::within_limit(size, limit_mb) {
+            return false;
+        }
+        item.state = State::Fits(size);
+        self.unreported.fit.push(item.path.clone());
+        true
     }
 
     fn start(
@@ -559,7 +620,7 @@ impl Jobs {
                                 (*fraction as f32, t("jobs.copying").into())
                             }
                         };
-                        widgets::progress(ui, fraction, ui.available_width());
+                        widgets::progress_bar(ui, Some(fraction), ui.available_width());
                         let percent =
                             tr!("unit.percent", value = format!("{:.0}", fraction * 100.0));
                         let text = if text.is_empty() {
@@ -602,26 +663,23 @@ impl Jobs {
                                 MUTED,
                             );
                         }
+                        let show = if remuxed.is_some() {
+                            t("remux.reveal")
+                        } else {
+                            t("jobs.show")
+                        };
+                        file_links(ui, show, path, &mut actions);
+                    }
+                    State::Fits(size) => {
                         ui.horizontal(|ui| {
-                            let show = if remuxed.is_some() {
-                                t("remux.reveal")
-                            } else {
-                                t("jobs.show")
-                            };
-                            if widgets::link_sized(ui, show, false, theme::SIZE_CAPTION).clicked() {
-                                actions.push(Action::Reveal(path.clone()));
-                            }
-                            if widgets::link_sized(ui, t("common.open"), false, theme::SIZE_CAPTION)
-                                .clicked()
-                            {
-                                actions.push(Action::Open(path.clone()));
-                            }
-                            if widgets::link_sized(ui, t("common.copy"), false, theme::SIZE_CAPTION)
-                                .clicked()
-                            {
-                                actions.push(Action::Copy(vec![path.clone()]));
-                            }
+                            let r = ui.painter().clone();
+                            let (dot, _) =
+                                ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
+                            widgets::dot(&r, dot.center(), theme::OK);
+                            let fits = tr!("jobs.fits", size = mb(*size));
+                            widgets::text(ui, fits, theme::font(theme::SIZE_CAPTION), TEXT);
                         });
+                        file_links(ui, t("jobs.show"), &item.path, &mut actions);
                     }
                     State::Failed {
                         message,
@@ -639,7 +697,6 @@ impl Jobs {
                                 && widgets::link_sized(
                                     ui,
                                     t("remux.open_precise"),
-                                    true,
                                     theme::SIZE_CAPTION,
                                 )
                                 .clicked()
@@ -652,9 +709,7 @@ impl Jobs {
                                 } else {
                                     t("export.details")
                                 };
-                                if widgets::link_sized(ui, label, false, theme::SIZE_CAPTION)
-                                    .clicked()
-                                {
+                                if widgets::link_sized(ui, label, theme::SIZE_CAPTION).clicked() {
                                     toggled_log = Some(k);
                                 }
                             }
@@ -666,23 +721,13 @@ impl Jobs {
                     State::Oversized(o, message) => {
                         widgets::text(ui, message, theme::font(theme::SIZE_CAPTION), TEXT);
                         ui.horizontal(|ui| {
-                            if widgets::link_sized(
-                                ui,
-                                t("export.keep_file"),
-                                false,
-                                theme::SIZE_CAPTION,
-                            )
-                            .clicked()
+                            if widgets::link_sized(ui, t("export.keep_file"), theme::SIZE_CAPTION)
+                                .clicked()
                             {
                                 decisions.push((k, true));
                             }
-                            if widgets::link_sized(
-                                ui,
-                                t("common.delete"),
-                                false,
-                                theme::SIZE_CAPTION,
-                            )
-                            .clicked()
+                            if widgets::link_sized(ui, t("common.delete"), theme::SIZE_CAPTION)
+                                .clicked()
                             {
                                 decisions.push((k, false));
                             }
@@ -755,6 +800,7 @@ impl Jobs {
                         .iter()
                         .filter_map(|i| match &i.state {
                             State::Done { path, .. } => Some(path.clone()),
+                            State::Fits(_) => Some(i.path.clone()),
                             _ => None,
                         })
                         .collect();
@@ -766,6 +812,21 @@ impl Jobs {
         });
         actions
     }
+}
+
+/// «Показать», «Открыть» and «Копировать» of a file in the list.
+fn file_links(ui: &mut Ui, show: &str, path: &Path, actions: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        if widgets::link_sized(ui, show, theme::SIZE_CAPTION).clicked() {
+            actions.push(Action::Reveal(path.to_path_buf()));
+        }
+        if widgets::link_sized(ui, t("common.open"), theme::SIZE_CAPTION).clicked() {
+            actions.push(Action::Open(path.to_path_buf()));
+        }
+        if widgets::link_sized(ui, t("common.copy"), theme::SIZE_CAPTION).clicked() {
+            actions.push(Action::Copy(vec![path.to_path_buf()]));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -782,6 +843,89 @@ mod tests {
         assert!(!jobs.only_remux());
         assert_eq!(jobs.title(), t("jobs.title"));
         assert!(jobs.busy());
+    }
+
+    fn no_tools() -> FfTools {
+        FfTools {
+            ffmpeg: "no-such-ffmpeg".into(),
+            ffprobe: "no-such-ffprobe".into(),
+        }
+    }
+
+    /// Polls until nothing is left to do.
+    fn finish(jobs: &mut Jobs) -> Option<Finished> {
+        let ctx = egui::Context::default();
+        for _ in 0..1000 {
+            let finished = jobs.poll(&no_tools(), &Config::default(), None, &ctx);
+            if !jobs.busy() {
+                return finished;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("still busy");
+    }
+
+    #[test]
+    fn a_file_under_the_limit_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mb = 1024 * 1024;
+        let file = |name: &str, bytes: usize| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![7; bytes]).unwrap();
+            path
+        };
+        let (small, exact) = (file("мал.mp4", 3 * mb / 2), file("ровно.mp4", 2 * mb));
+        let big = file("велик.mp4", 2 * mb + 1);
+        let mut jobs = Jobs::default();
+        jobs.add(&[small.clone(), big.clone(), exact.clone()], 2.0);
+        let finished = finish(&mut jobs).unwrap();
+        assert!(matches!(jobs.items[0].state, State::Fits(n) if n == 3 * mb as u64 / 2));
+        assert!(matches!(jobs.items[2].state, State::Fits(n) if n == 2 * mb as u64));
+        // Over it by a byte: compressed, which fails here without ffmpeg.
+        assert!(matches!(jobs.items[1].state, State::Failed { .. }));
+        // Ready to send, but not something the program made.
+        assert_eq!(finished.fit, [small.clone(), exact]);
+        assert!(finished.made.is_empty());
+        assert_eq!(jobs.progress(), None);
+        assert_eq!(std::fs::read(&small).unwrap(), vec![7; 3 * mb / 2]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        // A conversion does not go by the size; a missing file is told about.
+        let mut jobs = Jobs::default();
+        jobs.add_remux(std::slice::from_ref(&small));
+        jobs.add(&[dir.path().join("нет.mp4")], 2.0);
+        assert_eq!(finish(&mut jobs), None);
+        let failed = |i: &Item| matches!(i.state, State::Failed { .. });
+        assert!(jobs.items.iter().all(failed));
+    }
+
+    #[test]
+    fn a_result_bigger_than_its_source_is_never_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let over = |size: u64| {
+            let tmp = dir.path().join("result.tmp");
+            std::fs::write(&tmp, "x").unwrap();
+            Box::new(Oversized {
+                tmp,
+                size,
+                limit_bytes: 10,
+                dir: dir.path().to_path_buf(),
+                base: "clip_10MB".into(),
+                copy_to: Vec::new(),
+                failed: Vec::new(),
+                order: Vec::new(),
+                container: export::Container::Mp4,
+                replace: Vec::new(),
+            })
+        };
+        for size in [20, 21] {
+            let state = oversized_state(over(size), "too big".into(), Some(20));
+            assert!(matches!(state, State::Failed { .. }), "{size}");
+            assert!(!dir.path().join("result.tmp").exists(), "{size}");
+        }
+        // Smaller than the source, though over the limit: the user decides.
+        let state = oversized_state(over(19), "too big".into(), Some(20));
+        assert!(matches!(state, State::Oversized(..)));
+        assert!(dir.path().join("result.tmp").exists());
     }
 
     #[test]

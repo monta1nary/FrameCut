@@ -16,6 +16,10 @@ no effects, no subtitles.
 - Two audio tracks (game and mic) show up separately. You can turn one off,
   change the volume, mix them or keep both.
 - After export the file is already in the clipboard, so just press Ctrl+V.
+- If a file with that name already exists, it asks whether to add a number or
+  replace it. The video you have open is never replaced.
+- Right click a file in the list to rename it or move it to the Recycle Bin. It
+  asks before moving anything there.
 - Can also save as WebM or GIF.
 - Right click a video in Explorer to trim or compress it.
 - Interface in English or Russian.
@@ -31,6 +35,16 @@ The program is not signed, so Windows may warn you about an unknown publisher.
 Click "More info", then "Run anyway".
 
 Needs Windows 10 or 11.
+
+## Updates
+
+I got tired of downloading the zip for every new version, so the program updates
+itself. Open the settings, go to "About", press "Check for updates" and then
+"Update now". It downloads the new version from here, checks it and restarts. The
+previous version stays next to it, so you can roll back if something breaks.
+
+It also looks for a new version by itself every 3 days. You can turn that off in
+the same place.
 
 ## How to use
 

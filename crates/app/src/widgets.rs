@@ -705,7 +705,7 @@ pub fn volume(
 }
 
 /// Width of the speed field, and its distance from the slider.
-pub const SPEED_FIELD_W: f32 = 64.0;
+pub const SPEED_FIELD_W: f32 = 66.0;
 pub const SPEED_GAP: f32 = 8.0;
 
 /// The playback speed: a slider of the fixed steps of
@@ -954,12 +954,13 @@ pub fn button(ui: &mut Ui, label: &str) -> Response {
     resp
 }
 
-/// A text action: muted, lighter on hover, underlined if asked.
-pub fn link(ui: &mut Ui, label: &str, underline: bool) -> Response {
-    link_sized(ui, label, underline, theme::SIZE_BODY)
+/// Every link of the program: muted, lighter and underlined under the mouse.
+pub fn link(ui: &mut Ui, label: &str) -> Response {
+    link_sized(ui, label, theme::SIZE_BODY)
 }
 
-pub fn link_sized(ui: &mut Ui, label: &str, underline: bool, size: f32) -> Response {
+/// [`link`] in a size of the scale.
+pub fn link_sized(ui: &mut Ui, label: &str, size: f32) -> Response {
     let enabled = ui.is_enabled();
     let g = galley(ui, label, theme::font(size), MUTED);
     let (rect, resp) =
@@ -967,43 +968,13 @@ pub fn link_sized(ui: &mut Ui, label: &str, underline: bool, size: f32) -> Respo
     resp.widget_info(|| WidgetInfo::labeled(Role::Link, enabled, label));
     if ui.is_rect_visible(rect) {
         // Disabled: the Ui paints it at 0.45 itself.
-        let color = anim::mix(
-            MUTED,
-            TEXT,
-            anim::hover(ui.ctx(), resp.id, resp.hovered() && enabled),
-        );
+        let h = anim::hover(ui.ctx(), resp.id, resp.hovered() && enabled);
+        let color = anim::mix(MUTED, TEXT, h);
         let top = rect.center().y - g.size().y / 2.0;
-        if underline {
+        if h > 0.0 {
             let y = theme::crisp(ui.ctx(), top + g.size().y - 1.0);
             ui.painter()
-                .hline(rect.x_range(), y, Stroke::new(1.0, color));
-        }
-        ui.painter()
-            .galley_with_override_text_color(pos2(rect.left(), top), g, color);
-        focus_ring(ui, &resp, rect.expand2(vec2(4.0, 0.0)), theme::R_INNER);
-    }
-    if resp.hovered() && enabled {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp
-}
-
-/// A small muted link that turns the text colour and is underlined under
-/// the mouse: «Сбросить» in the settings.
-pub fn quiet_link(ui: &mut Ui, label: &str, size: f32) -> Response {
-    let enabled = ui.is_enabled();
-    let g = galley(ui, label, theme::font(size), MUTED);
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(g.size().x, g.size().y.max(20.0)), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(Role::Link, enabled, label));
-    if ui.is_rect_visible(rect) {
-        let lit = resp.hovered() && enabled;
-        let color = if lit { TEXT } else { MUTED };
-        let top = rect.center().y - g.size().y / 2.0;
-        if lit {
-            let y = theme::crisp(ui.ctx(), top + g.size().y - 1.0);
-            ui.painter()
-                .hline(rect.x_range(), y, Stroke::new(1.0, color));
+                .hline(rect.x_range(), y, Stroke::new(1.0, color.gamma_multiply(h)));
         }
         ui.painter()
             .galley_with_override_text_color(pos2(rect.left(), top), g, color);
@@ -1155,7 +1126,7 @@ pub fn keycaps(ui: &mut Ui, parts: &[String], waiting: bool, label: &str) -> Res
 /// The text of every field, its hint and its unit: one size.
 pub const FIELD_FONT: f32 = theme::SIZE_BODY;
 /// From a field's edges to its text, the same on both sides.
-pub const FIELD_PAD: f32 = 10.0;
+pub const FIELD_PAD: f32 = theme::PAD_CARD;
 /// Between the text and what stands on the field's right (a unit, a key).
 const FIELD_GAP: f32 = 8.0;
 
@@ -1618,9 +1589,9 @@ pub fn nav_item(ui: &mut Ui, label: &str, selected: bool, width: f32, height: f3
         } else {
             (theme::font(theme::SIZE_BODY), anim::mix(MUTED, TEXT, h))
         };
-        let shown = fit_end(ui, label, &font, r.width() - 24.0);
+        let shown = fit_end(ui, label, &font, r.width() - 2.0 * theme::PAD_CARD);
         p.text(
-            pos2(r.left() + 12.0, r.center().y),
+            pos2(r.left() + theme::PAD_CARD, r.center().y),
             Align2::LEFT_CENTER,
             shown,
             font,
@@ -1881,7 +1852,7 @@ pub fn icon_box_button(ui: &mut Ui, icon: Icon, size: Vec2, hint: &str) -> Respo
 pub fn window_header(ui: &mut Ui, title: &str, folded: Option<&mut bool>) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = theme::GAP_TIGHT;
         if let Some(folded) = folded {
             let (icon, hint) = if *folded {
                 (Icon::ChevronRight, t("widget.unfold"))
@@ -1964,43 +1935,43 @@ pub fn divider(ui: &mut Ui, space: f32) {
     theme::hline(ui.painter(), rect.x_range(), rect.center().y, theme::LINE);
 }
 
-/// A thin bar: 4 px, radius 2.
-pub fn progress(ui: &mut Ui, fraction: f32, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 4.0), Sense::hover());
-    let rect = theme::snap(ui.ctx(), rect);
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(2), theme::LINE);
-    let w = rect.width() * fraction.clamp(0.0, 1.0);
+/// How high every bar is; its ends are round.
+const BAR_H: f32 = 6.0;
+
+/// The done part of a bar over `rect`, `w` wide. Its end may be between
+/// pixels: rounded, a slow one would hop.
+fn bar_done(p: &egui::Painter, rect: Rect, w: f32) {
     if w > 0.5 {
-        p.rect_filled(
-            Rect::from_min_size(rect.min, vec2(w, rect.height())),
-            CornerRadius::same(2),
-            theme::FILL,
+        let done = Rect::from_min_size(rect.min, vec2(w.max(BAR_H), rect.height()));
+        p.add(
+            egui::epaint::RectShape::filled(done, BAR_H / 2.0, theme::PRIMARY)
+                .with_round_to_pixels(false),
         );
     }
 }
 
-/// The progress bar of dialogs: 6 high, radius 3, light on dark. `None`:
-/// the amount is not known yet, a piece runs along it.
-pub fn progress_bar(ui: &mut Ui, fraction: Option<f32>, width: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+/// How much of something is taken, as the bar of [`progress_bar`]: nothing
+/// runs here, so it is in its place at once.
+pub fn share_bar(ui: &mut Ui, share: f32, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, BAR_H), Sense::hover());
     let rect = theme::snap(ui.ctx(), rect);
     let p = ui.painter_at(rect);
-    let r = CornerRadius::same(3);
-    p.rect_filled(rect, r, theme::BAR_BG);
+    p.rect_filled(rect, BAR_H / 2.0, theme::BAR_BG);
+    bar_done(&p, rect, rect.width() * share.clamp(0.0, 1.0));
+}
+
+/// The bar of work that runs: 6 high, round ends, light on dark. `None`:
+/// the amount is not known yet, a piece runs along it.
+pub fn progress_bar(ui: &mut Ui, fraction: Option<f32>, width: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, BAR_H), Sense::hover());
+    let rect = theme::snap(ui.ctx(), rect);
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, BAR_H / 2.0, theme::BAR_BG);
     match fraction {
         Some(f) => {
             // Glides between the updates of the work instead of stepping.
             let f = anim::progress(ui.ctx(), resp.id, f.clamp(0.0, 1.0));
-            let w = rect.width() * f;
-            if w > 0.5 {
-                // Its end between pixels too: rounded, a slow one would hop.
-                let done = Rect::from_min_size(rect.min, vec2(w.max(6.0), rect.height()));
-                p.add(
-                    egui::epaint::RectShape::filled(done, r, theme::PRIMARY)
-                        .with_round_to_pixels(false),
-                );
-            }
+            bar_done(&p, rect, rect.width() * f);
         }
         None => {
             // A third of the bar crossing it every 1.4 s.
@@ -2009,7 +1980,7 @@ pub fn progress_bar(ui: &mut Ui, fraction: Option<f32>, width: f32) -> Response 
             let x = rect.left() - piece + t * (rect.width() + piece);
             p.rect_filled(
                 Rect::from_min_size(pos2(x, rect.top()), vec2(piece, rect.height())),
-                r,
+                BAR_H / 2.0,
                 theme::PRIMARY,
             );
             anim::next_of_progress(ui.ctx());
@@ -2136,7 +2107,7 @@ pub fn log_box(ui: &mut Ui, text: &str, max_height: f32) {
     egui::Frame::new()
         .fill(theme::PREVIEW_BG)
         .corner_radius(CornerRadius::same(theme::R))
-        .inner_margin(egui::Margin::same(8))
+        .inner_margin(egui::Margin::same(theme::GAP as i8))
         .show(ui, |ui| {
             scroll_area(ui, "log-box", area, theme::PREVIEW_BG, |ui, cw| {
                 ui.set_width(cw);
@@ -2289,32 +2260,6 @@ pub fn field_label(ui: &mut Ui, label: &str) -> Response {
 /// A note under a field: 12 px, dim.
 pub fn hint(ui: &mut Ui, note: &str) -> Response {
     text(ui, note, theme::font(theme::MIN_TEXT), DIM)
-}
-
-/// A text action: muted, lighter and underlined on hover.
-pub fn action_link(ui: &mut Ui, label: &str) -> Response {
-    let enabled = ui.is_enabled();
-    let g = galley(ui, label, theme::font(theme::SIZE_CAPTION), MUTED);
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(g.size().x, g.size().y.max(20.0)), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(Role::Link, enabled, label));
-    if ui.is_rect_visible(rect) {
-        let h = anim::hover(ui.ctx(), resp.id, resp.hovered() && enabled);
-        let color = anim::mix(faded(ui, MUTED), TEXT, h);
-        let top = rect.center().y - g.size().y / 2.0;
-        if h > 0.0 {
-            let y = theme::crisp(ui.ctx(), top + g.size().y - 1.0);
-            ui.painter()
-                .hline(rect.x_range(), y, Stroke::new(1.0, color.gamma_multiply(h)));
-        }
-        ui.painter()
-            .galley_with_override_text_color(pos2(rect.left(), top), g, color);
-        focus_ring(ui, &resp, rect.expand2(vec2(4.0, 0.0)), theme::R_INNER);
-    }
-    if resp.hovered() && enabled {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp
 }
 
 /// A secondary action in dialogs: no fill, a 1 px edge, [`BUTTON_H`] high.

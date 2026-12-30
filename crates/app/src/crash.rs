@@ -150,7 +150,7 @@ struct CrashWindow {
 
 /// The window of a crash: its margin, the room between its buttons, its
 /// height and the least width (the buttons may need more).
-const WINDOW_PAD: f32 = 24.0;
+const WINDOW_PAD: f32 = theme::PAD;
 const BUTTON_GAP: f32 = 10.0;
 const WINDOW_H: f32 = 250.0;
 const WINDOW_MIN_W: f32 = 500.0;
@@ -190,7 +190,7 @@ impl CrashWindow {
             .fill(BG)
             .inner_margin(Margin::same(WINDOW_PAD as i8));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.spacing_mut().item_spacing.y = theme::GAP_MARK;
             widgets::text(
                 ui,
                 t("crash.title"),

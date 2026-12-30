@@ -27,8 +27,8 @@ pub enum Accuracy {
     Target,
     /// Re-encoding at a set bitrate: as close as the encoder keeps to it.
     Bitrate,
-    /// WebM at constant quality, GIF: what such files usually take; the
-    /// picture itself decides.
+    /// WebM and GIF: what such files usually take; the picture itself decides.
+    /// VP9 in one run keeps to a set bitrate only loosely, too.
     Rough,
 }
 

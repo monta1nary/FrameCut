@@ -7,8 +7,9 @@
 //! "Fit to size" steps the width and the frame rate down until the expected
 //! size fits, and learns the real bytes per pixel from each try.
 //!
-//! A WebM is VP9 at constant quality (CRF 32) with Opus sound; "fit to size"
-//! is two-pass VP9 at the bitrate the size plan gives, like the processor's
+//! A WebM is VP9 at constant quality (CRF 32) with Opus sound; the precise
+//! mode encodes at its bitrate, set or the source's; "fit to size" is
+//! two-pass VP9 at the bitrate the size plan gives, like the processor's
 //! H.264 (see `run_fit`).
 
 use super::*;
@@ -86,30 +87,22 @@ pub fn estimate_gif(info: &MediaInfo, gif: GifOptions, start: f64, end: f64) -> 
 /// size", whose size is its limit.
 pub fn estimate_webm(info: &MediaInfo, settings: &Settings, start: f64, end: f64) -> Option<u64> {
     let duration = (end - start).max(0.0);
-    let audio_kbps = f64::from(OPUS_KBPS) * webm_audio(info, settings).outputs.len() as f64;
-    let video_kbps = match settings.mode {
+    // What the encoder is given: see [`webm_args`].
+    let (video_kbps, audio_kbps) = match settings.mode {
         ExportMode::FitSize => return None,
-        ExportMode::Precise if settings.precise.video_mbps.is_some() => {
-            f64::from(precise_out(info, settings).video_kbps)
+        ExportMode::Precise => {
+            let out = precise_out(info, settings);
+            (f64::from(out.video_kbps), out.audio_kbps)
         }
-        mode => {
-            let (w, h, fps) = webm_picture(info, settings, mode);
-            f64::from(w) * f64::from(h) * fps * WEBM_BITS_PER_PIXEL / 1000.0
+        ExportMode::Fast => {
+            let (w, h) = info.video.display_size();
+            let pixels = f64::from(w) * f64::from(h) * info.video.fps();
+            (pixels * WEBM_BITS_PER_PIXEL / 1000.0, OPUS_KBPS)
         }
     };
-    Some(((video_kbps + audio_kbps) * 1000.0 / 8.0 * duration) as u64)
-}
-
-/// The picture a WebM of `mode` has: the precise settings' size and frame
-/// rate, or the source's.
-fn webm_picture(info: &MediaInfo, settings: &Settings, mode: ExportMode) -> (u32, u32, f64) {
-    if mode == ExportMode::Precise {
-        let out = precise_out(info, settings);
-        (out.width, out.height, out.fps)
-    } else {
-        let (w, h) = info.video.display_size();
-        (w, h, info.video.fps())
-    }
+    let tracks = webm_audio(info, settings).outputs.len() as f64;
+    let kbps = video_kbps + f64::from(audio_kbps) * tracks;
+    Some((kbps * 1000.0 / 8.0 * duration) as u64)
 }
 
 /// The GIF a fit-to-size export makes: the largest, from `from` stepping
@@ -323,8 +316,8 @@ fn webm_audio(info: &MediaInfo, settings: &Settings) -> AudioPlan {
 
 /// How a WebM's picture is encoded.
 pub enum WebmVideo<'a> {
-    /// Constant quality: [`WEBM_CRF`], capped by the precise mode's bitrate if set.
-    Quality,
+    /// One run: constant quality ([`WEBM_CRF`]), in the precise mode its bitrate.
+    Single,
     /// One pass of "fit to size" (1: statistics only, 2: the file).
     Fit(&'a FitPass),
 }
@@ -371,10 +364,10 @@ pub fn webm_args(
             }
             Some(f)
         }
-        WebmVideo::Quality if settings.mode == ExportMode::Precise => {
+        WebmVideo::Single if settings.mode == ExportMode::Precise => {
             precise_filters(&precise_out(info, settings))
         }
-        WebmVideo::Quality => None,
+        WebmVideo::Single => None,
     };
     let mut push = |items: &[&str]| a.extend(items.iter().map(OsString::from));
     if !graph.is_empty() {
@@ -413,26 +406,20 @@ pub fn webm_args(
                 PASS_LOG,
             ]);
         }
-        WebmVideo::Quality => {
-            // A bitrate chosen in the precise settings caps the quality mode.
-            let cap = (settings.mode == ExportMode::Precise
-                && settings.precise.video_mbps.is_some())
-            .then(|| format!("{}k", precise_out(info, settings).video_kbps));
-            push(&[
-                "-crf",
-                &WEBM_CRF.to_string(),
-                "-b:v",
-                cap.as_deref().unwrap_or("0"),
-            ]);
+        // The bitrate the panel's field shows, typed there or the source's.
+        WebmVideo::Single if settings.mode == ExportMode::Precise => {
+            let kbps = precise_out(info, settings).video_kbps;
+            push(&["-b:v", &format!("{kbps}k")]);
         }
+        WebmVideo::Single => push(&["-crf", &WEBM_CRF.to_string(), "-b:v", "0"]),
     }
     let audio_kbps = match video {
         WebmVideo::Fit(fit) => fit.plan.audio_kbps_per_track,
         // The precise settings' sound bitrate, as for MP4.
-        WebmVideo::Quality if settings.mode == ExportMode::Precise => {
+        WebmVideo::Single if settings.mode == ExportMode::Precise => {
             precise_out(info, settings).audio_kbps
         }
-        WebmVideo::Quality => OPUS_KBPS,
+        WebmVideo::Single => OPUS_KBPS,
     };
     if audio.outputs.is_empty() {
         push(&["-an"]);
@@ -918,7 +905,7 @@ mod tests {
             &[(true, 1.0), (true, 1.0)],
         );
         let out = Path::new("out.tmp");
-        let a = strings(&webm_args(&i, 10.0, 20.0, &s, WebmVideo::Quality, out));
+        let a = strings(&webm_args(&i, 10.0, 20.0, &s, WebmVideo::Single, out));
         for pair in [
             ["-c:v", "libvpx-vp9"],
             ["-row-mt", "1"],
@@ -945,7 +932,7 @@ mod tests {
             10.0,
             20.0,
             &separate,
-            WebmVideo::Quality,
+            WebmVideo::Single,
             out,
         ));
         assert!(has(&a, ["-c:a:0", "libopus"]) && has(&a, ["-c:a:1", "libopus"]));
@@ -955,9 +942,9 @@ mod tests {
             ExportMode::Fast,
             &[(false, 1.0), (false, 1.0)],
         );
-        let a = strings(&webm_args(&i, 10.0, 20.0, &silent, WebmVideo::Quality, out));
+        let a = strings(&webm_args(&i, 10.0, 20.0, &silent, WebmVideo::Single, out));
         assert!(a.contains(&"-an".to_string()) && !a.iter().any(|x| x == "libopus"));
-        // The precise mode's bitrate caps the quality, its size scales.
+        // The precise mode encodes at its bitrate, its size scales.
         let mut precise = settings(
             OutputFormat::WebM,
             ExportMode::Precise,
@@ -965,16 +952,39 @@ mod tests {
         );
         precise.precise.video_mbps = Some(4.0);
         precise.precise.short_side = Some(720);
-        let a = strings(&webm_args(
-            &i,
-            10.0,
-            20.0,
-            &precise,
-            WebmVideo::Quality,
-            out,
-        ));
-        assert!(has(&a, ["-crf", "32"]) && has(&a, ["-b:v", "4000k"]));
+        let a = strings(&webm_args(&i, 10.0, 20.0, &precise, WebmVideo::Single, out));
+        assert!(has(&a, ["-b:v", "4000k"]) && !a.iter().any(|x| x == "-crf"));
         assert!(after(&a, "-vf").starts_with("scale=1280:720"));
+    }
+
+    /// The field shows the source's bitrate until one is typed: that one is
+    /// encoded at and counted, not a quality of its own.
+    #[test]
+    fn a_precise_webm_takes_the_bitrate_the_field_shows() {
+        let i = info(&[1]); // 8 Mbit/s of video
+        let mut s = settings(OutputFormat::WebM, ExportMode::Precise, &[(true, 1.0)]);
+        let mut sizes = Vec::new();
+        for typed in [None, Some(8.0), Some(2.5)] {
+            s.precise.video_mbps = typed;
+            let shown = precise_out(&i, &s);
+            let a = strings(&webm_args(
+                &i,
+                0.0,
+                10.0,
+                &s,
+                WebmVideo::Single,
+                Path::new("out.tmp"),
+            ));
+            assert_eq!(after(&a, "-b:v"), format!("{}k", shown.video_kbps));
+            assert_eq!(after(&a, "-b:a:0"), format!("{}k", shown.audio_kbps));
+            assert!(!a.iter().any(|x| x == "-crf"), "{typed:?}: {a:?}");
+            let want = u64::from(shown.video_kbps + shown.audio_kbps) * 1000 / 8 * 10;
+            let got = estimate_webm(&i, &s, 0.0, 10.0).unwrap();
+            assert_eq!(got, want, "{typed:?}");
+            sizes.push(got);
+        }
+        assert_eq!(sizes[0], sizes[1], "8 Mbit/s typed or the source's own");
+        assert!(sizes[2] < sizes[0]);
     }
 
     #[test]

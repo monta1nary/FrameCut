@@ -18,9 +18,9 @@ pub(super) const EXPORT_H: f32 = BUTTON_H;
 const LAST_H: f32 = 20.0;
 const GAP: f32 = 8.0;
 /// Inside a card of the panel.
-const CARD_PAD: f32 = 12.0;
+const CARD_PAD: f32 = theme::PAD_CARD;
 /// The card in the bottom bar: over and under what it holds.
-const BAR_PAD: f32 = 12.0;
+const BAR_PAD: f32 = theme::PAD_CARD;
 /// The badge of a card and the room to its text.
 const BADGE: f32 = 24.0;
 const BADGE_GAP: f32 = 10.0;
@@ -495,7 +495,7 @@ fn close_button(ui: &mut Ui) -> bool {
 /// A small sign with a text that may take several lines.
 fn noted(ui: &mut Ui, icon: Icon, color: egui::Color32, text: &str) {
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = theme::GAP_ROW;
         let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
         icons::paint(ui.painter(), icon, r.center(), 13.0, color);
         wrapped(ui, text, theme::SIZE_CAPTION, MUTED);
@@ -870,8 +870,8 @@ impl App {
                 .max_rect(row)
                 .layout(Layout::right_to_left(Align::Center)),
         );
-        ui.spacing_mut().item_spacing.x = 12.0;
-        let press = widgets::action_link(&mut ui, t("common.show_in_folder"))
+        ui.spacing_mut().item_spacing.x = theme::GAP_WIDE;
+        let press = widgets::link_sized(&mut ui, t("common.show_in_folder"), theme::SIZE_CAPTION)
             .clicked()
             .then(|| Press::Reveal(view.path.clone()));
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -979,7 +979,7 @@ impl App {
         face: Face,
         wide: bool,
     ) -> Option<Press> {
-        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.spacing_mut().item_spacing.y = theme::GAP_ROW;
         if face == Face::Done {
             self.done_card(ui, came, width, wide)
         } else {
@@ -1078,13 +1078,13 @@ impl App {
         }
         if !wide {
             line(ui, &mut |ui| {
-                ui.add_space(2.0);
+                ui.add_space(theme::GAP_LINE);
                 if widgets::primary_button(ui, show, vec2(width, BUTTON_H), true).clicked() {
                     press = Some(Press::Reveal(view.path.clone()));
                 }
             });
             line(ui, &mut |ui| {
-                ui.add_space(2.0);
+                ui.add_space(theme::GAP_LINE);
                 let [opened, copied] = halves(ui, width, [open, copy], false);
                 if opened {
                     press = Some(Press::Open(view.path.clone()));
@@ -1175,12 +1175,12 @@ impl App {
         rise(ui, came, 1, reason);
         if !wide {
             rise(ui, came, 2, |ui| {
-                ui.add_space(2.0);
+                ui.add_space(theme::GAP_LINE);
                 pressed[0] =
                     widgets::primary_button(ui, main.0, vec2(width, BUTTON_H), true).clicked();
             });
             rise(ui, came, 3, |ui| {
-                ui.add_space(2.0);
+                ui.add_space(theme::GAP_LINE);
                 if log.is_some() {
                     [pressed[1], open_log] =
                         halves(ui, width, [second.0, t("result.open_log")], false);
@@ -1194,27 +1194,28 @@ impl App {
         let log_open = &mut self.log_open;
         rise(ui, came, 4, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.spacing_mut().item_spacing.x = theme::GAP_WIDE;
                 if log_text.is_some() {
                     let label = if *log_open {
                         t("export.hide_details")
                     } else {
                         t("export.details")
                     };
-                    if widgets::action_link(ui, label).clicked() {
+                    if widgets::link_sized(ui, label, theme::SIZE_CAPTION).clicked() {
                         *log_open = !*log_open;
                     }
                 }
                 // The versions, the command and the end of ffmpeg's words,
                 // the journal: for a bug report, without the user's name.
-                if widgets::action_link(ui, t("report.copy"))
+                if widgets::link_sized(ui, t("report.copy"), theme::SIZE_CAPTION)
                     .on_hover_text(t("report.copy_hint"))
                     .clicked()
                 {
                     press = Some(Press::CopyReport);
                 }
                 if let Some(path) = &failure.leftover
-                    && widgets::action_link(ui, t("common.show_in_folder")).clicked()
+                    && widgets::link_sized(ui, t("common.show_in_folder"), theme::SIZE_CAPTION)
+                        .clicked()
                 {
                     press = Some(Press::Reveal(path.clone()));
                 }
@@ -1322,7 +1323,7 @@ fn trash_question(
                 widgets::checkbox(ui, dont_ask, t("trash.dont_ask"), MUTED);
                 let room = ui.available_width();
                 ui.allocate_ui_with_layout(vec2(room, 36.0), Layout::top_down(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = theme::GAP_LINE;
                     let font = theme::semibold(theme::SIZE_BODY);
                     widgets::text_truncated(ui, t("trash.ask_title"), font, TEXT)
                         .on_hover_text(t("trash.ask_restore"));
@@ -1338,7 +1339,7 @@ fn trash_question(
         file_line(ui, &name, &full, width);
         wrapped(ui, t("trash.ask_restore"), theme::SIZE_CAPTION, MUTED);
         widgets::checkbox(ui, dont_ask, t("trash.dont_ask"), MUTED);
-        ui.add_space(2.0);
+        ui.add_space(theme::GAP_LINE);
         halves(ui, width, [yes, no], false)
     };
     if yes { Some(true) } else { no.then_some(false) }

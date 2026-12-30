@@ -549,7 +549,7 @@ impl App {
         {
             let p = task.progress;
             let fraction = p.total.filter(|&t| t > 0).map(|t| p.done as f32 / t as f32);
-            ui.add_space(2.0);
+            ui.add_space(theme::GAP_LINE);
             widgets::progress_bar(ui, fraction, width.min(320.0));
             widgets::text(
                 ui,
@@ -566,13 +566,13 @@ impl App {
                 self.release_page_link(ui, "update.open_page");
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(theme::GAP_TIGHT);
         let blocked = self.update_blocked();
         let mut check = false;
         let mut install = false;
         let mut cancel_background = false;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = theme::GAP;
             let r = ui
                 .add_enabled_ui(repository.is_some() && !checking, |ui| {
                     widgets::secondary_button(ui, t("about.check"))
@@ -602,8 +602,7 @@ impl App {
                 };
                 install = r.clicked() && enabled;
                 if stage == Stage::Background
-                    && widgets::link_sized(ui, t("common.cancel"), false, theme::SIZE_CAPTION)
-                        .clicked()
+                    && widgets::link_sized(ui, t("common.cancel"), theme::SIZE_CAPTION).clicked()
                 {
                     cancel_background = true;
                 }
@@ -626,7 +625,7 @@ impl App {
         }
         // «Что нового» of the newer version, «Скачать вручную на GitHub».
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
+            ui.spacing_mut().item_spacing.x = theme::GAP_BLOCK;
             if let Some(v) = &newer {
                 let notes = self
                     .updater
@@ -636,7 +635,7 @@ impl App {
                     .filter(|n| !n.trim().is_empty());
                 let r = ui
                     .add_enabled_ui(notes.is_some(), |ui| {
-                        widgets::link_sized(ui, t("update.whats_new"), true, theme::SIZE_CAPTION)
+                        widgets::link_sized(ui, t("update.whats_new"), theme::SIZE_CAPTION)
                     })
                     .inner
                     .on_disabled_hover_text(t("update.whats_new_unknown"));
@@ -669,13 +668,13 @@ impl App {
         if r.clicked() {
             self.updater.rollback_ask = true;
         }
-        ui.add_space(2.0);
+        ui.add_space(theme::GAP_LINE);
         note(ui, t("update.manual_note"), MUTED);
     }
 
     fn release_page_link(&mut self, ui: &mut Ui, key: &'static str) {
         let Some(page) = releases_page() else { return };
-        if widgets::link_sized(ui, t(key), true, theme::SIZE_CAPTION)
+        if widgets::link_sized(ui, t(key), theme::SIZE_CAPTION)
             .on_hover_text(&page)
             .clicked()
             && let Err(e) = process::open_url(&page)
@@ -689,7 +688,7 @@ impl App {
         let notes = embedded_notes(VERSION);
         let r = ui
             .add_enabled_ui(notes.is_some(), |ui| {
-                widgets::link_sized(ui, t("update.this_version"), true, theme::SIZE_CAPTION)
+                widgets::link_sized(ui, t("update.this_version"), theme::SIZE_CAPTION)
             })
             .inner
             .on_disabled_hover_text(t("update.whats_new_unknown"));
@@ -783,7 +782,7 @@ impl App {
                         theme::font(theme::SIZE_BODY),
                         MUTED,
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(theme::GAP_TIGHT);
                     let fraction = progress
                         .filter(|_| !installing)
                         .and_then(|p| p.total.filter(|&t| t > 0).map(|t| p.done as f32 / t as f32));
@@ -902,7 +901,7 @@ impl App {
         });
         card_sized(ctx, "whats-new", NOTES_W, |ui, w| {
             title(ui, &tr!("update.whats_new_title", version = &version));
-            ui.add_space(4.0);
+            ui.add_space(theme::GAP_TIGHT);
             egui::ScrollArea::vertical()
                 .max_height(NOTES_MAX_H)
                 .auto_shrink([false, true])
@@ -952,12 +951,12 @@ fn render_notes(ui: &mut Ui, text: &str) -> Option<String> {
     let mut clicked = None;
     let blocks = markdown::parse(text);
     let line = notes_line(ui);
-    ui.spacing_mut().item_spacing.y = 6.0;
+    ui.spacing_mut().item_spacing.y = theme::GAP_ROW;
     for (k, block) in blocks.iter().enumerate() {
         match block {
             Block::Heading(level, heading) => {
                 if k > 0 {
-                    ui.add_space(6.0);
+                    ui.add_space(theme::GAP_ROW);
                 }
                 let size = if *level <= 3 {
                     theme::SIZE_BUTTON
@@ -1030,7 +1029,7 @@ fn render_spans(ui: &mut Ui, spans: &[Span], line: f32) -> Option<String> {
     // The first line is never lower than this: by itself a button high.
     ui.spacing_mut().interact_size.y = line;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+        ui.spacing_mut().item_spacing = vec2(0.0, theme::GAP_LINE);
         let body = theme::font(theme::SIZE_BODY);
         for span in spans {
             let (text, rich): (&str, fn(&str) -> RichText) = match span {
@@ -1333,5 +1332,112 @@ mod tests {
                 assert!(seen.iter().any(|n| n == t(key)), "{key} not seen: {seen:?}");
             }
         });
+    }
+
+    /// Every card and list opened from the settings is over them, also when
+    /// the press and its release come in one frame and it was open before.
+    #[test]
+    fn what_the_settings_open_is_over_them() {
+        use super::super::settings::Section;
+        use super::super::uitest::Screen;
+
+        /// Whether the settings are the topmost of what is shown.
+        fn settings_on_top(s: &Screen) -> bool {
+            let settings = egui::Id::unique("settings-window");
+            s.context().memory(|m| {
+                let shown = |l: &egui::LayerId| {
+                    l.order == egui::Order::Foreground && m.areas().is_visible(l)
+                };
+                m.layer_ids().filter(shown).last().map(|l| l.id) == Some(settings)
+            })
+        }
+        type Set = fn(&mut App, bool);
+        let notes: Set = |a, on| {
+            a.updater.notes = on.then(|| Notes {
+                version: "99.0.0".into(),
+                notes: "- Новое".into(),
+                at_start: false,
+            });
+        };
+        let rollback: Set = |a, on| a.updater.rollback_ask = on;
+        let confirm: Set = |a, on| {
+            a.updater.stage = if on {
+                Stage::Confirm { ready: false }
+            } else {
+                Stage::Idle
+            };
+        };
+        let notice: Set = |a, on| a.notice = on.then(|| ("ok".into(), true, Instant::now()));
+
+        let mut s = Screen::new(vec2(1200.0, 900.0), Config::default());
+        // Seen before the settings were: egui remembers it below them.
+        for set in [notes, rollback, confirm, notice] {
+            set(&mut s.app, true);
+            s.draw();
+            set(&mut s.app, false);
+            s.draw();
+        }
+        s.app.settings_open = true;
+        s.app.config.settings_section = Section::About.id().into();
+        s.draw();
+        assert!(settings_on_top(&s));
+        // In the settings, on nothing that can be pressed.
+        let empty = egui::pos2(300.0, 640.0);
+        for (k, set) in [notes, rollback, confirm, notice].into_iter().enumerate() {
+            for time in 0..2 {
+                s.pass(vec![egui::Event::PointerMoved(empty)]);
+                set(&mut s.app, true);
+                s.pass(vec![
+                    Screen::button(empty, true),
+                    Screen::button(empty, false),
+                ]);
+                assert!(!settings_on_top(&s), "window {k}, time {time}, at once");
+                s.draw();
+                assert!(!settings_on_top(&s), "window {k}, time {time}");
+                set(&mut s.app, false);
+                s.draw();
+                s.tap(empty);
+                assert!(settings_on_top(&s), "window {k} is gone");
+            }
+        }
+        // The notice stays over them when they are pressed under it.
+        notice(&mut s.app, true);
+        s.draw();
+        s.tap(empty);
+        assert!(!settings_on_top(&s));
+        notice(&mut s.app, false);
+
+        // The lists and the colour picker.
+        let mut opened = 0;
+        for section in Section::ALL {
+            s.app.config.settings_section = section.id().into();
+            s.draw();
+            let pick = format!("Button {}", t("set.accent_pick"));
+            let find = |s: &Screen| -> Vec<(String, egui::Rect)> {
+                let opens = |name: &str| name.starts_with("ComboBox") || name == pick;
+                let mut places = s.places();
+                places.retain(|(name, _)| opens(name));
+                places
+            };
+            for k in 0..find(&s).len() {
+                // Down to where it can be pressed.
+                let below = find(&s)[k].1.bottom() - 600.0;
+                if below > 0.0 {
+                    s.scroll_by(egui::pos2(750.0, 640.0), below);
+                }
+                let (name, rect) = find(&s)[k].clone();
+                for time in 0..2 {
+                    s.tap(rect.center());
+                    let ctx = s.context();
+                    assert!(egui::Popup::is_any_open(&ctx), "{name} {rect:?}");
+                    assert!(!settings_on_top(&s), "{name}, time {time}");
+                    opened += 1;
+                    egui::Popup::close_all(&ctx);
+                    s.draw();
+                    s.tap(empty);
+                }
+            }
+        }
+        assert_eq!(opened, 6, "two lists and the picker, twice each");
     }
 }

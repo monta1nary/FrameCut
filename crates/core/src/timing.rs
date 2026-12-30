@@ -3,12 +3,12 @@
 //! Encoding takes as long as it takes to decode the source and to encode the
 //! result, both counted in pixels. With no exports behind it the program goes
 //! by the speeds measured below; every finished export then corrects them for
-//! this computer, separately for each encoder, codec, size and mode (a
-//! running average kept in the settings, [`ALPHA`]).
+//! this computer, separately for each format, encoder, codec, size and mode
+//! (a running average kept in the settings, [`ALPHA`]).
 
 use std::collections::BTreeMap;
 
-use crate::config::{ExportMode, VideoCodec};
+use crate::config::{ExportMode, OutputFormat, VideoCodec};
 use crate::encoders::Encoder;
 use crate::{i18n, tr};
 
@@ -31,6 +31,16 @@ pub const COPY_BYTES_PER_SECOND: f64 = 400.0 * 1024.0 * 1024.0;
 /// of the second: libx264 analyses quickly then. Measured: 720p60, 30 s, both
 /// passes 1.3 times one.
 const FIRST_PASS: f64 = 0.3;
+// WebM and GIF, measured on 720p60 and 1080p60 clips of 5 to 8 s, plain and
+// noisy (the same processor). The picture matters more here than for H.264:
+// up to one and a half times either way before the first correction.
+/// Pixels a second libvpx-vp9 encodes in one run: 720p60 about ×0.6.
+const VP9_PIXELS: f64 = 3.5e7;
+/// The same in the second of two passes, and in the first.
+const VP9_SECOND_PASS_PIXELS: f64 = 1.4e7;
+const VP9_FIRST_PASS_PIXELS: f64 = 3.0e8;
+/// Pixels of a GIF a second: scaled, counted for the palette and drawn in it.
+const GIF_PIXELS: f64 = 1.4e7;
 /// Starting and finishing ffmpeg.
 const OVERHEAD: f64 = 0.5;
 /// Weight of the newest export in the running average.
@@ -39,6 +49,7 @@ pub const ALPHA: f64 = 0.3;
 /// What an estimate is made from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Job {
+    pub format: OutputFormat,
     pub mode: ExportMode,
     pub encoder: Encoder,
     pub codec: VideoCodec,
@@ -64,7 +75,8 @@ pub struct Estimate {
     pub model: f64,
 }
 
-/// "nvenc/h264/1080p/precise": the settings' key of a kind of export.
+/// "nvenc/h264/1080p/precise", "cpu/vp9/720p/fit": the settings' key of a
+/// kind of export.
 pub fn key(job: &Job) -> String {
     let short = job.output.0.min(job.output.1);
     let bucket = [360, 480, 720, 1080, 1440, 2160]
@@ -77,10 +89,12 @@ pub fn key(job: &Job) -> String {
         Encoder::Qsv => "qsv",
         Encoder::Amf => "amf",
     };
-    let codec = match job.codec {
-        VideoCodec::H264 => "h264",
-        VideoCodec::H265 => "h265",
-        VideoCodec::Av1 => "av1",
+    let codec = match (job.format, job.codec) {
+        (OutputFormat::WebM, _) => "vp9",
+        (OutputFormat::Gif, _) => "gif",
+        (OutputFormat::Mp4, VideoCodec::H264) => "h264",
+        (OutputFormat::Mp4, VideoCodec::H265) => "h265",
+        (OutputFormat::Mp4, VideoCodec::Av1) => "av1",
     };
     let mode = match job.mode {
         ExportMode::Fast => "fast",
@@ -93,6 +107,17 @@ pub fn key(job: &Job) -> String {
 /// Seconds the measured speeds give for `job`.
 fn model_seconds(job: &Job) -> f64 {
     let pixels = |(w, h, fps): (u32, u32, f64)| w as f64 * h as f64 * fps.max(1.0) * job.seconds;
+    let decode = pixels(job.source) / DECODE_PIXELS;
+    match job.format {
+        OutputFormat::Mp4 => {}
+        OutputFormat::WebM if job.two_pass => {
+            let encode = 1.0 / VP9_FIRST_PASS_PIXELS + 1.0 / VP9_SECOND_PASS_PIXELS;
+            return 2.0 * decode + pixels(job.output) * encode;
+        }
+        OutputFormat::WebM => return decode + pixels(job.output) / VP9_PIXELS,
+        // The source is read twice: for the palette and for the frames.
+        OutputFormat::Gif => return 2.0 * decode + pixels(job.output) / GIF_PIXELS,
+    }
     let encode = if job.encoder == Encoder::Cpu {
         CPU_PIXELS
     } else {
@@ -106,7 +131,7 @@ fn model_seconds(job: &Job) -> f64 {
         (VideoCodec::Av1, _) => 1.2,
         (VideoCodec::H264, _) => 1.0,
     };
-    let pass = pixels(job.source) / DECODE_PIXELS + pixels(job.output) * codec / encode;
+    let pass = decode + pixels(job.output) * codec / encode;
     pass * if job.two_pass { 1.0 + FIRST_PASS } else { 1.0 }
 }
 
@@ -217,6 +242,7 @@ mod tests {
 
     fn job(mode: ExportMode, encoder: Encoder, size: (u32, u32), fps: f64, seconds: f64) -> Job {
         Job {
+            format: OutputFormat::Mp4,
             mode,
             encoder,
             codec: VideoCodec::H264,
@@ -385,6 +411,45 @@ mod tests {
         .unwrap();
         learn(&mut corrections, &fast, 99.0);
         assert_eq!(corrections.len(), 1);
+    }
+
+    /// VP9 is an order slower than x264 and a GIF has a pace of its own: a
+    /// WebM was once counted at H.264's speed, and corrected H.264's times.
+    #[test]
+    fn a_webm_and_a_gif_have_their_own_times() {
+        let mut corrections = BTreeMap::new();
+        let mp4 = job(ExportMode::Precise, Encoder::Cpu, (1280, 720), 60.0, 15.0);
+        let webm = Job {
+            format: OutputFormat::WebM,
+            ..mp4
+        };
+        let gif = Job {
+            format: OutputFormat::Gif,
+            output: (480, 270, 15.0),
+            ..mp4
+        };
+        // Really took 17 to 19 s, and was to take 3.
+        let first = estimate(&webm, &corrections).unwrap();
+        assert!((14.0..28.0).contains(&first.seconds), "{}", first.seconds);
+        assert_eq!(first.key.as_deref(), Some("cpu/vp9/720p/precise"));
+        let made = estimate(&gif, &corrections).unwrap();
+        assert!((2.0..6.0).contains(&made.seconds), "{}", made.seconds);
+        assert_eq!(made.key.as_deref(), Some("cpu/gif/360p/precise"));
+        // Two passes of VP9 take longer than one.
+        let fit = Job {
+            mode: ExportMode::FitSize,
+            two_pass: true,
+            ..webm
+        };
+        let two = estimate(&fit, &corrections).unwrap();
+        assert!(two.model > first.model * 2.0, "{}", two.model);
+        // Each learns for itself.
+        let before = estimate(&mp4, &corrections).unwrap();
+        learn(&mut corrections, &first, 40.0);
+        learn(&mut corrections, &made, 9.0);
+        assert_eq!(estimate(&mp4, &corrections).unwrap(), before);
+        let next = estimate(&webm, &corrections).unwrap();
+        assert!((next.seconds - 40.0).abs() < 1e-6, "{}", next.seconds);
     }
 
     #[test]

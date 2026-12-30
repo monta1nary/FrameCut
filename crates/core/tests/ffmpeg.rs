@@ -1399,6 +1399,40 @@ fn webm_export_and_fit() {
     assert!(leftovers(&dir).1.is_empty(), "statistics left");
 }
 
+/// The precise mode encodes at the bitrate its field shows, typed or not:
+/// the same file comes out, about as big as was said.
+#[test]
+fn a_precise_webm_is_as_big_as_its_bitrate_says() {
+    let tools = require_ffmpeg!();
+    let noisy = info(tools, &noisy_recording());
+    let dir = out_dir("webm битрейт");
+    let make = |typed: Option<f64>, seconds: f64| {
+        let mut s = settings(ExportMode::Precise, AudioMode::Mix, &[(true, 1.0)]);
+        s.format = OutputFormat::WebM;
+        s.precise.short_side = Some(360);
+        s.precise.video_mbps = typed;
+        let said = export::estimate_webm(&noisy, &s, 0.0, seconds).unwrap();
+        let shown = export::precise_out(&noisy, &s).video_kbps;
+        let done = export(tools, &noisy, 0.0, seconds, s, &dir);
+        let made = std::fs::metadata(&done.path).unwrap().len();
+        println!("{typed:?}: {shown} kbit/s, said {said}, made {made}");
+        (shown, said, made)
+    };
+    let (shown, said, made) = make(None, 0.5);
+    let typed = make(Some(f64::from(shown) / 1000.0), 0.5);
+    assert_eq!((typed.0, typed.1), (shown, said));
+    let same = typed.2 as f64 / made as f64;
+    assert!((0.95..1.05).contains(&same), "{made} and {}", typed.2);
+    let low = make(Some(0.5), 3.0);
+    let share = low.2 as f64 / low.1 as f64;
+    assert!(
+        (0.6..1.5).contains(&share),
+        "said {}, made {}",
+        low.1,
+        low.2
+    );
+}
+
 /// The file went away between opening and exporting.
 #[test]
 fn a_deleted_source_is_reported_and_nothing_is_left() {
@@ -2796,6 +2830,7 @@ fn estimate_vs_actual() {
         let size = std::fs::metadata(&path).unwrap().len();
         let used = done.encoder.unwrap_or(encoder);
         let t = timing::Job {
+            format: OutputFormat::Mp4,
             mode,
             encoder: used,
             codec: VideoCodec::H264,

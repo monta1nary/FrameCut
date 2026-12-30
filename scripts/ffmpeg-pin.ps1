@@ -15,7 +15,7 @@ $FfmpegSourceUrl = 'https://github.com/FFmpeg/FFmpeg/commit/ea3d24bbe3'
 $FfmpegBuildsUrl = 'https://www.gyan.dev/ffmpeg/builds/'
 # The folder at the top of the archive.
 $FfmpegFolder = 'ffmpeg-6.0-full_build'
-# What the program asks ffmpeg for (crates/core/src/export.rs, encoders.rs, formats.rs).
+# What the program asks ffmpeg for (crates/core/src/export.rs and export/, encoders.rs).
 $NeededEncoders = 'libx264', 'libx265', 'libsvtav1', 'libaom-av1', 'h264_nvenc', 'hevc_nvenc', 'av1_nvenc',
     'h264_qsv', 'hevc_qsv', 'h264_amf', 'hevc_amf', 'aac', 'pcm_s16le', 'libvpx-vp9', 'libopus', 'gif', 'mjpeg'
 

@@ -5,9 +5,9 @@
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Shared = Arc<Mutex<Child>>;
 
@@ -72,6 +72,51 @@ pub fn command(program: &Path, priority: Priority) -> Command {
     command
 }
 
+/// Programs being started right now, and whether this one is closing.
+static STARTING: AtomicUsize = AtomicUsize::new(0);
+static CLOSING: AtomicBool = AtomicBool::new(false);
+/// The longest wait for them: starting one takes some ms, with an antivirus
+/// looking at it some more.
+const CLOSE_WAIT: Duration = Duration::from_secs(3);
+
+/// Held from before a program is started until it is one that ends with this
+/// one. Windows makes a process first and lets it run after: were this
+/// program to end in between, the other would stay as it is for good, its
+/// file in use. So closing waits for those being started, and starts no more.
+struct Starting;
+
+impl Starting {
+    fn new() -> Self {
+        // Before being counted: it waits for a lock that closing holds.
+        platform::when_closing(close);
+        STARTING.fetch_add(1, Ordering::SeqCst);
+        let starting = Self;
+        if CLOSING.load(Ordering::SeqCst) {
+            drop(starting);
+            // Nobody is there for an answer; the thread ends with the program.
+            loop {
+                std::thread::park();
+            }
+        }
+        starting
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The last thing the program does, its other threads still running.
+extern "C" fn close() {
+    CLOSING.store(true, Ordering::SeqCst);
+    let since = Instant::now();
+    while STARTING.load(Ordering::SeqCst) > 0 && since.elapsed() < CLOSE_WAIT {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// A running child. Dropping it kills the process.
 pub struct Proc {
     child: Shared,
@@ -84,8 +129,12 @@ impl Proc {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        let mut child = command.spawn()?;
-        platform::adopt(&child);
+        let mut child = {
+            let _starting = Starting::new();
+            let child = command.spawn()?;
+            platform::adopt(&child);
+            child
+        };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(child));
@@ -436,6 +485,24 @@ mod platform {
         }
     }
 
+    /// Has `run` called when `main` returns, before the other threads are
+    /// stopped. `std::process::exit` does not come by here: use it only while
+    /// nothing has been started yet.
+    pub fn when_closing(run: extern "C" fn()) {
+        // The C runtime's own.
+        unsafe extern "C" {
+            fn atexit(run: extern "C" fn()) -> i32;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: a function that lives as long as the program and does not
+            // panic. A failure (no memory) only leaves things as they were.
+            unsafe {
+                atexit(run);
+            }
+        });
+    }
+
     pub fn adopt(child: &Child) {
         let job = job();
         if job != 0 {
@@ -529,6 +596,9 @@ mod platform {
     pub fn configure(_command: &mut Command, _priority: Priority) {}
 
     pub fn adopt(_child: &Child) {}
+
+    /// Started and let run in one step here.
+    pub fn when_closing(_run: extern "C" fn()) {}
 
     pub fn kill_children() {}
 
@@ -651,5 +721,107 @@ mod tests {
         holder.join().unwrap();
         assert!(!b.exists());
         assert!(remove_file_patiently(&b), "already gone counts as removed");
+    }
+
+    /// Set for [`closes_while_starting_programs`]: how long it lives, ms.
+    #[cfg(windows)]
+    const CLOSES_AFTER: &str = "FRAMECUT_TEST_CLOSES_AFTER";
+
+    /// Not a test of its own: the program [`nothing_is_left_of_a_program_that_closes`]
+    /// runs, which closes while its threads start others.
+    #[cfg(windows)]
+    #[test]
+    fn closes_while_starting_programs() {
+        let Some(after) = std::env::var(CLOSES_AFTER)
+            .ok()
+            .and_then(|v| v.parse().ok())
+        else {
+            return;
+        };
+        // Until the test has it in its job.
+        let _ = io::stdin().read_line(&mut String::new());
+        for _ in 0..8 {
+            std::thread::spawn(|| {
+                loop {
+                    let mut c = command(Path::new("cmd.exe"), Priority::Normal);
+                    c.args(["/d", "/c", "exit"]);
+                    if let Ok(mut p) = Proc::spawn(c, &CancelToken::new()) {
+                        let _ = p.wait();
+                    }
+                }
+            });
+        }
+        // Then `main` returns, as FrameCut's does when its window is closed.
+        std::thread::sleep(Duration::from_millis(after));
+    }
+
+    /// Closed in the middle of starting ffmpeg, the program once left it
+    /// behind: made but not yet let run, it stayed so for good.
+    #[cfg(windows)]
+    #[test]
+    fn nothing_is_left_of_a_program_that_closes() {
+        use std::io::Write;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
+        };
+
+        let mut left = Vec::new();
+        for round in 0..24u64 {
+            // Everything the program starts is counted in this job.
+            // SAFETY: plain Win32 calls; the job is closed below.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            assert!(!job.is_null());
+            let mut program = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::tests::closes_while_starting_programs",
+                    "--nocapture",
+                ])
+                .env(CLOSES_AFTER, (40 + round * 3).to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            // SAFETY: both handles are open.
+            let taken = unsafe { AssignProcessToJobObject(job, program.as_raw_handle() as _) };
+            assert_ne!(taken, 0);
+            program.stdin.take().unwrap().write_all(b"\n").unwrap();
+            let status = program.wait().unwrap();
+            assert!(status.success(), "{status}");
+            let running = || {
+                // SAFETY: a plain structure with its own size.
+                unsafe {
+                    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                    let ok = QueryInformationJobObject(
+                        job,
+                        JobObjectBasicAccountingInformation,
+                        (&raw mut info).cast(),
+                        size_of_val(&info) as u32,
+                        std::ptr::null_mut(),
+                    );
+                    assert_ne!(ok, 0);
+                    assert!(info.TotalProcesses > 1, "it started nothing");
+                    info.ActiveProcesses
+                }
+            };
+            // Those that run are ended with it, in a moment.
+            let since = Instant::now();
+            while running() > 0 && since.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if running() > 0 {
+                left.push((round, running()));
+            }
+            // SAFETY: the job made above; nothing of it is to outlive the test.
+            unsafe {
+                TerminateJobObject(job, 1);
+                CloseHandle(job);
+            }
+        }
+        assert!(left.is_empty(), "left behind (round, how many): {left:?}");
     }
 }

@@ -51,9 +51,9 @@ ffmpeg отдельным процессом и не связан с ним ка
 ОБНОВЛЕНИЕ
 Закройте FrameCut и замените файлы в его папке файлами из нового архива
 (или распакуйте новый архив поверх старого с заменой). Настройки сохранятся:
-они лежат не в папке программы. Узнать, есть ли новая версия, можно кнопкой
-⚙ → «О программе» → «Проверить обновления»: она только спрашивает GitHub номер последней
-версии и открывает страницу загрузки, сама ничего не скачивает. Пока включено
+они лежат не в папке программы. То же самое программа может сделать сама:
+⚙ → «О программе» → «Проверить обновления», затем «Обновить сейчас». Прежняя
+версия останется рядом, к ней можно вернуться там же. Пока включено
 «Проверять обновления», тот же запрос уходит в фоне раз в 3 дня, а о новой
 версии скажет ссылка справа в нижней строке окна.
 
@@ -117,6 +117,8 @@ newer; AV1 on NVIDIA needs an RTX 40 or newer.
 UPDATING
 Close FrameCut and unpack the new archive over the old folder. Settings stay:
 they are not kept in the program's folder.
+The program can also do it itself: ⚙ → About → "Check for updates", then
+"Update now". The previous version stays beside it and can be put back there.
 
 REMOVING
 ⚙ → General → "Remove from the menu" (if you added the Explorer menu), close

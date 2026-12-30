@@ -360,6 +360,8 @@ fn size_parts(ui: &Ui, s: &SizeStatus, size_font: f32) -> [f32; 3] {
     [(dot + size).ceil(), caption.ceil(), fit.ceil()]
 }
 
+/// From the modes to the expected size in the bottom bar.
+pub(super) const MODES_TO_SIZE: f32 = 28.0;
 /// The dot before a size compared with the limit, with its gap.
 pub(super) const DOT_W: f32 = 16.0;
 /// The expected size in the bottom bar is this big.
@@ -767,9 +769,9 @@ impl App {
         let mut settings = false;
         let mut info = false;
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
+            ui.spacing_mut().item_spacing.x = theme::GAP_BLOCK;
             open = ui
-                .add_enabled_ui(can_open, |ui| widgets::link(ui, t("view.open"), false))
+                .add_enabled_ui(can_open, |ui| widgets::link(ui, t("view.open")))
                 .inner
                 .on_hover_text(format!(
                     "{}\n{}",
@@ -780,11 +782,7 @@ impl App {
             if !self.queue.is_empty() {
                 next = ui
                     .add_enabled_ui(can_open, |ui| {
-                        widgets::link(
-                            ui,
-                            &tr!("view.next_in_queue", count = self.queue.len()),
-                            false,
-                        )
+                        widgets::link(ui, &tr!("view.next_in_queue", count = self.queue.len()))
                     })
                     .inner
                     .on_hover_text(
@@ -840,7 +838,7 @@ impl App {
                     })
                     .inner
                     .clicked();
-                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.spacing_mut().item_spacing.x = theme::GAP_BLOCK;
                 if let Some(doc) = &self.doc {
                     let info = &doc.media.info;
                     let v = &info.video;
@@ -1194,7 +1192,7 @@ impl App {
                 .max_rect(rect)
                 .layout(Layout::right_to_left(Align::Center)),
         );
-        row.spacing_mut().item_spacing.x = 12.0;
+        row.spacing_mut().item_spacing.x = theme::GAP_WIDE;
         let mut reveal = None;
         let mut open = None;
         let mut copy = None;
@@ -1206,7 +1204,6 @@ impl App {
             && widgets::link_sized(
                 &mut row,
                 &tr!("update.available", version = note.version),
-                true,
                 theme::SIZE_CAPTION,
             )
             .on_hover_text(t("update.available_hint"))
@@ -1219,7 +1216,7 @@ impl App {
             if let Some(Ok(())) = status.and_then(|s| s.fit_link.clone())
                 && status.is_some_and(|s| !s.fits)
             {
-                fit = widgets::link_sized(&mut row, fit_link(), true, theme::SIZE_CAPTION)
+                fit = widgets::link_sized(&mut row, fit_link(), theme::SIZE_CAPTION)
                     .on_hover_text(t("size.fit_link_hint"))
                     .clicked();
             }
@@ -1228,24 +1225,18 @@ impl App {
         } else if self.done_view.is_none()
             && let Some(done) = &self.last_done
         {
-            if widgets::link_sized(
-                &mut row,
-                t("common.show_in_explorer"),
-                false,
-                theme::SIZE_CAPTION,
-            )
-            .clicked()
+            if widgets::link_sized(&mut row, t("common.show_in_explorer"), theme::SIZE_CAPTION)
+                .clicked()
             {
                 reveal = Some(done.path.clone());
             }
-            if widgets::link_sized(&mut row, t("common.copy"), false, theme::SIZE_CAPTION)
+            if widgets::link_sized(&mut row, t("common.copy"), theme::SIZE_CAPTION)
                 .on_hover_text(t("view.copy_hint"))
                 .clicked()
             {
                 copy = Some(done.path.clone());
             }
-            if widgets::link_sized(&mut row, t("common.open"), false, theme::SIZE_CAPTION).clicked()
-            {
+            if widgets::link_sized(&mut row, t("common.open"), theme::SIZE_CAPTION).clicked() {
                 open = Some(done.path.clone());
             }
             let name = done
@@ -1525,10 +1516,8 @@ impl App {
         if show_caption {
             widgets::text(ui, &s.before, theme::font(theme::SIZE_BODY), MUTED);
             let limit = match &s.limit {
-                Some(limit) => {
-                    widgets::link(ui, limit, false).on_hover_text(t("size.change_limit"))
-                }
-                None => widgets::link(ui, no_limit(), false).on_hover_text(t("size.compare")),
+                Some(limit) => widgets::link(ui, limit).on_hover_text(t("size.change_limit")),
+                None => widgets::link(ui, no_limit()).on_hover_text(t("size.compare")),
             };
             self.limit_popup(&limit);
             widgets::tabular_text(ui, &s.after, theme::font(theme::SIZE_BODY), MUTED);
@@ -1538,7 +1527,7 @@ impl App {
             let gap = caption_x + caption - ui.cursor().left();
             ui.add_space(gap.max(0.0) + 16.0);
             let r = ui
-                .add_enabled_ui(link.is_ok(), |ui| widgets::link(ui, fit_link(), true))
+                .add_enabled_ui(link.is_ok(), |ui| widgets::link(ui, fit_link()))
                 .inner;
             fit = match link {
                 Ok(()) => r.on_hover_text(tr!(
@@ -1549,7 +1538,7 @@ impl App {
             }
             .clicked();
         }
-        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.x = theme::GAP;
         fit
     }
 
@@ -1560,7 +1549,7 @@ impl App {
             .gap(6.0)
             .show(|ui| {
                 ui.set_width(260.0);
-                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().item_spacing.y = theme::GAP_ROW;
                 widgets::caption(ui, t("size.limit_caption"));
                 limit_switch(
                     ui,
@@ -1652,7 +1641,7 @@ impl App {
         left.set_clip_rect(left_rect.intersect(ui.clip_rect()));
         left.spacing_mut().item_spacing.x = 0.0;
         mode_tabs(&mut left, &mut mode, modes, None);
-        left.add_space(28.0);
+        left.add_space(MODES_TO_SIZE);
         let room = left_rect.right() - left.cursor().left();
         let fit = self.size_line(&mut left, status, BAR_SIZE, true, room);
         ui.allocate_rect(row, Sense::hover());
@@ -1788,7 +1777,7 @@ impl App {
             .gap(6.0)
             .show(|ui| {
                 ui.set_width(320.0);
-                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().item_spacing.y = theme::GAP_TIGHT;
                 self.folders_ui(ui, 320.0);
                 widgets::divider(ui, 6.0);
                 widgets::checkbox(
@@ -1825,7 +1814,7 @@ impl App {
                     .max_rect(row)
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            line.spacing_mut().item_spacing.x = 8.0;
+            line.spacing_mut().item_spacing.x = theme::GAP;
             let mut on = dir.selected && !missing;
             let check = line
                 .add_enabled_ui(!missing, |ui| widgets::checkbox(ui, &mut on, "", TEXT))
@@ -1870,7 +1859,7 @@ impl App {
                     .max_rect(zone)
                     .layout(Layout::right_to_left(Align::Center)),
             );
-            if widgets::link_sized(&mut right, t("folders.remove"), false, theme::SIZE_CAPTION)
+            if widgets::link_sized(&mut right, t("folders.remove"), theme::SIZE_CAPTION)
                 .on_hover_text(t("folders.remove_hint"))
                 .clicked()
             {
@@ -1885,7 +1874,7 @@ impl App {
                 MUTED,
             );
         }
-        if widgets::link(ui, t("folders.add"), false).clicked() {
+        if widgets::link(ui, t("folders.add")).clicked() {
             self.add_export_dir();
         }
         if blocked {
@@ -1935,8 +1924,8 @@ impl App {
             ui.new_child(
                 UiBuilder::new()
                     .max_rect(Rect::from_min_max(
-                        pos2(card.left() + 24.0, top),
-                        pos2(card.right() - 24.0, card.bottom()),
+                        pos2(card.left() + theme::PAD, top),
+                        pos2(card.right() - theme::PAD, card.bottom()),
                     ))
                     .layout(Layout::top_down(Align::Center)),
             )
@@ -1958,7 +1947,7 @@ impl App {
                     theme::font(theme::SIZE_BODY),
                     MUTED,
                 );
-                download = widgets::link(&mut ui, "ffmpeg.org/download.html", true).clicked();
+                download = widgets::link(&mut ui, "ffmpeg.org/download.html").clicked();
             }
             (Ok(_), None) => {
                 let mut ui = centered(ui, 70.0);
@@ -1977,17 +1966,17 @@ impl App {
                         .size()
                         .x;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = theme::GAP_TIGHT;
                     widgets::text(
                         ui,
                         t("preview.or_pick"),
                         theme::font(theme::SIZE_BODY),
                         MUTED,
                     );
-                    open = widgets::link(ui, t("view.open"), true).clicked();
+                    open = widgets::link(ui, t("view.open")).clicked();
                 });
                 if let Some(err) = &self.error {
-                    ui.add_space(8.0);
+                    ui.add_space(theme::GAP);
                     widgets::text(&mut ui, err, theme::font(theme::SIZE_BODY), TEXT);
                 }
             }

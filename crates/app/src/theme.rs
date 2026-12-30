@@ -318,6 +318,8 @@ pub const R_CARD: u8 = 8;
 pub const R_CHECK: u8 = 3;
 /// Inner cell of the limit switch; audio rows of the compact window.
 pub const R_INNER: u8 = 4;
+/// Dialogs, the settings window and the big tile of the empty window.
+pub const R_DIALOG: u8 = 12;
 /// The frame around the cut: [`R`] of the tracks inside it and its line.
 pub const R_CUT: u8 = 8;
 
@@ -334,6 +336,11 @@ pub const PANEL_EDGE: f32 = 8.0;
 pub const PANEL_GAP: f32 = 8.0;
 /// In the compact window.
 pub const PAD_MINI: f32 = 16.0;
+/// Inside dialogs and the cards that stand over the window.
+pub const PAD_DIALOG: f32 = 24.0;
+/// Inside cards that are a part of a panel or of the settings, and from the
+/// edges of a field, a list and an item of a side list to their text.
+pub const PAD_CARD: f32 = 12.0;
 /// Between tracks.
 pub const TRACK_GAP: f32 = 8.0;
 pub const BOTTOM_H_MINI: f32 = 68.0;
@@ -344,6 +351,28 @@ pub const CENTER_MIN_W: f32 = 560.0;
 pub const PREVIEW_MIN_H: f32 = 200.0;
 /// ...and this in the compact one.
 pub const PREVIEW_MIN_H_MINI: f32 = 140.0;
+
+// --- Room between things, from the least. Layout code takes these, never a
+// number (see the test `rooms_come_from_the_grid`).
+
+/// Between a line and the note under it.
+pub const GAP_LINE: f32 = 2.0;
+/// Between things that belong together.
+pub const GAP_TIGHT: f32 = 4.0;
+/// Between the rows of a block.
+pub const GAP_ROW: f32 = 6.0;
+/// The usual one.
+pub const GAP: f32 = 8.0;
+/// From a mark (a number, an icon, a switch) to its text.
+pub const GAP_MARK: f32 = 10.0;
+/// Between links and buttons in a row.
+pub const GAP_WIDE: f32 = 12.0;
+/// Between blocks.
+pub const GAP_BLOCK: f32 = 16.0;
+/// Over the title of a section.
+pub const GAP_SECTION: f32 = 20.0;
+/// At the end of what scrolls, over the buttons of a card.
+pub const GAP_END: f32 = 24.0;
 
 // --- Fonts: Onest in five sizes and two weights, Light for the time code.
 
@@ -571,11 +600,11 @@ pub fn apply(ctx: &egui::Context) {
         ]
         .into();
         let s = &mut style.spacing;
-        s.item_spacing = egui::vec2(8.0, 6.0);
-        s.button_padding = egui::vec2(12.0, 5.0);
+        s.item_spacing = egui::vec2(GAP, GAP_ROW);
+        s.button_padding = egui::vec2(PAD_CARD, 5.0);
         s.interact_size = egui::vec2(28.0, 28.0);
-        s.window_margin = Margin::same(16);
-        s.menu_margin = Margin::same(6);
+        s.window_margin = Margin::same(GAP_BLOCK as i8);
+        s.menu_margin = Margin::same(GAP_ROW as i8);
         s.slider_rail_height = 3.0;
         s.icon_width = 14.0;
         s.icon_width_inner = 8.0;
@@ -810,6 +839,42 @@ mod tests {
         }
     }
 
+    /// The room between things and inside cards is a constant of the grid, not
+    /// a number, in every file (the tests of a file aside).
+    #[test]
+    fn rooms_come_from_the_grid() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut bad = Vec::new();
+        for dir in [src.clone(), src.join("app")] {
+            for path in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+                if path.extension().is_none_or(|x| x != "rs") || path.ends_with("theme.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let code = text
+                    .lines()
+                    .take_while(|l| !(l.starts_with("mod ") && l.ends_with('{')));
+                for (n, line) in code.enumerate() {
+                    for call in [
+                        "add_space(",
+                        "item_spacing.x = ",
+                        "item_spacing.y = ",
+                        "Margin::same(",
+                        "Margin::symmetric(",
+                    ] {
+                        let Some(at) = line.find(call) else { continue };
+                        let rest = &line[at + call.len()..];
+                        let number = rest.starts_with(|c: char| ('1'..='9').contains(&c));
+                        if number {
+                            bad.push(format!("{}:{}: {line}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "numbers for room:\n{}", bad.join("\n"));
+    }
+
     /// No size is written as a number where text is drawn: only the scale.
     #[test]
     fn sizes_come_from_the_scale() {
@@ -836,7 +901,6 @@ mod tests {
                     "theme::semibold(",
                     "theme::light(",
                     "link_sized(",
-                    "quiet_link(",
                 ] {
                     for (at, _) in line.match_indices(call) {
                         let args = &line[at + call.len()..];

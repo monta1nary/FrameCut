@@ -25,7 +25,7 @@ const SIZE: egui::Vec2 = egui::vec2(960.0, 640.0);
 const MIN_SIZE: egui::Vec2 = egui::vec2(760.0, 520.0);
 const HEADER_H: f32 = 48.0;
 const NAV_W: f32 = 230.0;
-const NAV_PAD: f32 = 12.0;
+const NAV_PAD: f32 = theme::PAD_CARD;
 const NAV_ITEM_H: f32 = 36.0;
 /// From one side item to the next.
 const NAV_STEP: f32 = 40.0;
@@ -39,7 +39,7 @@ const CONTENT_PAD: f32 = 36.0;
 /// A row is at least this high: its name, its description and its control.
 const ROW_H: f32 = 60.0;
 /// Room above and below a row's text and control.
-const ROW_PAD: f32 = 12.0;
+const ROW_PAD: f32 = theme::PAD_CARD;
 /// A row is a whole number of these high.
 const ROW_GRID: f32 = 4.0;
 /// Between a row's text and the «Сбросить» slot.
@@ -1106,6 +1106,39 @@ fn fit(full: f32, least: f32, most: f32) -> f32 {
     most.min(full - 48.0).max(least.min(full - 16.0)).max(100.0)
 }
 
+fn window_id() -> egui::Id {
+    egui::Id::unique("settings-window")
+}
+
+/// Keeps every window, list and notice that opened over the settings above
+/// them. Call once everything of the frame is shown.
+///
+/// egui raises a window when it opens, but also the one just pressed: a
+/// press and its release within one frame raise the settings and what they
+/// open together, and those two keep the order they had before. Something
+/// opened for the second time then came up behind the settings.
+pub(super) fn keep_over_settings(ctx: &egui::Context) {
+    ctx.memory_mut(|m| {
+        let settings = egui::LayerId::new(egui::Order::Foreground, window_id());
+        // Only just open, they come over what was there.
+        if !m.areas().visible_last_frame(&settings) {
+            return;
+        }
+        let order: Vec<egui::LayerId> = m.layer_ids().collect();
+        let place = |layer: &egui::LayerId| order.iter().position(|l| l == layer);
+        let over: Vec<egui::LayerId> = m
+            .areas()
+            .visible_layer_ids()
+            .into_iter()
+            .filter(|l| l.order == settings.order && *l != settings)
+            .filter(|l| !m.areas().visible_last_frame(l) || place(l) > place(&settings))
+            .collect();
+        for layer in over {
+            m.areas_mut().set_sublayer(settings, layer);
+        }
+    });
+}
+
 /// A wrapped note in a row, `color`.
 pub(super) fn note(ui: &mut Ui, text: impl Into<String>, color: egui::Color32) -> egui::Response {
     ui.add(
@@ -1133,6 +1166,7 @@ impl App {
         if !self.settings_open {
             self.settings_confirm = None;
             self.settings_query.clear();
+            self.settings_shown = None;
             // Looked up afresh at the next opening.
             self.cache_used = None;
             return;
@@ -1162,7 +1196,7 @@ impl App {
             fit(avail.x, MIN_SIZE.x, SIZE.x),
             fit(avail.y, MIN_SIZE.y, SIZE.y),
         );
-        let id = egui::Id::unique("settings-window");
+        let id = window_id();
         let shown = egui::Modal::new(id)
             .area(egui::Modal::default_area(id).fade_in(false))
             .backdrop_color(theme::BACKDROP)
@@ -1170,7 +1204,7 @@ impl App {
                 Frame::new()
                     .fill(theme::BG)
                     .stroke(Stroke::new(1.0, theme::MODAL_EDGE))
-                    .corner_radius(CornerRadius::same(12))
+                    .corner_radius(CornerRadius::same(theme::R_DIALOG))
                     .inner_margin(Margin::ZERO),
             )
             .show(ctx, |ui| {
@@ -1236,7 +1270,7 @@ impl App {
                 .max_rect(inner)
                 .layout(Layout::top_down(Align::Min)),
         );
-        col.add_space(4.0);
+        col.add_space(theme::GAP_TIGHT);
         let mut query = std::mem::take(&mut self.settings_query);
         widgets::search_field(
             &mut col,
@@ -1250,7 +1284,7 @@ impl App {
             self.settings_confirm = None;
         }
         self.settings_query = query;
-        col.add_space(12.0);
+        col.add_space(theme::GAP_WIDE);
         let searching = !self.settings_query.trim().is_empty();
         let current = self.settings_section();
         let mut chosen = None;
@@ -1337,17 +1371,21 @@ impl App {
             t("settings.results").to_string()
         };
         widgets::text(&mut col, title, theme::semibold(theme::SIZE_TITLE), TEXT);
-        col.add_space(12.0);
+        col.add_space(theme::GAP_WIDE);
         let rows_top = col.cursor().min.y;
         // The rows end CONTENT_PAD before the window's edge; the scroll bar sits in that margin.
         let width = (inner.width() - (CONTENT_PAD - 12.0)).max(200.0);
-        let area = egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .id_salt(("settings-rows", section.id(), query.is_empty()));
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        // Another section, another search or the window opened again: from the top.
+        let shown = Some((section, query.clone()));
+        if self.settings_shown != shown {
+            self.settings_shown = shown;
+            area = area.vertical_scroll_offset(0.0);
+        }
         widgets::scroll_area(&mut col, "settings-rows", area, theme::BG, |ui, _| {
             ui.spacing_mut().item_spacing.y = 0.0;
             // Room under the line, so the first row starts clear of the fade.
-            ui.add_space(4.0);
+            ui.add_space(theme::GAP_TIGHT);
             if query.is_empty() {
                 if section == Section::Keys {
                     self.keys_info(ui, width);
@@ -1358,9 +1396,9 @@ impl App {
                         continue;
                     }
                     if let Some(group) = row.group {
-                        ui.add_space(20.0);
+                        ui.add_space(theme::GAP_SECTION);
                         widgets::text(ui, t(group), theme::semibold(theme::SIZE_BODY), MUTED);
-                        ui.add_space(4.0);
+                        ui.add_space(theme::GAP_TIGHT);
                         first = true;
                     }
                     self.setting_row(ui, row, width, first);
@@ -1382,15 +1420,15 @@ impl App {
                         continue;
                     }
                     any = true;
-                    ui.add_space(12.0);
+                    ui.add_space(theme::GAP_WIDE);
                     widgets::text(ui, s.title(), theme::semibold(theme::SIZE_BODY), MUTED);
-                    ui.add_space(4.0);
+                    ui.add_space(theme::GAP_TIGHT);
                     for (k, row) in found.into_iter().enumerate() {
                         self.setting_row(ui, row, width, k == 0);
                     }
                 }
                 if !any {
-                    ui.add_space(8.0);
+                    ui.add_space(theme::GAP);
                     widgets::text(
                         ui,
                         t("common.nothing_found"),
@@ -1399,7 +1437,7 @@ impl App {
                     );
                 }
             }
-            ui.add_space(24.0);
+            ui.add_space(theme::GAP_END);
         });
         // Over the rows: the line under the title and the fade under it.
         let p = ui.painter();
@@ -1556,7 +1594,7 @@ impl App {
                     .max_rect(slot)
                     .layout(Layout::right_to_left(Align::Center)),
             );
-            reset = widgets::quiet_link(&mut s, t("common.reset"), theme::SIZE_CAPTION)
+            reset = widgets::link_sized(&mut s, t("common.reset"), theme::SIZE_CAPTION)
                 .on_hover_text(t("settings.reset_hint"))
                 .clicked();
         }
@@ -1597,7 +1635,7 @@ impl App {
                     .max_rect(Rect::from_min_size(pos2(text_left, at), vec2(w, 4000.0)))
                     .layout(Layout::top_down(Align::Min)),
             );
-            c.spacing_mut().item_spacing.y = 4.0;
+            c.spacing_mut().item_spacing.y = theme::GAP_TIGHT;
             add(app, &mut c, w);
             c.min_rect().height()
         };
@@ -1706,22 +1744,22 @@ impl App {
     fn section_footer(&mut self, ui: &mut Ui, section: Section, width: f32) {
         match section {
             Section::Keys => {
-                ui.add_space(16.0);
+                ui.add_space(theme::GAP_BLOCK);
                 let all_default = Action::ALL
                     .iter()
                     .all(|&a| self.config.keybinds.is_default(a));
                 if self.settings_confirm == Some(Confirm::ResetKeys) {
                     note(ui, t("keys.reset_all_q"), TEXT);
-                    ui.add_space(8.0);
+                    ui.add_space(theme::GAP);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = theme::GAP;
                         if widgets::secondary_button(ui, t("keys.reset_all")).clicked() {
                             self.config.keybinds = keybinds::Keybinds::default();
                             self.bind_conflict = None;
                             self.recording = None;
                             self.settings_confirm = None;
                         }
-                        if widgets::link(ui, t("common.cancel"), false).clicked() {
+                        if widgets::link(ui, t("common.cancel")).clicked() {
                             self.settings_confirm = None;
                         }
                     });
@@ -1737,7 +1775,7 @@ impl App {
                 }
             }
             Section::About => {
-                ui.add_space(20.0);
+                ui.add_space(theme::GAP_SECTION);
                 let (r, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
                 ui.painter().text(
                     r.left_center(),
@@ -1757,12 +1795,13 @@ impl App {
             .fill(theme::SIDE)
             .stroke(Stroke::new(1.0, theme::LINE))
             .corner_radius(CornerRadius::same(theme::R_CARD))
-            .inner_margin(Margin::same(14))
+            .inner_margin(Margin::same(theme::PAD_CARD as i8))
             .show(ui, |ui| {
-                ui.set_width(width - 30.0);
+                // Less the card's margins and its edge.
+                ui.set_width(width - 2.0 * theme::PAD_CARD - 2.0);
                 note(ui, t("keys.info"), MUTED);
             });
-        ui.add_space(8.0);
+        ui.add_space(theme::GAP);
     }
 
     /// The keys of `action` as keycaps, or what recording shows.
@@ -1805,18 +1844,17 @@ impl App {
         let mut replace = false;
         let mut keep = false;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.spacing_mut().item_spacing.x = theme::GAP_WIDE;
             widgets::text(
                 ui,
                 tr!("keys.in_use", keys = bind.label(), action = holder.title()),
                 theme::font(theme::SIZE_CAPTION),
                 TEXT,
             );
-            replace = widgets::link_sized(ui, t("keys.replace"), true, theme::SIZE_CAPTION)
+            replace = widgets::link_sized(ui, t("keys.replace"), theme::SIZE_CAPTION)
                 .on_hover_text(tr!("keys.replace_hint", action = holder.title()))
                 .clicked();
-            keep =
-                widgets::link_sized(ui, t("common.cancel"), false, theme::SIZE_CAPTION).clicked();
+            keep = widgets::link_sized(ui, t("common.cancel"), theme::SIZE_CAPTION).clicked();
         });
         if replace {
             self.config.keybinds.assign(action, bind);
@@ -1927,7 +1965,7 @@ impl App {
                     theme::font(theme::SIZE_CAPTION),
                     TEXT,
                 );
-                if widgets::link_sized(ui, t("menu.update"), true, theme::SIZE_CAPTION).clicked() {
+                if widgets::link_sized(ui, t("menu.update"), theme::SIZE_CAPTION).clicked() {
                     let result = self.change_shell_menu(true);
                     self.shell_message = Some(match result {
                         Ok(text) => (text, true),
@@ -1943,7 +1981,7 @@ impl App {
                 tr!("set.explorer_missing", path = target.display())
             };
             note(ui, text, TEXT);
-            if widgets::link_sized(ui, t("menu.update_items"), true, theme::SIZE_CAPTION)
+            if widgets::link_sized(ui, t("menu.update_items"), theme::SIZE_CAPTION)
                 .on_hover_text(t("menu.update_items_hint"))
                 .clicked()
             {
@@ -2003,8 +2041,7 @@ impl App {
             ),
             None => t("set.cache_counting").to_string(),
         };
-        let place =
-            framecut_core::config::cache_root().map_or(String::new(), |d| d.display().to_string());
+        let place = crate::cache_root().map_or(String::new(), |d| d.display().to_string());
         note(ui, text, MUTED).on_hover_text(place);
     }
     fn reset_all_control(&mut self, ui: &mut Ui) {
@@ -2019,12 +2056,11 @@ impl App {
         }
         note(ui, t("set.reset_all_q"), TEXT);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            if widgets::link_sized(ui, t("set.reset_all_yes"), true, theme::SIZE_CAPTION).clicked()
-            {
+            ui.spacing_mut().item_spacing.x = theme::GAP_WIDE;
+            if widgets::link_sized(ui, t("set.reset_all_yes"), theme::SIZE_CAPTION).clicked() {
                 self.reset_all_settings();
             }
-            if widgets::link_sized(ui, t("common.cancel"), false, theme::SIZE_CAPTION).clicked() {
+            if widgets::link_sized(ui, t("common.cancel"), theme::SIZE_CAPTION).clicked() {
                 self.settings_confirm = None;
             }
         });
@@ -2102,7 +2138,7 @@ impl App {
         // As high as a plain control: it starts level with the row's name and grows down.
         let width = ui.max_rect().width().min(300.0);
         ui.allocate_ui_with_layout(vec2(width, CONTROL_H), Layout::top_down(Align::Max), |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = theme::GAP;
             limit_switch(
                 ui,
                 &mut self.config,
@@ -2381,7 +2417,7 @@ impl App {
         } else {
             t("set.gpu_info_show")
         };
-        if widgets::link_sized(ui, label, false, theme::SIZE_CAPTION).clicked() {
+        if widgets::link_sized(ui, label, theme::SIZE_CAPTION).clicked() {
             self.encoder_info_open = !self.encoder_info_open;
         }
         if self.encoder_info_open {
@@ -2389,7 +2425,7 @@ impl App {
                 .fill(theme::SIDE)
                 .stroke(Stroke::new(1.0, theme::LINE))
                 .corner_radius(CornerRadius::same(theme::R_CARD))
-                .inner_margin(Margin::same(12))
+                .inner_margin(Margin::same(theme::PAD_CARD as i8))
                 .show(ui, |ui| {
                     note(ui, t("set.gpu_info"), MUTED);
                 });
@@ -2410,7 +2446,7 @@ impl App {
             .fill(theme::SIDE)
             .stroke(Stroke::new(1.0, theme::LINE))
             .corner_radius(CornerRadius::same(theme::R_CARD))
-            .inner_margin(Margin::same(12))
+            .inner_margin(Margin::same(theme::PAD_CARD as i8))
             .show(ui, |ui| {
                 widgets::text(ui, "NVIDIA", theme::semibold(theme::SIZE_BODY), TEXT);
                 let api = nv.api.map(nvidia::api_text).unwrap_or_else(|| "?".into());
@@ -2545,7 +2581,7 @@ impl App {
             |r| format!("github.com/{r}"),
         );
         let r = ui
-            .add_enabled_ui(repository.is_some(), |ui| widgets::link(ui, &label, true))
+            .add_enabled_ui(repository.is_some(), |ui| widgets::link(ui, &label))
             .inner;
         let r = if repository.is_none() {
             r.on_disabled_hover_text(t("about.no_repo"))
@@ -3331,6 +3367,61 @@ mod tests {
             delay > std::time::Duration::from_secs(3600),
             "woken after {delay:?} by {causes:?}"
         );
+    }
+
+    /// A section scrolled down leaves the others, and itself the next time,
+    /// at the top; so do another search and the window opened again.
+    #[test]
+    fn every_section_opens_at_the_top() {
+        i18n::scoped(Lang::Ru, || {
+            let mut s = super::uitest::Screen::new(vec2(1200.0, 800.0), Config::default());
+            s.app.settings_open = true;
+            // Where the section's rows are, by its first texts under the title.
+            let look = |s: &super::uitest::Screen| -> Vec<(String, Rect)> {
+                s.words()
+                    .into_iter()
+                    .filter(|(_, r)| r.left() > 480.0 && r.top() > 150.0)
+                    .collect()
+            };
+            let rows = pos2(750.0, 450.0);
+            let mut at_top = Vec::new();
+            for section in Section::ALL {
+                s.app.set_settings_section(section);
+                s.draw();
+                at_top.push(look(&s));
+            }
+            let mut scrolled = 0;
+            for (k, section) in Section::ALL.into_iter().enumerate() {
+                s.app.set_settings_section(section);
+                s.draw();
+                assert_eq!(look(&s), at_top[k], "{section:?} after another");
+                s.scroll_down(rows);
+                scrolled += usize::from(look(&s) != at_top[k]);
+                // Stays where it was scrolled to while it is shown.
+                let there = look(&s);
+                s.draw();
+                assert_eq!(look(&s), there, "{section:?}");
+            }
+            assert!(scrolled >= 4, "{scrolled} sections scroll");
+            let last = Section::ALL.len() - 1;
+            assert_ne!(look(&s), at_top[last]);
+            s.app.settings_open = false;
+            s.draw();
+            s.app.settings_open = true;
+            s.draw();
+            assert_eq!(look(&s), at_top[last], "opened again");
+            // What a search finds is shown from its first line too.
+            s.app.settings_query = "а".into();
+            s.draw();
+            let found = look(&s);
+            s.scroll_down(rows);
+            assert_ne!(look(&s), found);
+            s.app.settings_query = "аа".into();
+            s.draw();
+            s.app.settings_query = "а".into();
+            s.draw();
+            assert_eq!(look(&s), found);
+        });
     }
 
     #[test]

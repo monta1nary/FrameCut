@@ -38,8 +38,8 @@ const MISSING_OPACITY: f32 = 0.45;
 /// The first-start hint: a card over the drop zone, at least this wide
 /// (wider when its buttons need it), with these margins and corners.
 const HINT_W: f32 = 460.0;
-const HINT_PAD: f32 = 24.0;
-const HINT_R: u8 = 12;
+const HINT_PAD: f32 = theme::PAD_DIALOG;
+const HINT_R: u8 = theme::R_DIALOG;
 /// A step's number in its circle, and the room from it to the step's text.
 const STEP_DOT: f32 = 28.0;
 const STEP_TEXT_GAP: f32 = 14.0;
@@ -101,7 +101,7 @@ fn hint_card(ui: &mut Ui, inner: f32) -> Option<HintPress> {
     {
         press = Some(HintPress::Close);
     }
-    ui.add_space(16.0);
+    ui.add_space(theme::GAP_BLOCK);
 
     // The steps: a number in a circle, what to do, how.
     let text_w = inner - STEP_DOT - STEP_TEXT_GAP;
@@ -168,7 +168,7 @@ fn hint_card(ui: &mut Ui, inner: f32) -> Option<HintPress> {
             theme::DIM,
         );
     }
-    ui.add_space(24.0);
+    ui.add_space(theme::GAP_END);
 
     // «Больше не показывать» on the left, «Понятно» on the right.
     let (buttons, _) = ui.allocate_exact_size(vec2(inner, HINT_BUTTON_H), Sense::hover());
@@ -177,7 +177,7 @@ fn hint_card(ui: &mut Ui, inner: f32) -> Option<HintPress> {
             .max_rect(buttons)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    if widgets::link_sized(&mut left, t("onboarding.never"), false, theme::SIZE_BODY).clicked() {
+    if widgets::link_sized(&mut left, t("onboarding.never"), theme::SIZE_BODY).clicked() {
         press = Some(HintPress::Never);
     }
     let got = t("onboarding.got_it");
@@ -322,10 +322,10 @@ impl App {
             &ctx,
             Rect::from_min_size(pos2(cx - 26.0, y), vec2(52.0, 52.0)),
         );
-        p.rect_filled(tile, CornerRadius::same(12), theme::TRACK);
+        p.rect_filled(tile, CornerRadius::same(theme::R_DIALOG), theme::TRACK);
         p.rect_stroke(
             tile,
-            CornerRadius::same(12),
+            CornerRadius::same(theme::R_DIALOG),
             Stroke::new(1.0, theme::TILE_EDGE),
             StrokeKind::Inside,
         );
@@ -470,10 +470,9 @@ impl App {
                 .max_rect(head)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
-        let clear =
-            widgets::link_sized(&mut clear_ui, t("empty.clear"), false, theme::SIZE_CAPTION)
-                .on_hover_text(t("empty.clear_hint"))
-                .clicked();
+        let clear = widgets::link_sized(&mut clear_ui, t("empty.clear"), theme::SIZE_CAPTION)
+            .on_hover_text(t("empty.clear_hint"))
+            .clicked();
 
         let can_open = self.tools.is_ok() && self.can_open();
         let now = std::time::SystemTime::now();
@@ -600,7 +599,7 @@ impl App {
             .show(&ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_max_width(320.0);
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = theme::GAP_ROW;
                     widgets::text(
                         ui,
                         t("empty.missing"),
@@ -616,7 +615,7 @@ impl App {
                         .wrap(),
                     );
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = theme::GAP;
                         remove = widgets::button(ui, t("empty.remove")).clicked();
                         close = widgets::button(ui, t("common.close")).clicked();
                     });

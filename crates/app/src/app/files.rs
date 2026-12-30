@@ -410,7 +410,7 @@ impl App {
         };
         // What the disk cache has of it goes along to the new name.
         if doc.media.info.path != path
-            && let (Some(root), Some(dir)) = (config::cache_root(), &doc.media.cache_dir)
+            && let (Some(root), Some(dir)) = (crate::cache_root(), &doc.media.cache_dir)
         {
             let _ = cache::follow_renamed(&root, dir, path);
         }

@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.12.0.schema.json
+
+PackageIdentifier: monta1nary.FrameCut
+PackageVersion: 0.6.7
+PackageLocale: en-US
+Publisher: monta1nary
+PublisherUrl: https://github.com/monta1nary
+PublisherSupportUrl: https://github.com/monta1nary/FrameCut/issues
+PackageName: FrameCut
+PackageUrl: https://github.com/monta1nary/FrameCut
+License: MIT
+LicenseUrl: https://github.com/monta1nary/FrameCut/blob/v0.6.7/LICENSE
+ShortDescription: A small program for cutting pieces out of videos.
+Description: |-
+  Open a video, mark the part you need and export it. The fast cut copies the video without re-encoding, the precise cut is exact to the frame, and "Fit to size" works out the quality for a given file size. Saves MP4, WebM and GIF. It is not a video editor.
+  FFmpeg 6.0 (GPL v3) is included and runs as a separate program.
+Moniker: framecut
+Tags:
+- cut
+- ffmpeg
+- gif
+- trim
+- video
+- video-cutter
+- webm
+ReleaseNotesUrl: https://github.com/monta1nary/FrameCut/releases/tag/v0.6.7
+ManifestType: defaultLocale
+ManifestVersion: 1.12.0

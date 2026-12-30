@@ -83,7 +83,7 @@ enum Taken {
 
 /// The widest card; a narrower window gets 90 % of its width.
 const CARD_W: f32 = 440.0;
-const CARD_PAD: f32 = 24.0;
+const CARD_PAD: f32 = theme::PAD_DIALOG;
 /// The percentage right of the bar.
 const PERCENT_W: f32 = 44.0;
 
@@ -113,12 +113,12 @@ pub(super) fn card_sized<R>(
             Frame::new()
                 .fill(theme::CARD)
                 .stroke(Stroke::new(1.0, theme::FIELD_EDGE))
-                .corner_radius(CornerRadius::same(12))
+                .corner_radius(CornerRadius::same(theme::R_DIALOG))
                 .inner_margin(Margin::same(CARD_PAD as i8)),
         )
         .show(ctx, |ui| {
             ui.set_width(inner);
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = theme::GAP;
             add(ui, inner)
         });
     // egui puts it in the middle by the size it had the last time (none at
@@ -162,12 +162,12 @@ pub(super) fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
 
 /// A row of buttons from the right edge: `add` adds them right to left.
 pub(super) fn buttons<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.add_space(8.0);
+    ui.add_space(theme::GAP);
     ui.allocate_ui_with_layout(
         vec2(width, widgets::BUTTON_H),
         Layout::right_to_left(Align::Center),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = theme::GAP;
             add(ui)
         },
     )
@@ -202,7 +202,7 @@ fn badge(ui: &mut Ui, icon: Icon, color: egui::Color32) {
 /// «✓ Скопировано в буфер»: the finished file was put on the clipboard by itself.
 fn copied_line(ui: &mut Ui) {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = theme::GAP_ROW;
         let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
         icons::paint(ui.painter(), Icon::Check, r.center(), 13.0, theme::OK);
         widgets::text(ui, t("done.copied"), theme::font(theme::SIZE_BODY), MUTED);
@@ -219,10 +219,10 @@ fn headline(
     under: Option<(&str, &str)>,
 ) {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.spacing_mut().item_spacing.x = theme::GAP_WIDE;
         badge(ui, icon, color);
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().item_spacing.y = theme::GAP_LINE;
             title(ui, heading);
             if let Some((name, full)) = under {
                 file_line(ui, name, full, width - 48.0);
@@ -366,7 +366,7 @@ impl App {
             );
             // Not of a file picked by hand: that is asked every time.
             if !from_list {
-                ui.add_space(4.0);
+                ui.add_space(theme::GAP_TIGHT);
                 widgets::checkbox(ui, &mut dont_ask, t("trash.dont_ask"), MUTED);
             }
             buttons(ui, w, |ui| {
@@ -482,7 +482,7 @@ impl App {
                 MUTED,
             );
             if exists {
-                ui.add_space(2.0);
+                ui.add_space(theme::GAP_LINE);
                 widgets::text(
                     ui,
                     if own {
@@ -496,7 +496,7 @@ impl App {
             }
             if exists && !own {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = theme::GAP_MARK;
                     if widgets::toggle(ui, &mut ask.overwrite, t("name_ask.overwrite")).changed() {
                         ask.sure = false;
                     }
@@ -601,7 +601,7 @@ impl App {
                     theme::WARN,
                 );
             }
-            ui.add_space(2.0);
+            ui.add_space(theme::GAP_LINE);
             // Whole, however long: the number is at the end.
             ui.add(
                 egui::Label::new(
@@ -735,9 +735,9 @@ impl App {
                 card(ctx, "export-dialog", |ui, w| {
                     title(ui, t("export.button"));
                     file_line(ui, file, file, w);
-                    ui.add_space(6.0);
+                    ui.add_space(theme::GAP_ROW);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = theme::GAP;
                         widgets::progress_bar(ui, fraction.map(|f| f as f32), w - PERCENT_W - 8.0);
                         let (cell, _) =
                             ui.allocate_exact_size(vec2(PERCENT_W, 18.0), Sense::hover());
@@ -854,7 +854,7 @@ impl App {
                     if let Some(text) = &log_text {
                         ui.horizontal(|ui| {
                             ui.set_width(w);
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = theme::GAP_TIGHT;
                             let icon = if *log_open {
                                 Icon::ChevronDown
                             } else {
@@ -862,13 +862,20 @@ impl App {
                             };
                             let (r, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
                             icons::paint(ui.painter(), icon, r.center(), 14.0, MUTED);
-                            if widgets::action_link(ui, t("export.details")).clicked() {
+                            if widgets::link_sized(ui, t("export.details"), theme::SIZE_CAPTION)
+                                .clicked()
+                            {
                                 *log_open = !*log_open;
                             }
                             // The whole log, at the end of the same line.
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if let Some(log) = &failure.log
-                                    && widgets::action_link(ui, t("export.open_log")).clicked()
+                                    && widgets::link_sized(
+                                        ui,
+                                        t("export.open_log"),
+                                        theme::SIZE_CAPTION,
+                                    )
+                                    .clicked()
                                 {
                                     open_log = Some(log.clone());
                                 }
@@ -1088,15 +1095,15 @@ impl App {
                 }
             });
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.spacing_mut().item_spacing.x = theme::GAP_WIDE;
                 widgets::text(
                     ui,
                     tr!("done.closing_in", seconds = left.as_secs() + 1),
                     theme::font(theme::SIZE_CAPTION),
                     DIM,
                 );
-                stay = widgets::action_link(ui, t("jobs.keep_open")).clicked();
-                close = widgets::action_link(ui, t("common.close")).clicked();
+                stay = widgets::link_sized(ui, t("jobs.keep_open"), theme::SIZE_CAPTION).clicked();
+                close = widgets::link_sized(ui, t("common.close"), theme::SIZE_CAPTION).clicked();
             });
         });
         if copy {

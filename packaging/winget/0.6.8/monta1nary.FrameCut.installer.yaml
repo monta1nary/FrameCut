@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
+
+PackageIdentifier: monta1nary.FrameCut
+PackageVersion: 0.6.8
+Platform:
+- Windows.Desktop
+MinimumOSVersion: 10.0.0.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+- RelativeFilePath: FrameCut-0.6.8\FrameCut.exe
+  PortableCommandAlias: framecut
+# FrameCut looks for ffmpeg.exe and ffprobe.exe beside itself: started through
+# winget's link in another folder it would not find them.
+ArchiveBinariesDependOnPath: true
+# It updates itself.
+RequireExplicitUpgrade: true
+UpgradeBehavior: uninstallPrevious
+ReleaseDate: 2026-12-30
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/monta1nary/FrameCut/releases/download/v0.6.8/FrameCut-0.6.8.zip
+  InstallerSha256: 7CBB87278ABEBD6376F4A45422680B016616A52FF70F8E71520443962CA453FC
+ManifestType: installer
+ManifestVersion: 1.12.0

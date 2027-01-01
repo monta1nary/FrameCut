@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use eframe::egui::epaint::text::FontsView;
 use eframe::egui::{self, Align, Layout, Margin, vec2};
+use framecut_core::config::Config;
 use framecut_core::i18n::t;
 use framecut_core::{applog, process, report};
 
@@ -110,8 +111,10 @@ fn show_window(report: &Path) {
 /// The command line of the window that shows a report.
 pub const CRASH_FLAG: &str = "--crash-report";
 
-/// «Произошла ошибка»: the window of `--crash-report <file>`.
-pub fn show(report: PathBuf) -> eframe::Result {
+/// «Произошла ошибка»: the window of `--crash-report <file>`, its button in
+/// the accent of `config`.
+pub fn show(report: PathBuf, config: &Config) -> eframe::Result {
+    let (accent, timeline_only) = (config.accent, config.accent_timeline_only);
     let text = std::fs::read_to_string(&report).unwrap_or_default();
     let mut fonts = theme::measuring_fonts();
     let width = window_width(button_widths(&mut fonts.with_pixels_per_point(1.0)));
@@ -135,6 +138,7 @@ pub fn show(report: PathBuf) -> eframe::Result {
             crate::winicon::apply(cc);
             crate::winframe::apply(cc);
             theme::apply(&cc.egui_ctx);
+            theme::set_accent(&cc.egui_ctx, accent, timeline_only);
             Ok(Box::new(CrashWindow {
                 text,
                 copied: false,

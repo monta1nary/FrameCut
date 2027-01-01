@@ -150,6 +150,49 @@ mod tests {
         }
     }
 
+    /// A key whose letter egui does not know comes by its place on the
+    /// keyboard: so Ctrl+Я and Ctrl+Н are Ctrl+Z and Ctrl+Y. None of the
+    /// letters of the Russian and the Ukrainian layout is taken for another.
+    #[test]
+    fn cyrillic_letters_leave_the_keys_to_their_places() {
+        let letters = "абвгґдеёєжзиіїйклмнопрстуфхцчшщъыьэюя";
+        for c in letters.chars() {
+            let up: String = c.to_uppercase().collect();
+            assert_eq!(Key::from_name(&c.to_string()), None, "{c}");
+            assert_eq!(Key::from_name(&up), None, "{up}");
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_come_by_their_exact_keys_and_repeat() {
+        let both = Modifiers {
+            shift: true,
+            ..Modifiers::COMMAND
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::COMMAND
+        };
+        let (actions, left) = run(
+            vec![
+                press(Key::Z, Modifiers::COMMAND, false),
+                press(Key::Z, Modifiers::COMMAND, true),
+                press(Key::Y, Modifiers::COMMAND, false),
+                press(Key::Z, both, false),
+                // AltGr+Z types a letter on some layouts.
+                press(Key::Z, alt, false),
+                press(Key::Y, both, false),
+                press(Key::Z, Modifiers::NONE, false),
+            ],
+            |_| true,
+        );
+        assert_eq!(
+            actions,
+            [Action::Undo, Action::Undo, Action::Redo, Action::RedoOther]
+        );
+        assert_eq!(left, 3);
+    }
+
     fn press(key: Key, modifiers: Modifiers, repeat: bool) -> Event {
         Event::Key {
             key,

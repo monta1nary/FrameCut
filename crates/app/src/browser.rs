@@ -4,17 +4,20 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, Sense, Ui};
-use framecut_core::browse::{self, Entry};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Layout, Role, Sense, Ui, WidgetInfo,
+};
+use framecut_core::browse::{self, Entry, Problem};
 use framecut_core::i18n::t;
 use framecut_core::listthumbs::Size;
 use framecut_core::tr;
 
 use crate::anim;
+use crate::icons::{self, Icon};
 use crate::listthumbs::{self, ListThumbs, Shown};
 use crate::theme::{self, MUTED, TEXT};
 use crate::watch::Watch;
-use crate::widgets;
+use crate::widgets::{self, MenuItem};
 
 /// A file's row and a folder's.
 pub const FILE_ROW_H: f32 = 60.0;
@@ -33,8 +36,14 @@ pub const THUMB: egui::Vec2 = egui::vec2(64.0, 36.0);
 /// recordings and exports appear.
 const RESCAN: Duration = Duration::from_secs(2);
 
+/// The row of folders over the list: how high it is, the room left and right
+/// of a name within its plate, and the place of the chevron between two.
+const CRUMB_H: f32 = 24.0;
+const CRUMB_PAD: f32 = 4.0;
+const CRUMB_GAP: f32 = 10.0;
+
 /// A folder's entries, or why it could not be read.
-type Listing = Result<Vec<Entry>, String>;
+type Listing = Result<Vec<Entry>, Problem>;
 
 /// What is in `dir`; the drives for `None`.
 fn list(dir: &Option<PathBuf>) -> Listing {
@@ -49,7 +58,7 @@ fn list(dir: &Option<PathBuf>) -> Listing {
                 modified: None,
             })
             .collect()),
-        Some(dir) => browse::list(dir).map_err(|e| e.to_string()),
+        Some(dir) => browse::list(dir).map_err(|e| Problem::of(&e)),
     }
 }
 
@@ -79,7 +88,7 @@ pub struct Browser {
     /// `None` lists the drives.
     dir: Option<PathBuf>,
     entries: Vec<Entry>,
-    error: Option<String>,
+    error: Option<Problem>,
     /// The folder was read since it was chosen.
     listed: bool,
     /// It is read again with its rows left in place (see [`Self::reread`]).
@@ -91,6 +100,11 @@ pub struct Browser {
     readings: u64,
     watch: Option<Watch<Option<PathBuf>, Listing>>,
     filter: String,
+    /// The drives for the computer's menu: read in the background before it
+    /// is opened first, and again each time it is.
+    drives: Vec<PathBuf>,
+    drives_rx: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
+    drives_asked: bool,
     /// Lower rows and smaller thumbnails (Settings → Appearance).
     pub compact: bool,
     /// A thumbnail and length for each video; without them nothing is decoded.
@@ -110,6 +124,9 @@ impl Browser {
             readings: 0,
             watch: None,
             filter: String::new(),
+            drives: Vec::new(),
+            drives_rx: None,
+            drives_asked: false,
             compact: false,
             thumbs: true,
         }
@@ -133,6 +150,12 @@ impl Browser {
     #[cfg(test)]
     pub fn loading(&self) -> bool {
         self.reading.is_some()
+    }
+
+    /// The drives in the computer's menu.
+    #[cfg(test)]
+    pub fn drives(&self) -> &[PathBuf] {
+        &self.drives
     }
 
     pub fn dir(&self) -> Option<&Path> {
@@ -231,10 +254,201 @@ impl Browser {
             }
             Err(e) => {
                 self.entries.clear();
-                self.error = Some(tr!("browser.open_failed", error = e));
+                self.error = Some(e);
             }
         }
     }
+
+    /// Reads the drives in the background; the ones known stay until then.
+    fn read_drives(&mut self, ctx: &egui::Context) {
+        self.drives_asked = true;
+        if self.drives_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let started = std::thread::Builder::new()
+            .name("drives".into())
+            .spawn(move || {
+                let _ = tx.send(browse::roots());
+                ctx.request_repaint();
+            });
+        self.drives_rx = started.is_ok().then_some(rx);
+    }
+
+    fn poll_drives(&mut self, ctx: &egui::Context) {
+        if !self.drives_asked {
+            self.read_drives(ctx);
+        }
+        if let Some(rx) = &self.drives_rx {
+            match rx.try_recv() {
+                Ok(drives) => {
+                    self.drives = drives;
+                    self.drives_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.drives_rx = None,
+            }
+        }
+    }
+
+    /// The computer with its menu, and the folders of the path, each to open:
+    /// the drive, as many of the last folders as there is room for, the
+    /// current one. A drag of the panel changes how many.
+    fn path_row(&mut self, ui: &mut Ui, export_dir: Option<&Path>) {
+        self.poll_drives(ui.ctx());
+        let (row, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), CRUMB_H), Sense::hover());
+        // The icon itself, not its plate, is in line with the text below.
+        let side = (CRUMB_H - icons::SIZE) / 2.0;
+        let place =
+            egui::Rect::from_min_size(row.min - egui::vec2(side, 0.0), egui::Vec2::splat(CRUMB_H));
+        let computer = self.computer(ui, place);
+        let mut go = self.computer_menu(ui, &computer, export_dir);
+
+        let left = place.right();
+        // The last plate may reach past the content, its name may not.
+        let room = row.right() + CRUMB_PAD - left;
+        let font = theme::font(theme::SIZE_BODY);
+        let crumbs = self.dir.as_deref().map(browse::crumbs).unwrap_or_default();
+        if crumbs.is_empty() {
+            // All the drives, listed below.
+            let name = widgets::fit_end(ui, t("browser.drives"), &font, room - 2.0 * CRUMB_PAD);
+            let at = egui::pos2(left + CRUMB_PAD, row.center().y);
+            ui.painter()
+                .text(at, Align2::LEFT_CENTER, name, font.clone(), TEXT);
+        }
+        let widths: Vec<f32> = crumbs
+            .iter()
+            .map(|c| {
+                let name = ui
+                    .painter()
+                    .layout_no_wrap(c.name.clone(), font.clone(), TEXT);
+                (name.size().x + 2.0 * CRUMB_PAD).ceil()
+            })
+            .collect();
+        let fit = browse::fit_crumbs(&widths, CRUMB_GAP, room);
+        let current = crumbs.len().saturating_sub(1);
+        let mut x = left;
+        for (k, crumb) in crumbs.iter().enumerate() {
+            if k > 0 && k < fit.from {
+                continue;
+            }
+            if k > 0 {
+                icons::paint(
+                    ui.painter(),
+                    Icon::ChevronRight,
+                    egui::pos2(x + CRUMB_GAP / 2.0, row.center().y),
+                    CRUMB_GAP,
+                    theme::DIM,
+                );
+                x += CRUMB_GAP;
+            }
+            let width = match k {
+                0 => fit.first,
+                k if k == current => fit.last,
+                k => widths[k],
+            };
+            let rect =
+                egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(width, CRUMB_H));
+            x += width;
+            let name = if width < widths[k] {
+                widgets::fit_end(ui, &crumb.name, &font, width - 2.0 * CRUMB_PAD)
+            } else {
+                crumb.name.clone()
+            };
+            let resp = ui.interact(
+                rect,
+                ui.scope_id().with(("crumb", &crumb.path)),
+                Sense::click(),
+            );
+            resp.widget_info(|| WidgetInfo::labeled(Role::Link, true, &crumb.name));
+            let lit = plate(ui, &resp, rect);
+            let color = if k == current {
+                TEXT
+            } else {
+                anim::mix(MUTED, TEXT, lit)
+            };
+            ui.painter().text(
+                egui::pos2(rect.left() + CRUMB_PAD, rect.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                font.clone(),
+                color,
+            );
+            if resp
+                .on_hover_text(crumb.path.display().to_string())
+                .clicked()
+            {
+                go = Some(crumb.path.clone());
+            }
+        }
+        if let Some(dir) = go {
+            if self.dir.as_ref() == Some(&dir) {
+                self.reread();
+            } else {
+                self.go(Some(dir));
+            }
+        }
+    }
+
+    /// The computer's icon, the button of its menu.
+    fn computer(&self, ui: &mut Ui, rect: egui::Rect) -> egui::Response {
+        let resp = ui.interact(rect, ui.scope_id().with("computer"), Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, t("browser.places")));
+        let lit = plate(ui, &resp, rect);
+        icons::paint(
+            ui.painter(),
+            Icon::Computer,
+            rect.center(),
+            icons::SIZE,
+            anim::mix(MUTED, TEXT, lit),
+        );
+        resp.on_hover_text(t("browser.places"))
+    }
+
+    /// «Видео», «Нарезки», the drives. Returns the folder chosen.
+    fn computer_menu(
+        &mut self,
+        ui: &Ui,
+        computer: &egui::Response,
+        export_dir: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if computer.clicked() {
+            self.read_drives(ui.ctx());
+        }
+        let mut chosen = None;
+        egui::Popup::menu(computer)
+            .gap(theme::GAP_TIGHT)
+            .show(|ui| {
+                let mut item = |ui: &mut Ui, label: &str, dir: &Path| {
+                    let button = ui.button(label);
+                    if button.on_hover_text(dir.display().to_string()).clicked() {
+                        chosen = Some(dir.to_path_buf());
+                    }
+                };
+                if let Some(videos) = browse::default_dir() {
+                    item(ui, t("browser.videos"), &videos);
+                }
+                if let Some(export) = export_dir {
+                    item(ui, t("browser.cuts"), export);
+                }
+                ui.separator();
+                // As many as letters there are: they scroll in a low window.
+                let room = (ui.ctx().content_rect().height() * 0.5).max(120.0);
+                egui::ScrollArea::vertical()
+                    .max_height(room)
+                    .show(ui, |ui| {
+                        for drive in &self.drives {
+                            for root in browse::crumbs(drive) {
+                                item(ui, &root.name, drive);
+                            }
+                        }
+                    });
+            });
+        chosen
+    }
+
     /// Draws the list of files down to `room_below` above the bottom of the
     /// space. `in_work`: whether a file is being exported or converted, so
     /// that it is not renamed or removed (asked for a row whose menu is open).
@@ -275,66 +489,7 @@ impl Browser {
                 }
             });
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::GAP_WIDE;
-            let parent = self
-                .dir
-                .as_deref()
-                .map(|d| d.parent().map(Path::to_path_buf));
-            if ui
-                .add_enabled_ui(parent.is_some(), |ui| {
-                    widgets::link_sized(ui, t("browser.up"), theme::SIZE_CAPTION)
-                })
-                .inner
-                .on_hover_text(t("browser.up_hint"))
-                .clicked()
-                && let Some(parent) = parent
-            {
-                self.go(parent);
-            }
-            if widgets::link_sized(ui, t("browser.drives"), theme::SIZE_CAPTION).clicked() {
-                self.go(None);
-            }
-            if let Some(videos) = browse::default_dir()
-                && widgets::link_sized(ui, t("browser.videos"), theme::SIZE_CAPTION)
-                    .on_hover_text(videos.display().to_string())
-                    .clicked()
-            {
-                self.go(Some(videos));
-            }
-            if let Some(export) = export_dir
-                && widgets::link_sized(ui, t("browser.cuts"), theme::SIZE_CAPTION)
-                    .on_hover_text(export.display().to_string())
-                    .clicked()
-            {
-                self.go(Some(export.to_path_buf()));
-            }
-            if let Some(folder) = current.and_then(Path::parent)
-                && widgets::link_sized(ui, t("browser.file_folder"), theme::SIZE_CAPTION)
-                    .on_hover_text(folder.display().to_string())
-                    .clicked()
-            {
-                self.go(Some(folder.to_path_buf()));
-            }
-        });
-        let full = self
-            .dir
-            .as_ref()
-            .map_or(t("browser.drives").to_string(), |d| d.display().to_string());
-        // A long path loses its middle folders, so its drive and its last folder stay.
-        let room = ui.available_width();
-        let shown = match &self.dir {
-            Some(d) => crate::app::short_path(d, |t| {
-                ui.painter()
-                    .layout_no_wrap(t.to_string(), theme::font(theme::SIZE_CAPTION), theme::DIM)
-                    .size()
-                    .x
-                    <= room
-            }),
-            None => full.clone(),
-        };
-        widgets::text_truncated(ui, &shown, theme::font(theme::SIZE_CAPTION), theme::DIM)
-            .on_hover_text(&full);
+        self.path_row(ui, export_dir);
         let width = ui.available_width();
         widgets::text_field(
             ui,
@@ -357,8 +512,6 @@ impl Browser {
             content_x.min - (theme::PAD_SIDE - ROW_INSET),
             content_x.max + (theme::PAD_SIDE - ROW_INSET),
         );
-        // Measured here, under the header: its links wrap onto a second line
-        // when «Папка файла» is there, and the panel may be narrow.
         let list_height = ui.available_height() - room_below;
         let area = egui::ScrollArea::vertical()
             .max_height(list_height.max(60.0))
@@ -366,7 +519,7 @@ impl Browser {
         widgets::scroll_area(ui, "files", area, theme::SIDE, |ui, width| {
             ui.spacing_mut().item_spacing.y = ROW_GAP;
             if let Some(err) = &self.error {
-                widgets::text(ui, err, theme::font(theme::SIZE_CAPTION), TEXT);
+                widgets::text(ui, err.text(), theme::font(theme::SIZE_CAPTION), TEXT);
             }
             // Wider than the content: `with_clip_rect` could only narrow it.
             let mut painter = ui.painter().clone();
@@ -489,14 +642,12 @@ impl Browser {
                 );
 
                 resp.context_menu(|ui| {
-                    if ui
-                        .add_enabled(can_open, egui::Button::new(t("common.open")))
-                        .clicked()
-                    {
+                    let open_it = MenuItem::new(Icon::Film, t("common.open"));
+                    if ui.add_enabled(can_open, open_it).clicked() {
                         open = Some(Action::Open(e.path.clone()));
                     }
                     if ui
-                        .button(t("browser.copy_file"))
+                        .add(MenuItem::new(Icon::Copy, t("browser.copy_file")))
                         .on_hover_text(t("browser.copy_file_hint"))
                         .clicked()
                     {
@@ -504,26 +655,27 @@ impl Browser {
                     }
                     if framecut_core::remux::offered_for(&e.path)
                         && ui
-                            .button(t("menu.remux"))
+                            .add(MenuItem::new(Icon::Convert, t("menu.remux")))
                             .on_hover_text(t("remux.hint"))
                             .clicked()
                     {
                         open = Some(Action::Remux(e.path.clone()));
                     }
-                    if ui.button(t("common.show_in_explorer")).clicked() {
+                    let show = MenuItem::new(Icon::Folder, t("common.show_in_explorer"));
+                    if ui.add(show).clicked() {
                         let _ = framecut_core::process::reveal_in_file_manager(&e.path);
                     }
                     let free = !in_work(&e.path);
-                    let item = |ui: &mut Ui, label: &str| {
-                        ui.add_enabled(free, egui::Button::new(label))
+                    let item = |ui: &mut Ui, item: MenuItem| {
+                        ui.add_enabled(free, item)
                             .on_disabled_hover_text(t("browser.in_work"))
                             .clicked()
                     };
-                    if item(ui, t("browser.rename")) {
+                    if item(ui, MenuItem::new(Icon::Pencil, t("browser.rename"))) {
                         open = Some(Action::Rename(e.path.clone()));
                     }
                     ui.separator();
-                    if item(ui, t("trash.to_bin")) {
+                    if item(ui, MenuItem::new(Icon::Bin, t("trash.to_bin")).danger()) {
                         open = Some(Action::Trash(e.path.clone()));
                     }
                 });
@@ -560,6 +712,25 @@ impl Browser {
         open
     }
 }
+
+/// Under a folder of the path, or the computer: a light plate with the mouse
+/// over it, a ring with the keyboard on it. Returns how lit it is.
+fn plate(ui: &Ui, resp: &egui::Response, rect: egui::Rect) -> f32 {
+    let lit = anim::hover(ui.ctx(), resp.id, resp.hovered());
+    if lit > 0.0 {
+        ui.painter().rect_filled(
+            theme::snap(ui.ctx(), rect),
+            CornerRadius::same(theme::R_BUTTON),
+            theme::HOVER.gamma_multiply(lit),
+        );
+    }
+    widgets::focus_ring(ui, resp, rect.shrink(1.0), theme::R_BUTTON);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    lit
+}
+
 /// A thumbnail in `rect` with its corners rounded by `radius`, or the
 /// placeholder (a film on a quiet surface) while there is none; the length
 /// in a dark badge at the bottom right.
@@ -568,13 +739,7 @@ pub fn paint_thumb(painter: &egui::Painter, rect: egui::Rect, thumb: Shown, radi
     if thumb.texture.is_none() || thumb.fade < 1.0 {
         painter.rect_filled(rect, CornerRadius::same(radius), theme::TRACK);
         let size = (rect.height() * 0.45).clamp(16.0, 28.0);
-        crate::icons::paint(
-            painter,
-            crate::icons::Icon::Film,
-            rect.center(),
-            size,
-            theme::DIM,
-        );
+        icons::paint(painter, Icon::Film, rect.center(), size, theme::DIM);
     }
     if let Some(texture) = thumb.texture {
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));

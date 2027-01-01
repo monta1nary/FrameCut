@@ -286,7 +286,7 @@ fn main() -> eframe::Result {
     let command = match launch {
         // Before the single-instance check: the program that crashed may
         // still be going away.
-        Launch::CrashReport(path) => return crash::show(path),
+        Launch::CrashReport(path) => return crash::show(path, &config),
         Launch::Bench(path) => {
             if let Err(e) = bench::run(&path) {
                 eprintln!("{}", tr!("cli.error", error = format!("{e:#}")));

@@ -13,6 +13,7 @@ mod exporting;
 mod files;
 #[cfg(test)]
 mod fits;
+mod history;
 mod info;
 mod input;
 mod jobswindow;
@@ -566,7 +567,7 @@ impl eframe::App for App {
             ctx.set_zoom_factor(self.config.ui_scale.clamp(50, 200) as f32 / 100.0);
         }
         self.set_motion(&ctx, frame.info().cpu_usage);
-        theme::set_accent(&ctx, self.config.accent);
+        theme::set_accent(&ctx, self.config.accent, self.config.accent_timeline_only);
         // How long frames take while something is dragged (sliders, handles).
         let dragging = crate::trace::on() && ctx.input(|i| i.pointer.any_down());
         let _frame_timer = dragging.then(FrameTimer::start);
@@ -672,6 +673,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.card_up = card_shown;
+        self.note_cut();
         self.esc_free = self.nothing_takes_esc(&ctx);
         // A panic in a background thread: the window lives on; say so once.
         self.poll_auto_update(&ctx);
@@ -959,6 +961,7 @@ mod tests {
                 };
                 2
             ],
+            history: history::History::new((10.0, 20.0)),
         };
         assert_eq!(kept.fitted(60.0, 2), Some(kept.clone()));
         // The tracks are not as many now: the cut stays, the tracks as new.
@@ -967,6 +970,17 @@ mod tests {
         assert_eq!(other.tracks, vec![TrackSetting::default(); 3]);
         // The file got shorter than the cut: opened as new.
         assert_eq!(kept.fitted(15.0, 2), None);
+        // Shorter, but the cut still fits: the changes stay only when each
+        // of them does.
+        let mut steps = history::History::new((0.0, 60.0));
+        steps.note((10.0, 20.0));
+        let kept = Kept {
+            history: steps.clone(),
+            ..kept
+        };
+        assert_eq!(kept.fitted(60.0, 2).unwrap().history, steps);
+        let shorter = kept.fitted(30.0, 2).unwrap();
+        assert_eq!(shorter.history, history::History::new((10.0, 20.0)));
     }
 
     #[test]

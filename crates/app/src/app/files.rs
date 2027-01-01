@@ -601,7 +601,8 @@ mod tests {
         }
 
         fn menu(&mut self, name: &str) {
-            let (_, at) = self.s.words().into_iter().find(|(t, _)| t == name).unwrap();
+            let found = self.s.words().into_iter().find(|(t, _)| t == name);
+            let (_, at) = found.unwrap_or_else(|| panic!("{name}: {:?}", self.s.words()));
             let at = at.center();
             self.s.pass(vec![Event::PointerMoved(at)]);
             for pressed in [true, false] {
@@ -678,6 +679,100 @@ mod tests {
                 let step = tops[3] - tops[2];
                 assert!(tops[4] - tops[3] > step + 3.0, "{tops:?}");
             });
+        }
+    }
+
+    /// Every item has its icon at the left, muted, lighter under the mouse;
+    /// «В корзину» is red with its icon; the texts start on one line and are
+    /// whole at every scale, also when the file is at the window's bottom.
+    #[test]
+    fn the_menu_has_icons_in_line() {
+        for lang in Lang::ALL {
+            i18n::scoped(lang, || {
+                for scale in [90, 100, 125, 150] {
+                    let about = format!("{lang:?} {scale} %");
+                    let dir = tempfile::tempdir().unwrap();
+                    for name in ["матч.mp4", "финал.mp4", "запись.mkv"] {
+                        std::fs::write(dir.path().join(name), name).unwrap();
+                    }
+                    let mut f = Folder::of(dir);
+                    f.s.app.config.ui_scale = scale;
+                    f.s.app.tools = Ok(framecut_core::FfTools {
+                        ffmpeg: "no-such-ffmpeg".into(),
+                        ffprobe: "no-such-ffprobe".into(),
+                    });
+                    // Wide enough for both panels at any scale.
+                    f.s.resize(vec2(2100.0, 1080.0) * 100.0 / scale as f32);
+                    f.s.draw();
+                    f.menu("запись.mkv");
+                    let window = f.s.context().content_rect();
+                    let x = f.s.one(Role::Button, t("browser.rename")).rect.left();
+                    let labels = [
+                        t("common.open"),
+                        t("browser.copy_file"),
+                        t("menu.remux"),
+                        t("common.show_in_explorer"),
+                        t("browser.rename"),
+                        t("trash.to_bin"),
+                    ];
+                    // The item, where its text starts, its icon.
+                    let item = |f: &Folder, label: &str| {
+                        let rect = (f.s.all(Role::Button, label).into_iter())
+                            .map(|b| b.rect)
+                            .find(|r| (r.left() - x).abs() < 1.0)
+                            .unwrap_or_else(|| panic!("{about}: {label}"));
+                        let text = (f.s.texts.iter())
+                            .find(|t| t.0 == label && rect.contains(t.1.center()))
+                            .unwrap_or_else(|| panic!("{about}: {label}"));
+                        assert!(text.2.width() > text.1.width() - 1.0, "{about}: {label}");
+                        assert!(rect.contains_rect(text.1), "{about}: {label}");
+                        assert!(window.contains_rect(rect), "{about}: {label}");
+                        (rect, text.1, f.s.icon_in(rect))
+                    };
+                    let all = labels.map(|label| item(&f, label));
+                    for (k, (rect, text, (icon, color))) in all.iter().enumerate() {
+                        let about = format!("{about}: {}", labels[k]);
+                        // Letters start a little apart from their place.
+                        assert!((text.left() - all[0].1.left()).abs() < 2.0, "{about}");
+                        assert!(icon.right() + 8.0 <= text.left(), "{about}");
+                        assert!(
+                            (icon.center().x - rect.left() - 10.0).abs() < 1.0,
+                            "{about}"
+                        );
+                        assert!((icon.center().y - rect.center().y).abs() < 1.0, "{about}");
+                        assert_eq!(rect.width(), all[0].0.width(), "{about}");
+                        let want = if k == 5 { theme::CLIP } else { theme::MUTED };
+                        assert_eq!(*color, want, "{about}");
+                    }
+                    // Under the mouse.
+                    for (k, want) in [(1, theme::TEXT), (5, theme::CLIP)] {
+                        f.s.point(all[k].0.center(), false);
+                        assert_eq!(item(&f, labels[k]).2.1, want, "{about}");
+                        assert_eq!(item(&f, labels[4]).2.1, theme::MUTED, "{about}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// An item that cannot be used fades with its icon, red or not, and does
+    /// not light up under the mouse.
+    #[test]
+    fn a_disabled_item_fades_with_its_icon() {
+        let mut f = Folder::new();
+        f.open("матч.mp4");
+        let _tx = running(&mut f.s.app);
+        f.s.draw();
+        f.menu("матч.mp4");
+        for (key, color) in [
+            ("browser.rename", theme::MUTED),
+            ("trash.to_bin", theme::CLIP),
+        ] {
+            let item = f.s.one(Role::Button, t(key));
+            assert!(!item.enabled);
+            f.s.point(item.rect.center(), false);
+            let (_, seen) = f.s.icon_in(item.rect);
+            assert_eq!(seen, color.gamma_multiply(0.45), "{key}");
         }
     }
 

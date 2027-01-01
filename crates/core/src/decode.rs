@@ -2,12 +2,11 @@
 
 use std::ffi::OsString;
 use std::io::Read;
-use std::process::Stdio;
 
 use anyhow::{Context, Result};
 
 use crate::probe::{AudioStream, MediaInfo};
-use crate::process::{self, CancelToken, Priority, Proc};
+use crate::process::{self, CancelToken, Priority, Proc, Stdio};
 use crate::tools::FfTools;
 
 #[derive(Clone)]
@@ -233,7 +232,7 @@ pub fn frame(
 /// pipe between steps; dropping this ends it.
 pub struct FramePipe {
     _proc: Proc,
-    stdout: std::process::ChildStdout,
+    stdout: std::fs::File,
     pub size: (u32, u32),
 }
 
@@ -310,7 +309,7 @@ fn quick_open(info: &MediaInfo) -> &'static [&'static str] {
 /// A stream of pictures at a constant rate, starting at a position.
 pub struct VideoPipe {
     _proc: Proc,
-    stdout: std::process::ChildStdout,
+    stdout: std::fs::File,
     pub size: (u32, u32),
     pub fps: f64,
     pub start: f64,
@@ -451,7 +450,7 @@ pub fn tempo_graph(graph: String, tempo: f64) -> String {
 /// Interleaved 32-bit float stereo of every track (`2 * tracks` channels) from `start`.
 pub struct AudioPipe {
     _proc: Proc,
-    stdout: std::process::ChildStdout,
+    stdout: std::fs::File,
     pub tracks: usize,
     pub rate: u32,
 }

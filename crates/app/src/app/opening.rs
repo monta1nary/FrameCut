@@ -234,6 +234,7 @@ impl App {
             tracks,
             cursor: 0.0,
             sel: (0.0, duration),
+            history: history::History::new((0.0, duration)),
             timeline: Timeline::new(duration),
             override_time: None,
             scrubbing: false,
@@ -251,8 +252,8 @@ impl App {
             quality: self.config.preview_quality,
             auto: preview::AutoQuality::default(),
         });
-        // Opened before in this run: the cut, the playhead and the tracks as
-        // they were left.
+        // Opened before in this run: the cut with its changes, the playhead
+        // and the tracks as they were left.
         if let Some(doc) = &mut self.doc
             && let Some(kept) = self
                 .kept
@@ -262,6 +263,7 @@ impl App {
             doc.cursor = kept.cursor;
             doc.sel = kept.sel;
             doc.tracks = kept.tracks;
+            doc.history = kept.history;
             doc.timeline.follow(doc.cursor);
         }
         self.read_siblings_later(ctx);

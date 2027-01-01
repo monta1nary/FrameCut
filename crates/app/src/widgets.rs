@@ -22,6 +22,28 @@ fn faded(_ui: &Ui, c: Color32) -> Color32 {
     c
 }
 
+/// The colours of the main controls in `ui`: a disabled one is grey in every
+/// accent, as the main button is. Faded, a dark accent would be too dark for
+/// what is written on it.
+fn look(ui: &Ui) -> theme::Main {
+    if ui.is_enabled() {
+        theme::main(ui.ctx())
+    } else {
+        theme::Main::WHITE
+    }
+}
+
+/// The painter of the marks on them. A disabled `Ui` fades what is under a
+/// mark; the mark keeps its colour then, to be seen on it (with the accent on
+/// the timeline alone all is as it was without one).
+fn on_main(ui: &Ui) -> egui::Painter {
+    let mut p = ui.painter().clone();
+    if !ui.is_enabled() && theme::main(ui.ctx()).accented() {
+        p.set_opacity((p.opacity() / ui.visuals().disabled_alpha).min(1.0));
+    }
+    p
+}
+
 fn galley(ui: &Ui, text: &str, font: FontId, color: Color32) -> std::sync::Arc<egui::Galley> {
     ui.painter().layout_no_wrap(text.to_string(), font, color)
 }
@@ -123,7 +145,8 @@ pub fn note(ui: &mut Ui, text: &str, rows: usize, width: f32, color: Color32) {
     }
 }
 
-/// 14×14, 1.3 px outline, radius 3; checked: white with a dark tick.
+/// 14×14, 1.3 px outline, radius 3; checked: filled ([`theme::main`]) with a
+/// dark tick.
 pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str, color: Color32) -> Response {
     let g = galley(ui, label, theme::font(theme::SIZE_BODY), color);
     let text_w = if label.is_empty() {
@@ -146,12 +169,14 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str, color: Color32) ->
         );
         let h = anim::hover(ui.ctx(), resp.id, resp.hovered() && enabled);
         if *checked {
+            let look = look(ui);
             p.rect_filled(
                 b,
                 CornerRadius::same(theme::R_CHECK),
-                faded(ui, anim::mix(TEXT, theme::PRIMARY_HOVER, h)),
+                faded(ui, anim::mix(look.fill, look.hover, h)),
             );
-            icons::paint(p, Icon::Check, b.center(), 12.0, theme::PRIMARY_TEXT);
+            let p = on_main(ui);
+            icons::paint(&p, Icon::Check, b.center(), 12.0, theme::ON_ACC);
         } else {
             let edge = anim::mix(DIM, MUTED, h);
             p.rect_stroke(
@@ -191,14 +216,15 @@ pub fn radio(ui: &mut Ui, selected: bool, label: &str) -> Response {
         let p = ui.painter();
         let c = pos2(rect.left() + 6.5, rect.center().y);
         let h = anim::hover(ui.ctx(), resp.id, resp.hovered() && enabled);
+        let on = look(ui).fill;
         let edge = if selected {
-            TEXT
+            on
         } else {
             anim::mix(DIM, MUTED, h)
         };
         p.circle_stroke(c, 6.0, Stroke::new(1.3, faded(ui, edge)));
         if selected {
-            p.circle_filled(c, 3.2, faded(ui, TEXT));
+            p.circle_filled(c, 3.2, faded(ui, on));
         }
         let color = if selected {
             TEXT
@@ -305,8 +331,10 @@ pub fn tab_label_room(cell_w: f32) -> f32 {
 /// Least room on each side of a label that had to be shortened.
 const TAB_LABEL_SIDE: f32 = 8.0;
 
-/// The segmented switch: a dark well with equal cells, the chosen one a
-/// lighter plate with a thin edge. `width`: `None` for [`tabs_width`].
+/// The segmented switch: a dark well with equal cells, the chosen one a plate
+/// in the accent, or lighter with a thin edge where that stays off it (see
+/// [`theme::main`]) and while the switch is disabled.
+/// `width`: `None` for [`tabs_width`].
 /// A click chooses a cell and takes the keyboard: then ← and → move along
 /// (a thin light edge shows it), Esc or a click elsewhere lets go.
 /// The response is marked changed when the choice changed.
@@ -409,6 +437,7 @@ pub fn segmented(
     );
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        let look = look(ui);
         let edge = if focused.is_some() {
             theme::FOCUS
         } else {
@@ -443,15 +472,11 @@ pub fn segmented(
             ui.ctx(),
             first.translate(vec2(at * (cell_w + TABS_GAP), 0.0)),
         );
-        p.rect_filled(
-            plate,
-            CornerRadius::same(theme::R),
-            faded(ui, theme::CONTROL),
-        );
+        p.rect_filled(plate, CornerRadius::same(theme::R), faded(ui, look.cell));
         p.rect_stroke(
             plate,
             CornerRadius::same(theme::R),
-            Stroke::new(1.0, faded(ui, theme::EDGE_HOVER)),
+            Stroke::new(1.0, faded(ui, look.cell_edge)),
             StrokeKind::Inside,
         );
         for (k, tab) in tabs.iter().enumerate() {
@@ -459,7 +484,31 @@ pub fn segmented(
             let on = *selected == k;
             // As light as the plate is over it, or as the hover makes it.
             let under = (1.0 - (at - k as f32).abs()).clamp(0.0, 1.0);
-            let color = anim::mix(anim::mix(MUTED, TEXT, lit[k]), TEXT, under);
+            let beside = anim::mix(MUTED, TEXT, lit[k]);
+            // The plate passes under the words: each part of them in the
+            // colour that is read on what is under it.
+            let parts = if !look.accented() {
+                vec![(p.clone(), anim::mix(beside, TEXT, under), MUTED)]
+            } else if under > 0.999 {
+                vec![(p.clone(), look.cell_text, look.cell_caption)]
+            } else if under <= 0.0 {
+                vec![(p.clone(), beside, MUTED)]
+            } else {
+                let whole = p.clip_rect();
+                let (from, to) = (plate.left(), plate.right());
+                let of = |clip: Rect, label, caption| {
+                    (p.with_clip_rect(clip.intersect(whole)), label, caption)
+                };
+                vec![
+                    of(whole.with_max_x(from), beside, MUTED),
+                    of(
+                        whole.with_min_x(from).with_max_x(to),
+                        look.cell_text,
+                        look.cell_caption,
+                    ),
+                    of(whole.with_min_x(to), beside, MUTED),
+                ]
+            };
             let font = if on {
                 theme::semibold(theme::SIZE_BODY)
             } else {
@@ -472,20 +521,22 @@ pub fn segmented(
                 &theme::semibold(theme::SIZE_BODY),
                 tab_label_room(cell_w),
             );
-            if tab.caption.is_empty() {
-                p.text(
-                    c.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    font,
-                    faded(ui, color),
-                );
-            } else {
+            for (p, color, caption) in parts {
+                if tab.caption.is_empty() {
+                    p.text(
+                        c.center(),
+                        Align2::CENTER_CENTER,
+                        &label,
+                        font.clone(),
+                        faded(ui, color),
+                    );
+                    continue;
+                }
                 p.text(
                     c.center() - vec2(0.0, 6.0),
                     Align2::CENTER_CENTER,
                     tab.label,
-                    font,
+                    font.clone(),
                     faded(ui, color),
                 );
                 p.text(
@@ -493,7 +544,7 @@ pub fn segmented(
                     Align2::CENTER_CENTER,
                     tab.caption,
                     theme::font(CAPTION),
-                    faded(ui, MUTED),
+                    faded(ui, caption),
                 );
             }
         }
@@ -627,10 +678,11 @@ pub fn volume(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let x = line.left() + fraction * line.width();
+        let look = look(ui);
         let (fill, knob) = if dimmed {
             (DIM, DIM)
         } else {
-            (theme::FILL, TEXT)
+            (look.slider, look.fill)
         };
         p.rect_filled(line, CornerRadius::same(1), faded(ui, theme::OUTLINE));
         p.rect_filled(
@@ -768,12 +820,13 @@ pub fn speed(
         r.widget_info(|| WidgetInfo::slider(enabled, shown, &label));
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
+            let look = look(ui);
             p.rect_filled(line, CornerRadius::same(1), faded(ui, theme::OUTLINE));
             let x = line.left() + sp::slider_fraction(shown) as f32 * line.width();
             p.rect_filled(
                 Rect::from_min_max(line.min, pos2(x, line.max.y)),
                 CornerRadius::same(1),
-                faded(ui, theme::FILL),
+                faded(ui, look.slider),
             );
             for mark in sp::MARKS {
                 let mx = line.left() + sp::slider_fraction(mark) as f32 * line.width();
@@ -788,7 +841,7 @@ pub fn speed(
             p.circle_filled(
                 pos2(x, line.center().y),
                 if hovered { 6.5 } else { 6.0 },
-                faded(ui, TEXT),
+                faded(ui, look.fill),
             );
         }
         if r.hovered() && enabled {
@@ -875,7 +928,7 @@ const SOUND_OFF_SIZE: f32 = 13.0;
 /// Height of every button with a label.
 pub const BUTTON_H: f32 = theme::CONTROL_H;
 
-/// The main action: light fill, dark bold text.
+/// The main action: filled ([`theme::main`]), dark bold text.
 pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Response {
     let sense = if enabled {
         Sense::click()
@@ -891,10 +944,8 @@ pub fn primary_button(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Re
         let (fill, color) = if !on {
             (theme::BUTTON_OFF, theme::BUTTON_OFF_TEXT)
         } else {
-            (
-                anim::mix(theme::PRIMARY, theme::PRIMARY_HOVER, h),
-                theme::PRIMARY_TEXT,
-            )
+            let look = look(ui);
+            (anim::mix(look.fill, look.hover, h), theme::ON_ACC)
         };
         p.rect_filled(
             theme::snap(ui.ctx(), rect),
@@ -1005,8 +1056,9 @@ pub fn focus_ring(ui: &Ui, resp: &Response, rect: Rect, radius: u8) {
     }
 }
 
-/// The switch of a setting: 40×22, fully rounded. On: a light track with a
-/// dark knob on the right; off: a dark track with a grey knob on the left.
+/// The switch of a setting: 40×22, fully rounded. On: a filled track
+/// ([`theme::main`]) with a dark knob on the right; off: a dark track with a
+/// grey knob on the left.
 /// The knob runs across in [`theme::ANIM_TOGGLE_MS`]. Space or Enter switches
 /// it when it has the keyboard.
 pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
@@ -1022,7 +1074,8 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         let t = anim::toggle(ui.ctx(), resp.id.with("toggle"), *on, theme::ANIM_TOGGLE_MS);
         let h = anim::hover(ui.ctx(), resp.id, resp.hovered() && enabled);
         let off_track = anim::mix(theme::TOGGLE_OFF, theme::hover(theme::TOGGLE_OFF), h);
-        let on_track = anim::mix(theme::PRIMARY, theme::PRIMARY_HOVER, h);
+        let look = look(ui);
+        let on_track = anim::mix(look.fill, look.hover, h);
         let p = ui.painter();
         p.rect_filled(
             r,
@@ -1030,10 +1083,11 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
             faded(ui, anim::mix(off_track, on_track, t)),
         );
         let x = r.left() + 11.0 + t * (r.width() - 22.0);
+        let p = if *on { on_main(ui) } else { p.clone() };
         p.circle_filled(
             pos2(x, r.center().y),
             8.0,
-            faded(ui, anim::mix(MUTED, theme::BG, t)),
+            faded(ui, anim::mix(MUTED, theme::ON_ACC, t)),
         );
         focus_ring(ui, &resp, r, 11);
     }
@@ -1565,9 +1619,85 @@ pub fn number_field_with(
     resp
 }
 
-/// An item of a side list: `height` high, a lighter plate when chosen or
-/// under the mouse, radius 6.
-pub fn nav_item(ui: &mut Ui, label: &str, selected: bool, width: f32, height: f32) -> Response {
+/// From an icon to the text it stands beside, in a menu or a side list.
+const ICON_GAP: f32 = 10.0;
+
+/// An item of a menu with its icon, as egui draws the items without one: the
+/// icon is muted, lighter when the item is under the mouse or has the
+/// keyboard. Disabled, the `Ui` fades all of it.
+pub struct MenuItem<'a> {
+    icon: Icon,
+    label: &'a str,
+    danger: bool,
+}
+
+impl<'a> MenuItem<'a> {
+    pub fn new(icon: Icon, label: &'a str) -> Self {
+        Self {
+            icon,
+            label,
+            danger: false,
+        }
+    }
+
+    /// Takes something away: the icon and the text are red.
+    pub fn danger(self) -> Self {
+        Self {
+            danger: true,
+            ..self
+        }
+    }
+}
+
+impl egui::Widget for MenuItem<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let pad = ui.spacing().button_padding;
+        let g = galley(ui, self.label, theme::font(theme::SIZE_BODY), TEXT);
+        let size = vec2(
+            icons::SIZE + ICON_GAP + g.size().x + 2.0 * pad.x,
+            (g.size().y + 2.0 * pad.y).max(ui.spacing().interact_size.y),
+        );
+        // A menu gives all its items the width of the longest.
+        let (rect, resp) = ui.allocate_at_least(size, Sense::click());
+        let enabled = ui.is_enabled();
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, self.label));
+        if ui.is_rect_visible(rect) {
+            let look = *ui.style().interact(&resp);
+            ui.painter().rect(
+                rect,
+                look.corner_radius,
+                look.weak_bg_fill,
+                look.bg_stroke,
+                StrokeKind::Inside,
+            );
+            let lit = enabled && (resp.hovered() || resp.has_focus());
+            let (icon, text) = if self.danger {
+                (theme::CLIP, theme::CLIP)
+            } else {
+                let h = anim::hover(ui.ctx(), resp.id, lit);
+                (anim::mix(MUTED, TEXT, h), look.text_color())
+            };
+            let left = rect.left() + pad.x;
+            let middle = rect.center().y;
+            let center = pos2(left + icons::SIZE / 2.0, middle);
+            icons::paint(ui.painter(), self.icon, center, icons::SIZE, icon);
+            let at = pos2(left + icons::SIZE + ICON_GAP, middle - g.size().y / 2.0);
+            ui.painter().galley_with_override_text_color(at, g, text);
+        }
+        resp
+    }
+}
+
+/// An item of a side list with its icon: `height` high, a lighter plate when
+/// chosen or under the mouse, radius 6.
+pub fn nav_item(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    width: f32,
+    height: f32,
+) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let enabled = ui.is_enabled();
     resp.widget_info(|| WidgetInfo::selected(Role::Tab, enabled, selected, label));
@@ -1589,9 +1719,13 @@ pub fn nav_item(ui: &mut Ui, label: &str, selected: bool, width: f32, height: f3
         } else {
             (theme::font(theme::SIZE_BODY), anim::mix(MUTED, TEXT, h))
         };
-        let shown = fit_end(ui, label, &font, r.width() - 2.0 * theme::PAD_CARD);
+        let left = r.left() + theme::PAD_CARD;
+        let center = pos2(left + icons::SIZE / 2.0, r.center().y);
+        icons::paint(p, icon, center, icons::SIZE, color);
+        let left = left + icons::SIZE + ICON_GAP;
+        let shown = fit_end(ui, label, &font, r.right() - theme::PAD_CARD - left);
         p.text(
-            pos2(r.left() + theme::PAD_CARD, r.center().y),
+            pos2(left, r.center().y),
             Align2::LEFT_CENTER,
             shown,
             font,
@@ -1608,9 +1742,9 @@ pub fn nav_item(ui: &mut Ui, label: &str, selected: bool, width: f32, height: f3
 /// Play's circle in the transport row: [`icons::PLAY_HIT`] across.
 pub const PLAY_R: f32 = icons::PLAY_HIT / 2.0;
 
-/// A light circle with a dark play triangle or pause bars, `radius` big:
-/// the icons at full size in the transport's circle (radius 20), in step
-/// with it when smaller.
+/// A filled circle ([`theme::main`]) with a dark play triangle or pause bars,
+/// `radius` big: the icons at full size in the transport's circle (radius
+/// 20), in step with it when smaller.
 pub fn play_button(ui: &mut Ui, playing: bool, radius: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(radius * 2.0), Sense::click());
     let enabled = ui.is_enabled();
@@ -1629,21 +1763,22 @@ pub fn play_button(ui: &mut Ui, playing: bool, radius: f32) -> Response {
         let p = ui.painter();
         // The circle on whole pixels, so its edge is even all round.
         let c = theme::snap(ui.ctx(), rect).center();
+        let look = look(ui);
         let fill = if resp.is_pointer_button_down_on() && enabled {
-            theme::FILL
+            look.pressed
         } else if resp.hovered() && enabled {
-            theme::PRIMARY_HOVER
+            look.hover
         } else {
-            theme::PRIMARY
+            look.fill
         };
         p.circle_filled(c, radius, faded(ui, fill));
         let scale = (radius / PLAY_R).min(1.0);
         icons::paint_transport(
-            p,
+            &on_main(ui),
             if playing { Icon::Pause } else { Icon::Play },
             c,
             scale,
-            theme::PRIMARY_TEXT,
+            theme::ON_ACC,
         );
         focus_ring(ui, &resp, rect, theme::R_BUTTON);
     }
@@ -1944,7 +2079,7 @@ fn bar_done(p: &egui::Painter, rect: Rect, w: f32) {
     if w > 0.5 {
         let done = Rect::from_min_size(rect.min, vec2(w.max(BAR_H), rect.height()));
         p.add(
-            egui::epaint::RectShape::filled(done, BAR_H / 2.0, theme::PRIMARY)
+            egui::epaint::RectShape::filled(done, BAR_H / 2.0, theme::main(p.ctx()).fill)
                 .with_round_to_pixels(false),
         );
     }
@@ -1960,8 +2095,8 @@ pub fn share_bar(ui: &mut Ui, share: f32, width: f32) {
     bar_done(&p, rect, rect.width() * share.clamp(0.0, 1.0));
 }
 
-/// The bar of work that runs: 6 high, round ends, light on dark. `None`:
-/// the amount is not known yet, a piece runs along it.
+/// The bar of work that runs: 6 high, round ends, filled ([`theme::main`]).
+/// `None`: the amount is not known yet, a piece runs along it.
 pub fn progress_bar(ui: &mut Ui, fraction: Option<f32>, width: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, BAR_H), Sense::hover());
     let rect = theme::snap(ui.ctx(), rect);
@@ -1981,7 +2116,7 @@ pub fn progress_bar(ui: &mut Ui, fraction: Option<f32>, width: f32) -> Response 
             p.rect_filled(
                 Rect::from_min_size(pos2(x, rect.top()), vec2(piece, rect.height())),
                 BAR_H / 2.0,
-                theme::PRIMARY,
+                theme::main(ui.ctx()).fill,
             );
             anim::next_of_progress(ui.ctx());
         }
@@ -2018,8 +2153,8 @@ pub fn progress_button(ui: &mut Ui, label: &str, fraction: f32, size: Vec2, canc
     let middle = pos2(r.left() + (r.width() - side) / 2.0, r.center().y);
     // On each side of the bar's end: dark on light, light on dark.
     for (part, done) in fill_parts(r, share, ui.ctx().pixels_per_point()) {
-        let fill = anim::mix(theme::BAR_BG, theme::PRIMARY, done);
-        let color = anim::mix(TEXT, theme::PRIMARY_TEXT, done);
+        let fill = anim::mix(theme::BAR_BG, theme::main(ui.ctx()).fill, done);
+        let color = anim::mix(TEXT, theme::ON_ACC, done);
         let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(part));
         p.rect_filled(r, corners, fill);
         p.galley_with_override_text_color(middle - text.size() / 2.0, text.clone(), color);
@@ -2363,6 +2498,450 @@ mod tab_tests {
         assert!(squeezed < cell && tab_label_room(squeezed) < 92.0);
         assert_eq!(tab_cell_width(0.0, 3), 0.0);
         assert_eq!(tab_label_room(4.0), 0.0);
+    }
+}
+
+/// The main controls in every accent: what is on them is read, whatever the
+/// mouse does and while they are disabled.
+#[cfg(test)]
+mod main_tests {
+    use super::*;
+    use eframe::egui::{Shape, epaint::ClippedShape};
+    use framecut_core::config::Rgb;
+    use theme::Main;
+
+    /// The 24 offered, and some of one's own: the darkest, full ones and grey.
+    fn accents() -> Vec<Rgb> {
+        let own = [
+            [0, 0, 0],
+            [0, 0, 0x40],
+            [0, 0, 255],
+            [255, 0, 0],
+            [0x60, 0, 0],
+            [0, 255, 0],
+            [0x80, 0, 0x80],
+            [0x77, 0x77, 0x77],
+            [255, 255, 0],
+            [255, 255, 255],
+        ];
+        let offered = theme::ACCENTS.into_iter().map(|(_, c)| c);
+        offered.chain(own.map(Rgb)).collect()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum State {
+        Idle,
+        Hovered,
+        Pressed,
+        Disabled,
+    }
+    const STATES: [State; 4] = [State::Idle, State::Hovered, State::Pressed, State::Disabled];
+
+    /// A colour drawn and where.
+    #[derive(Clone, Copy, Debug)]
+    struct Ink {
+        color: Color32,
+        rect: Rect,
+        clip: Rect,
+        text: bool,
+    }
+
+    fn inks(shapes: &[ClippedShape]) -> Vec<Ink> {
+        fn walk(s: &Shape, clip: Rect, out: &mut Vec<Ink>) {
+            let (color, text) = match s {
+                Shape::Vec(v) => return v.iter().for_each(|s| walk(s, clip, out)),
+                Shape::Rect(r) => (r.fill, false),
+                Shape::Circle(c) => (c.fill, false),
+                Shape::Path(p) => (p.fill, false),
+                Shape::LineSegment { stroke, .. } => (stroke.color, false),
+                Shape::Text(t) => {
+                    let own = t.galley.job.sections[0].format.color;
+                    let color = t.override_text_color.unwrap_or(own);
+                    (color.gamma_multiply(t.opacity_factor), true)
+                }
+                _ => return,
+            };
+            if color != Color32::TRANSPARENT {
+                out.push(Ink {
+                    color,
+                    rect: s.visual_bounding_rect(),
+                    clip,
+                    text,
+                });
+            }
+        }
+        let mut out = Vec::new();
+        shapes
+            .iter()
+            .for_each(|c| walk(&c.shape, c.clip_rect, &mut out));
+        out
+    }
+
+    struct Stage {
+        ctx: egui::Context,
+        time: f64,
+        accent: (Rgb, bool),
+    }
+
+    impl Stage {
+        fn new(accent: Rgb, timeline_only: bool) -> Self {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            Self {
+                ctx,
+                time: 0.0,
+                accent: (accent, timeline_only),
+            }
+        }
+
+        fn pass(
+            &mut self,
+            secs: f64,
+            events: Vec<egui::Event>,
+            add: &mut dyn FnMut(&mut Ui) -> Rect,
+        ) -> (Rect, Vec<Ink>) {
+            self.time += secs;
+            theme::set_accent(&self.ctx, self.accent.0, self.accent.1);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let mut place = Rect::NOTHING;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                ui.add_space(20.0);
+                place = add(ui);
+            });
+            out.textures_delta.clear();
+            (place, inks(&out.shapes))
+        }
+
+        /// `add` in `state`, all its glides over.
+        fn shot(&mut self, state: State, add: fn(&mut Ui) -> Rect) -> (Rect, Vec<Ink>) {
+            let mut add = |ui: &mut Ui| ui.add_enabled_ui(state != State::Disabled, add).inner;
+            let (place, _) = self.pass(1.0, vec![egui::Event::PointerGone], &mut add);
+            let at = place.center();
+            let mut events = Vec::new();
+            if state != State::Idle {
+                events.push(egui::Event::PointerMoved(at));
+            }
+            self.pass(1.0, events, &mut add);
+            let press = egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let events = if state == State::Pressed {
+                vec![press]
+            } else {
+                Vec::new()
+            };
+            self.pass(0.1, events, &mut add);
+            self.pass(0.1, Vec::new(), &mut add)
+        }
+    }
+
+    /// What `ink` looks like over `under`.
+    fn over(under: Color32, ink: Color32) -> Color32 {
+        under.blend(ink)
+    }
+
+    /// The filled body at `place` and the marks drawn on it after, as they
+    /// are seen on a panel.
+    fn body_and_marks(place: Rect, inks: &[Ink]) -> (Color32, Vec<Color32>) {
+        let first = inks
+            .iter()
+            .position(|i| !i.text && i.rect.expand(1.0).contains_rect(place))
+            .expect("a body");
+        let body = over(theme::SIDE, inks[first].color);
+        let on = inks[first + 1..].iter();
+        let marks: Vec<Color32> = on.map(|i| over(body, i.color)).collect();
+        assert!(!marks.is_empty(), "nothing on it");
+        (body, marks)
+    }
+
+    fn save(ui: &mut Ui) -> Rect {
+        primary_button(ui, "Export", vec2(160.0, BUTTON_H), true).rect
+    }
+    fn save_off(ui: &mut Ui) -> Rect {
+        primary_button(ui, "Export", vec2(160.0, BUTTON_H), false).rect
+    }
+    fn play(ui: &mut Ui) -> Rect {
+        play_button(ui, false, PLAY_R).rect
+    }
+    fn pause(ui: &mut Ui) -> Rect {
+        play_button(ui, true, PLAY_R).rect
+    }
+    fn ticked(ui: &mut Ui) -> Rect {
+        let r = checkbox(ui, &mut true, "", TEXT).rect;
+        Rect::from_center_size(r.center(), vec2(14.0, 14.0))
+    }
+    fn switched_on(ui: &mut Ui) -> Rect {
+        toggle(ui, &mut true, "on").rect
+    }
+
+    #[test]
+    fn what_is_on_the_accent_is_read_in_every_state() {
+        type Add = fn(&mut Ui) -> Rect;
+        let all: [(&str, Add); 5] = [
+            ("button", save),
+            ("play", play),
+            ("pause", pause),
+            ("checkbox", ticked),
+            ("switch", switched_on),
+        ];
+        let mut least = [f32::MAX; 2];
+        for accent in accents() {
+            let shown = theme::readable(theme::rgb(accent));
+            let look = Main::of(shown);
+            // The main button that cannot be pressed is grey in any accent.
+            let (place, inks) = Stage::new(accent, false).shot(State::Hovered, save_off);
+            let grey = (theme::BUTTON_OFF, vec![theme::BUTTON_OFF_TEXT]);
+            assert_eq!(body_and_marks(place, &inks), grey);
+            for (name, add) in all {
+                for state in STATES {
+                    if (name, state) == ("button", State::Disabled) {
+                        continue;
+                    }
+                    let about = format!("{name} {state:?} {accent}");
+                    let (place, inks) = Stage::new(accent, false).shot(state, add);
+                    let (body, marks) = body_and_marks(place, &inks);
+                    let contrast = marks
+                        .iter()
+                        .map(|m| theme::contrast(*m, body))
+                        .fold(f32::MAX, f32::min);
+                    let expected = match (state, name) {
+                        (State::Idle, _) => look.fill,
+                        (State::Pressed, "play" | "pause") => look.pressed,
+                        (State::Hovered | State::Pressed, _) => look.hover,
+                        (State::Disabled, _) => {
+                            // Grey and faded, its mark is not.
+                            assert!(marks.iter().all(|m| *m == theme::ON_ACC), "{about}");
+                            over(theme::SIDE, theme::PRIMARY.gamma_multiply(0.45))
+                        }
+                    };
+                    let off = |a: u8, b: u8| a.abs_diff(b) <= 1;
+                    assert!(
+                        off(body.r(), expected.r())
+                            && off(body.g(), expected.g())
+                            && off(body.b(), expected.b()),
+                        "{about}: {body:?}, not {expected:?}"
+                    );
+                    let k = usize::from(state == State::Disabled);
+                    least[k] = least[k].min(contrast);
+                    if state != State::Disabled {
+                        assert!(contrast >= theme::ACC_CONTRAST, "{about}: {contrast}");
+                    }
+                }
+            }
+        }
+        println!("least contrast: {:.2}, disabled {:.2}", least[0], least[1]);
+        assert!(least[1] >= 3.0, "{}", least[1]);
+    }
+
+    /// Three cells, the one in the middle chosen; the place of that cell.
+    fn tabs(ui: &mut Ui) -> Rect {
+        let tabs = ["10", "20", "50"].map(|label| Tab {
+            label,
+            caption: "Discord",
+            hint: "",
+        });
+        let rect = segmented_tabs(ui, &mut 1, &tabs, Some(330.0)).rect;
+        let w = tab_cell_width(rect.width(), 3);
+        Rect::from_center_size(rect.center(), vec2(w, rect.height() - 2.0 * TABS_PAD))
+    }
+
+    #[test]
+    fn the_chosen_cell_is_read_in_every_state() {
+        for accent in accents() {
+            let shown = theme::readable(theme::rgb(accent));
+            for state in STATES {
+                let (cell, inks) = Stage::new(accent, false).shot(state, tabs);
+                let about = format!("{accent} {state:?}");
+                let plate = inks
+                    .iter()
+                    .filter(|i| !i.text && (i.rect.width() - cell.width()).abs() < 2.0)
+                    .find(|i| (i.rect.center() - cell.center()).length() < 1.5)
+                    .expect("the plate");
+                let under = over(over(theme::SIDE, theme::TRACK), plate.color);
+                let words: Vec<_> = inks
+                    .iter()
+                    .filter(|i| i.text && cell.contains(i.rect.center()))
+                    .collect();
+                assert_eq!(words.len(), 2, "{about}: once each, {words:?}");
+                let least = words
+                    .iter()
+                    .map(|w| theme::contrast(over(under, w.color), under))
+                    .fold(f32::MAX, f32::min);
+                if state == State::Disabled {
+                    // As without the accent, in greys.
+                    let white = Stage::new(accent, true).shot(state, tabs).1;
+                    assert!(white.iter().any(|i| i.color == plate.color), "{about}");
+                    let label = theme::contrast(over(under, words[0].color), under);
+                    assert!(label >= 3.0, "{about}: {label}");
+                } else {
+                    assert_eq!(plate.color, shown, "{about}");
+                    assert!(least >= theme::ACC_CONTRAST, "{about}: {least}");
+                }
+            }
+        }
+    }
+
+    /// The plate on its way to another cell: the words are dark over it and
+    /// light beside it, never the other way.
+    #[test]
+    fn words_are_read_while_the_plate_passes() {
+        let blue = theme::ACCENTS[13].1;
+        let mut stage = Stage::new(blue, false);
+        let labels = ["Without loss", "Precise", "To a size"];
+        let tabs = labels.map(|label| Tab::new(label, ""));
+        let (mut from, mut between) = (0, 0);
+        for k in 0..60 {
+            if k == 2 {
+                from = 2;
+            }
+            anim::set_gate(&stage.ctx, anim::Gate::of(true, true, false));
+            let mut add = |ui: &mut Ui| segmented_tabs(ui, &mut from, &tabs, Some(360.0)).rect;
+            let (_, inks) = stage.pass(0.01, Vec::new(), &mut add);
+            let plate = inks
+                .iter()
+                .find(|i| !i.text && i.color == theme::rgb(blue))
+                .expect("the plate")
+                .rect;
+            let mut words = 0;
+            for w in inks.iter().filter(|i| i.text) {
+                let seen = w.rect.intersect(w.clip);
+                if !seen.is_positive() {
+                    continue;
+                }
+                words += 1;
+                if w.color == theme::ON_ACC {
+                    assert!(seen.left() >= plate.left() - 0.6, "{k}: {seen} {plate}");
+                    assert!(seen.right() <= plate.right() + 0.6, "{k}: {seen} {plate}");
+                } else {
+                    assert!(w.color == MUTED || w.color == TEXT, "{:?}", w.color);
+                    let both = seen.intersect(plate);
+                    assert!(both.width() <= 0.6, "{k}: {seen} {plate}");
+                }
+            }
+            between += usize::from(words > 3);
+        }
+        assert!(between > 2, "cut by the plate in {between} frames");
+    }
+
+    #[test]
+    fn the_words_over_a_running_bar_are_read() {
+        for accent in accents() {
+            let shown = theme::readable(theme::rgb(accent));
+            let mut stage = Stage::new(accent, false);
+            let mut add = |ui: &mut Ui| {
+                let size = vec2(300.0, 40.0);
+                let at = Rect::from_min_size(ui.cursor().min, size);
+                progress_button(ui, "Exporting 50 %", 0.5, size, true);
+                at
+            };
+            let mut last = Vec::new();
+            for _ in 0..8 {
+                last = stage.pass(1.0, Vec::new(), &mut add).1;
+            }
+            // Each fill, then what is written in its part.
+            let mut fill = None;
+            let (mut on_accent, mut on_dark) = (0, 0);
+            for i in &last {
+                if i.rect.width() > 250.0 && !i.text {
+                    fill = Some(i.color);
+                } else if let Some(under) = fill.filter(|_| i.text) {
+                    let read = theme::contrast(i.color, under);
+                    if under == shown {
+                        assert!(read >= theme::ACC_CONTRAST, "{accent}: {read}");
+                        on_accent += 1;
+                    } else if under == theme::BAR_BG {
+                        assert!(read >= theme::ACC_CONTRAST, "{accent}: {read}");
+                        on_dark += 1;
+                    }
+                }
+            }
+            assert_eq!((on_accent, on_dark), (1, 1), "{accent}");
+        }
+    }
+
+    /// Everything of the list, in the accent or white as before.
+    #[test]
+    fn the_main_controls_are_in_the_accent_or_white() {
+        fn volume_line(ui: &mut Ui) -> Rect {
+            use framecut_core::gain::Unit;
+            volume(ui, "v", &mut 0.5, 200.0, false, Unit::Db, None, false).rect
+        }
+        fn speed_line(ui: &mut Ui) -> Rect {
+            speed(ui, &mut 2.0, 260.0, 32.0, true, None).rect
+        }
+        fn chosen(ui: &mut Ui) -> Rect {
+            radio(ui, true, "").rect
+        }
+        fn bar(ui: &mut Ui) -> Rect {
+            progress_bar(ui, Some(0.5), 200.0).rect
+        }
+        fn running(ui: &mut Ui) -> Rect {
+            progress_bar(ui, None, 200.0).rect
+        }
+        fn share(ui: &mut Ui) -> Rect {
+            share_bar(ui, 0.5, 200.0);
+            ui.min_rect()
+        }
+        let blue = theme::ACCENTS[13].1;
+        let accent = theme::rgb(blue);
+        type Case = (&'static str, fn(&mut Ui) -> Rect, &'static [Color32]);
+        // What is drawn in the accent, and its colours without it.
+        let cases: [Case; 11] = [
+            ("button", save, &[TEXT]),
+            ("play", play, &[TEXT]),
+            ("checkbox", ticked, &[TEXT]),
+            ("switch", switched_on, &[TEXT]),
+            ("radio", chosen, &[TEXT]),
+            ("tabs", tabs, &[theme::CONTROL]),
+            ("volume", volume_line, &[theme::FILL, TEXT]),
+            ("speed", speed_line, &[theme::FILL, TEXT]),
+            ("bar", bar, &[TEXT]),
+            ("running", running, &[TEXT]),
+            ("share", share, &[TEXT]),
+        ];
+        for (name, add, white) in cases {
+            let fills = |timeline_only: bool| -> Vec<Color32> {
+                let (_, inks) = Stage::new(blue, timeline_only).shot(State::Idle, add);
+                inks.iter().filter(|i| !i.text).map(|i| i.color).collect()
+            };
+            let (with, without) = (fills(false), fills(true));
+            assert!(with.contains(&accent), "{name}: {with:?}");
+            assert!(!without.contains(&accent), "{name}: {without:?}");
+            assert_eq!(with.len(), without.len(), "{name}");
+            // The same shapes, in the same places of the list.
+            for (a, b) in with.iter().zip(&without) {
+                if *a == accent {
+                    assert!(white.contains(b), "{name}: {b:?}");
+                } else {
+                    assert_eq!(a, b, "{name}");
+                }
+            }
+        }
+        // What is off, and the buttons that are not the main one, have none.
+        fn quiet(ui: &mut Ui) -> Rect {
+            checkbox(ui, &mut false, "off", TEXT);
+            radio(ui, false, "off");
+            toggle(ui, &mut false, "off");
+            button(ui, "quiet");
+            secondary_button(ui, "second");
+            link(ui, "a link");
+            transport_button(ui, Icon::NextFrame, 32.0, false, "");
+            ui.min_rect()
+        }
+        for state in STATES {
+            let (_, inks) = Stage::new(blue, false).shot(state, quiet);
+            let look = Main::of(accent);
+            let of_it = [look.fill, look.hover, look.pressed];
+            assert!(inks.iter().all(|i| !of_it.contains(&i.color)), "{state:?}");
+        }
     }
 }
 

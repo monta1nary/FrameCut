@@ -18,10 +18,15 @@ no effects, no subtitles.
 - After export the file is already in the clipboard, so just press Ctrl+V.
 - If a file with that name already exists, it asks whether to add a number or
   replace it. The video you have open is never replaced.
+- Moved the start or the end by mistake? `Ctrl+Z` takes it back, `Ctrl+Y` returns
+  it.
+- The folder's path is above the file list. Click any folder in it to go there.
 - Right click a file in the list to rename it or move it to the Recycle Bin. It
   asks before moving anything there.
 - Can also save as WebM or GIF.
 - Right click a video in Explorer to trim or compress it.
+- You can pick the accent color and choose whether it is only on the timeline or
+  on the buttons too.
 - Interface in English or Russian.
 
 ## Download

@@ -2,12 +2,11 @@
 //! costs the same as drawing a two second one.
 
 use std::io::Read;
-use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 
 use crate::probe::MediaInfo;
-use crate::process::{self, CancelToken, Priority, Proc};
+use crate::process::{self, CancelToken, Priority, Proc, Stdio};
 use crate::tools::FfTools;
 
 /// Sample rate the tracks are decoded at for peaks: enough for their

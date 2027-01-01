@@ -2,12 +2,16 @@
 //!
 //! All platform specific code of the crate lives here.
 
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use platform::Child;
 
 type Shared = Arc<Mutex<Child>>;
 
@@ -64,79 +68,95 @@ pub enum Priority {
     Background,
 }
 
-/// A command with a null stdin and no console window.
-pub fn command(program: &Path, priority: Priority) -> Command {
-    let mut command = Command::new(program);
-    command.stdin(Stdio::null());
-    platform::configure(&mut command, priority);
-    command
+/// Where an output of a [`Program`] goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stdio {
+    /// Nowhere.
+    Null,
+    /// To this program: [`Proc::stdout`], [`Proc::stderr`].
+    Piped,
 }
 
-/// Programs being started right now, and whether this one is closing.
-static STARTING: AtomicUsize = AtomicUsize::new(0);
-static CLOSING: AtomicBool = AtomicBool::new(false);
-/// The longest wait for them: starting one takes some ms, with an antivirus
-/// looking at it some more.
-const CLOSE_WAIT: Duration = Duration::from_secs(3);
+impl Stdio {
+    pub fn null() -> Self {
+        Self::Null
+    }
 
-/// Held from before a program is started until it is one that ends with this
-/// one. Windows makes a process first and lets it run after: were this
-/// program to end in between, the other would stay as it is for good, its
-/// file in use. So closing waits for those being started, and starts no more.
-struct Starting;
-
-impl Starting {
-    fn new() -> Self {
-        // Before being counted: it waits for a lock that closing holds.
-        platform::when_closing(close);
-        STARTING.fetch_add(1, Ordering::SeqCst);
-        let starting = Self;
-        if CLOSING.load(Ordering::SeqCst) {
-            drop(starting);
-            // Nobody is there for an answer; the thread ends with the program.
-            loop {
-                std::thread::park();
-            }
-        }
-        starting
+    pub fn piped() -> Self {
+        Self::Piped
     }
 }
 
-impl Drop for Starting {
-    fn drop(&mut self) {
-        STARTING.fetch_sub(1, Ordering::SeqCst);
+/// A program to start: as [`Command`], but one that ends with this one
+/// whenever that is. Its input is empty, its outputs go nowhere unless asked
+/// for, and it has no console window.
+#[derive(Debug)]
+pub struct Program {
+    command: Command,
+    priority: Priority,
+    stdout: Stdio,
+    stderr: Stdio,
+}
+
+/// A program with an empty input and no console window.
+pub fn command(program: &Path, priority: Priority) -> Program {
+    Program {
+        command: Command::new(program),
+        priority,
+        stdout: Stdio::Null,
+        stderr: Stdio::Null,
     }
 }
 
-/// The last thing the program does, its other threads still running.
-extern "C" fn close() {
-    CLOSING.store(true, Ordering::SeqCst);
-    let since = Instant::now();
-    while STARTING.load(Ordering::SeqCst) > 0 && since.elapsed() < CLOSE_WAIT {
-        std::thread::sleep(Duration::from_millis(1));
+impl Program {
+    pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        self.command.arg(arg);
+        self
+    }
+
+    pub fn args(&mut self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> &mut Self {
+        self.command.args(args);
+        self
+    }
+
+    pub fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+        self.command.current_dir(dir);
+        self
+    }
+
+    pub fn stdout(&mut self, to: Stdio) -> &mut Self {
+        self.stdout = to;
+        self
+    }
+
+    pub fn stderr(&mut self, to: Stdio) -> &mut Self {
+        self.stderr = to;
+        self
+    }
+
+    /// Runs it to its end.
+    pub fn status(&mut self) -> io::Result<ExitStatus> {
+        Proc::start(self, &CancelToken::new())?.wait()
     }
 }
 
 /// A running child. Dropping it kills the process.
 pub struct Proc {
     child: Shared,
-    pub stdout: Option<ChildStdout>,
-    pub stderr: Option<ChildStderr>,
+    pub stdout: Option<File>,
+    pub stderr: Option<File>,
 }
 
 impl Proc {
-    pub fn spawn(mut command: Command, cancel: &CancelToken) -> io::Result<Self> {
+    pub fn spawn(program: Program, cancel: &CancelToken) -> io::Result<Self> {
+        Self::start(&program, cancel)
+    }
+
+    fn start(program: &Program, cancel: &CancelToken) -> io::Result<Self> {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        let mut child = {
-            let _starting = Starting::new();
-            let child = command.spawn()?;
-            platform::adopt(&child);
-            child
-        };
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let (child, stdout, stderr) = platform::spawn(program)?;
         let child = Arc::new(Mutex::new(child));
         cancel.register(&child);
         Ok(Self {
@@ -175,8 +195,9 @@ pub struct Output {
 
 /// The command as it would be typed: the program and its arguments, those
 /// with spaces or quotes in quotes. For the journal; nothing runs it.
-pub fn describe(command: &Command) -> String {
-    let quote = |s: &std::ffi::OsStr| {
+pub fn describe(program: &Program) -> String {
+    let command = &program.command;
+    let quote = |s: &OsStr| {
         let s = s.to_string_lossy();
         if s.is_empty() || s.contains([' ', '"', ';', '[', '&', '|']) {
             format!("\"{}\"", s.replace('"', "\\\""))
@@ -192,7 +213,7 @@ pub fn describe(command: &Command) -> String {
 
 /// Runs a command to completion, capturing both streams. A run that fails
 /// (not cancelled) goes to the journal with the end of its error output.
-pub fn run(mut command: Command, cancel: &CancelToken) -> io::Result<Output> {
+pub fn run(mut command: Program, cancel: &CancelToken) -> io::Result<Output> {
     let described = describe(&command);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut proc = match Proc::spawn(command, cancel) {
@@ -378,24 +399,327 @@ fn is_plain_https(url: &str) -> bool {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
-    use std::os::windows::process::CommandExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::process::{CommandExt, ExitStatusExt};
+    use std::path::PathBuf;
     use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
+        HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject,
     };
-    use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    };
 
-    pub fn configure(command: &mut Command, priority: Priority) {
+    /// Held while a program is started. What is given to one is open to be
+    /// inherited for that moment, and another one started by the standard
+    /// library then would take it too: an output it holds would never end.
+    static STARTING: Mutex<()> = Mutex::new(());
+
+    /// Room in a pipe, as much as the standard library gives: pictures of the
+    /// player go through it.
+    const PIPE_SIZE: u32 = 64 * 1024;
+
+    /// A program started by [`spawn`].
+    pub struct Child {
+        process: OwnedHandle,
+        status: Option<ExitStatus>,
+    }
+
+    impl Child {
+        fn ended(&mut self, patience: u32) -> io::Result<Option<ExitStatus>> {
+            if self.status.is_none() {
+                let process = self.process.as_raw_handle() as HANDLE;
+                // SAFETY: the handle is open as long as `self`; the code is a
+                // plain out value.
+                unsafe {
+                    match WaitForSingleObject(process, patience) {
+                        WAIT_OBJECT_0 => {}
+                        WAIT_TIMEOUT => return Ok(None),
+                        _ => return Err(io::Error::last_os_error()),
+                    }
+                    let mut code = 0;
+                    if GetExitCodeProcess(process, &mut code) == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    self.status = Some(ExitStatus::from_raw(code));
+                }
+            }
+            Ok(self.status)
+        }
+
+        pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            self.ended(0)
+        }
+
+        pub fn wait(&mut self) -> io::Result<ExitStatus> {
+            let ended = self.ended(INFINITE)?;
+            ended.ok_or_else(|| io::ErrorKind::TimedOut.into())
+        }
+
+        /// Ends it; nothing when it has ended by itself.
+        pub fn kill(&mut self) -> io::Result<()> {
+            // SAFETY: as in `ended`.
+            if unsafe { TerminateProcess(self.process.as_raw_handle() as HANDLE, 1) } == 0 {
+                let error = io::Error::last_os_error();
+                if !matches!(self.try_wait(), Ok(Some(_))) {
+                    return Err(error);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// The program's end of one of its streams, and ours of a pipe.
+    fn stream(to: Stdio) -> io::Result<(OwnedHandle, Option<File>)> {
+        let (theirs, ours) = match to {
+            Stdio::Null => {
+                let null = std::fs::OpenOptions::new().write(true).open("NUL")?;
+                (OwnedHandle::from(null), None)
+            }
+            Stdio::Piped => {
+                let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+                // SAFETY: two out values; both handles are owned from here on.
+                unsafe {
+                    if CreatePipe(&mut read, &mut write, std::ptr::null(), PIPE_SIZE) == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let read = OwnedHandle::from_raw_handle(read as _);
+                    let write = OwnedHandle::from_raw_handle(write as _);
+                    (write, Some(File::from(read)))
+                }
+            }
+        };
+        Ok((theirs, ours))
+    }
+
+    /// Starts a program inside [`job`]: from its very first moment it is one
+    /// that ends with this one. The standard library can only put it there
+    /// after: were this program to end in between, the other, made and not
+    /// yet let run, would stay as it is for good, its file in use.
+    pub fn spawn(program: &Program) -> io::Result<(Child, Option<File>, Option<File>)> {
+        let exe = resolve(program.command.get_program())?;
+        let line = command_line(&exe, program.command.get_args())?;
+        let exe = wide(&long(&exe));
+        let dir = program.command.get_current_dir().map(wide);
+
+        let _one = lock(&STARTING);
+        let input = OwnedHandle::from(File::open("NUL")?);
+        let (output, stdout) = stream(program.stdout)?;
+        let (errors, stderr) = stream(program.stderr)?;
+        let streams = [&input, &output, &errors].map(|h| h.as_raw_handle() as HANDLE);
+        for handle in streams {
+            // SAFETY: open until the end of this function.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
         let mut flags = CREATE_NO_WINDOW;
-        if priority == Priority::Background {
+        if program.priority == Priority::Background {
             flags |= BELOW_NORMAL_PRIORITY_CLASS;
         }
-        command.creation_flags(flags);
+        let make = |job| create(&exe, line.clone(), dir.as_deref(), flags, streams, job);
+        let job = job() as HANDLE;
+        let process = match make(job) {
+            // Inside a job of another program that allows no other in it:
+            // started all the same, and tied to this one if that works.
+            Err(e)
+                if !job.is_null()
+                    && [
+                        ERROR_ACCESS_DENIED,
+                        ERROR_INVALID_PARAMETER,
+                        ERROR_NOT_SUPPORTED,
+                    ]
+                    .map(|n| Some(n as i32))
+                    .contains(&e.raw_os_error()) =>
+            {
+                let process = make(std::ptr::null_mut())?;
+                // SAFETY: both handles are open.
+                unsafe {
+                    AssignProcessToJobObject(job, process.as_raw_handle() as HANDLE);
+                }
+                process
+            }
+            made => made?,
+        };
+        let child = Child {
+            process,
+            status: None,
+        };
+        Ok((child, stdout, stderr))
+    }
+
+    /// `CreateProcessW` with these streams and nothing else of ours, in `job`
+    /// unless it is null.
+    fn create(
+        exe: &[u16],
+        mut line: Vec<u16>,
+        dir: Option<&[u16]>,
+        flags: u32,
+        streams: [HANDLE; 3],
+        job: HANDLE,
+    ) -> io::Result<OwnedHandle> {
+        use std::ptr::{null, null_mut};
+        // SAFETY: the strings end with a zero; the list is as big as Windows
+        // asks and is let go of before the values it points to; the two
+        // handles that come back are owned here.
+        unsafe {
+            let mut size = 0;
+            InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size);
+            let mut room = vec![0usize; size.div_ceil(size_of::<usize>())];
+            let list = room.as_mut_ptr().cast();
+            if InitializeProcThreadAttributeList(list, 2, 0, &mut size) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let give = |what: u32, value: &[HANDLE]| {
+                let (at, size) = (value.as_ptr().cast(), size_of_val(value));
+                UpdateProcThreadAttribute(list, 0, what as usize, at, size, null_mut(), null()) != 0
+            };
+            let jobs = [job];
+            let mut made: PROCESS_INFORMATION = std::mem::zeroed();
+            let ok = give(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &streams)
+                && (job.is_null() || give(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs))
+                && {
+                    let mut info: STARTUPINFOEXW = std::mem::zeroed();
+                    info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+                    info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                    info.StartupInfo.hStdInput = streams[0];
+                    info.StartupInfo.hStdOutput = streams[1];
+                    info.StartupInfo.hStdError = streams[2];
+                    info.lpAttributeList = list;
+                    CreateProcessW(
+                        exe.as_ptr(),
+                        line.as_mut_ptr(),
+                        null(),
+                        null(),
+                        1,
+                        flags | EXTENDED_STARTUPINFO_PRESENT,
+                        null(),
+                        dir.map_or(null(), <[u16]>::as_ptr),
+                        (&raw const info).cast(),
+                        &mut made,
+                    ) != 0
+                };
+            let error = io::Error::last_os_error();
+            DeleteProcThreadAttributeList(list);
+            if !ok {
+                return Err(error);
+            }
+            drop(OwnedHandle::from_raw_handle(made.hThread as _));
+            Ok(OwnedHandle::from_raw_handle(made.hProcess as _))
+        }
+    }
+
+    /// The file of a program, found as the standard library does: a path as
+    /// it is; a bare name beside this program, in Windows' folders, in PATH.
+    /// Never in the current folder.
+    fn resolve(program: &OsStr) -> io::Result<PathBuf> {
+        use windows_sys::Win32::System::SystemInformation::{
+            GetSystemDirectoryW, GetWindowsDirectoryW,
+        };
+        let path = Path::new(program);
+        let mut name = path.to_path_buf();
+        if path.extension().is_none() {
+            name.as_mut_os_string().push(".exe");
+        }
+        let missing = || io::Error::new(io::ErrorKind::NotFound, "program not found");
+        // Scripts are run by cmd.exe, which reads their arguments its own way.
+        let script = |p: &Path| {
+            let ext = p.extension().unwrap_or_default();
+            ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd")
+        };
+        if script(path) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if path.components().count() > 1 {
+            return Ok(if name.is_file() { name } else { path.into() });
+        }
+        let folder = |get: unsafe extern "system" fn(*mut u16, u32) -> u32| {
+            let mut text = [0u16; 512];
+            // SAFETY: no more is written than there is room for.
+            let n = unsafe { get(text.as_mut_ptr(), text.len() as u32) } as usize;
+            (n > 0 && n < text.len())
+                .then(|| PathBuf::from(std::ffi::OsString::from_wide(&text[..n])))
+        };
+        let own = std::env::current_exe().ok();
+        let own = own.and_then(|e| e.parent().map(Path::to_path_buf));
+        let paths = std::env::var_os("PATH").unwrap_or_default();
+        own.into_iter()
+            .chain(folder(GetSystemDirectoryW))
+            .chain(folder(GetWindowsDirectoryW))
+            .chain(std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()))
+            .map(|dir| dir.join(&name))
+            .find(|p| p.is_file())
+            .ok_or_else(missing)
+    }
+
+    /// A path Windows takes whatever its length.
+    fn long(path: &Path) -> PathBuf {
+        const MAX: usize = 247;
+        let full = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        let text = full.as_os_str();
+        if text.encode_wide().count() < MAX || text.to_string_lossy().starts_with(r"\\") {
+            return path.into();
+        }
+        let mut whole = std::ffi::OsString::from(r"\\?\");
+        whole.push(text);
+        whole.into()
+    }
+
+    /// The program and its arguments in one line, each to be read back as it
+    /// is by the rules of the C runtime.
+    fn command_line<'a>(exe: &Path, args: impl Iterator<Item = &'a OsStr>) -> io::Result<Vec<u16>> {
+        const QUOTE: u16 = b'"' as u16;
+        const SLASH: u16 = b'\\' as u16;
+        let mut line = vec![QUOTE];
+        line.extend(exe.as_os_str().encode_wide());
+        line.push(QUOTE);
+        for arg in args {
+            line.push(b' ' as u16);
+            let quoted = arg.is_empty()
+                || (arg.encode_wide()).any(|c| c == b' ' as u16 || c == b'\t' as u16);
+            if quoted {
+                line.push(QUOTE);
+            }
+            // Backslashes stand for themselves except before a quote.
+            let mut slashes = 0;
+            for c in arg.encode_wide() {
+                if c == SLASH {
+                    slashes += 1;
+                } else {
+                    if c == QUOTE {
+                        line.extend(std::iter::repeat_n(SLASH, slashes + 1));
+                    }
+                    slashes = 0;
+                }
+                line.push(c);
+            }
+            if quoted {
+                line.extend(std::iter::repeat_n(SLASH, slashes));
+                line.push(QUOTE);
+            }
+        }
+        if line.contains(&0) {
+            let kind = io::ErrorKind::InvalidInput;
+            return Err(io::Error::new(kind, "a zero in an argument"));
+        }
+        line.push(0);
+        Ok(line)
     }
 
     /// A job that kills its processes when the last handle closes, i.e. when this
@@ -485,34 +809,6 @@ mod platform {
         }
     }
 
-    /// Has `run` called when `main` returns, before the other threads are
-    /// stopped. `std::process::exit` does not come by here: use it only while
-    /// nothing has been started yet.
-    pub fn when_closing(run: extern "C" fn()) {
-        // The C runtime's own.
-        unsafe extern "C" {
-            fn atexit(run: extern "C" fn()) -> i32;
-        }
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            // SAFETY: a function that lives as long as the program and does not
-            // panic. A failure (no memory) only leaves things as they were.
-            unsafe {
-                atexit(run);
-            }
-        });
-    }
-
-    pub fn adopt(child: &Child) {
-        let job = job();
-        if job != 0 {
-            // SAFETY: both handles are valid for the duration of the call.
-            unsafe {
-                AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
-            }
-        }
-    }
-
     fn wide(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain([0]).collect()
     }
@@ -548,6 +844,7 @@ mod platform {
     }
 
     pub fn reveal(path: &Path) -> io::Result<()> {
+        let _one = lock(&STARTING);
         // Explorer parses its command line itself and needs the quotes after the comma.
         Command::new("explorer.exe")
             .raw_arg(format!("/select,\"{}\"", path.display()))
@@ -556,6 +853,7 @@ mod platform {
     }
 
     pub fn open(path: &Path) -> io::Result<()> {
+        let _one = lock(&STARTING);
         Command::new("explorer.exe").arg(path).spawn().map(drop)
     }
 
@@ -593,12 +891,28 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub fn configure(_command: &mut Command, _priority: Priority) {}
+    pub use std::process::Child;
 
-    pub fn adopt(_child: &Child) {}
-
-    /// Started and let run in one step here.
-    pub fn when_closing(_run: extern "C" fn()) {}
+    pub fn spawn(program: &Program) -> io::Result<(Child, Option<File>, Option<File>)> {
+        use std::os::fd::OwnedFd;
+        let to = |s: Stdio| match s {
+            Stdio::Null => std::process::Stdio::null(),
+            Stdio::Piped => std::process::Stdio::piped(),
+        };
+        let mut command = Command::new(program.command.get_program());
+        command
+            .args(program.command.get_args())
+            .stdin(std::process::Stdio::null())
+            .stdout(to(program.stdout))
+            .stderr(to(program.stderr));
+        if let Some(dir) = program.command.get_current_dir() {
+            command.current_dir(dir);
+        }
+        let mut child = command.spawn()?;
+        let stdout = child.stdout.take().map(|p| File::from(OwnedFd::from(p)));
+        let stderr = child.stderr.take().map(|p| File::from(OwnedFd::from(p)));
+        Ok((child, stdout, stderr))
+    }
 
     pub fn kill_children() {}
 
@@ -653,6 +967,7 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn only_plain_https_addresses_are_opened() {
@@ -723,6 +1038,88 @@ mod tests {
         assert!(remove_file_patiently(&b), "already gone counts as removed");
     }
 
+    /// Not a test of its own: says what it was given to the test below.
+    #[test]
+    fn says_its_arguments() {
+        for arg in std::env::args_os().skip_while(|a| a != "--").skip(1) {
+            println!("<{arg:?}>");
+        }
+        let dir = std::env::current_dir().unwrap();
+        println!("in {:?}", dir.file_name().unwrap());
+    }
+
+    #[test]
+    fn a_program_gets_its_arguments_and_folder_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().join("папка с пробелом");
+        std::fs::create_dir(&dir).unwrap();
+        let args = [
+            "plain",
+            "",
+            "with space",
+            "кириллица и 日本",
+            r"C:\Видео\клип 1.mp4",
+            r"ends with a slash\",
+            r"slash\",
+            r#"a "quoted" one"#,
+            r#"slashes\\" and a quote"#,
+            "tab\there",
+            "%PATH% & | > ^",
+        ];
+        let mut c = command(&std::env::current_exe().unwrap(), Priority::Background);
+        c.args(["--exact", "process::tests::says_its_arguments"])
+            .args(["--nocapture", "--"])
+            .args(args)
+            .current_dir(&dir);
+        let out = run(c, &CancelToken::new()).unwrap();
+        assert!(out.status.success(), "{}", out.stderr);
+        let said = String::from_utf8(out.stdout).unwrap();
+        for arg in args {
+            let whole = format!("<{:?}>", OsStr::new(arg));
+            assert!(said.contains(&whole), "{whole} in {said}");
+        }
+        assert!(said.contains("in \"папка с пробелом\""), "{said}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_is_found_told_apart_and_ended() {
+        let token = CancelToken::new();
+        let cmd = |line: &str| {
+            let mut c = command(Path::new("cmd"), Priority::Normal);
+            c.args(["/d", "/c", line]);
+            c
+        };
+        // Both outputs, more than a pipe holds, and the code.
+        let out = run(
+            cmd("(for /l %i in (1,1,9000) do @echo 0123456789) & echo bad 1>&2 & exit 7"),
+            &token,
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(out.stdout.len(), 9000 * 12);
+        assert_eq!(out.stderr.trim(), "bad");
+        assert_eq!(cmd("exit 3").status().unwrap().code(), Some(3));
+        // Not there, by name and by path.
+        for missing in ["no-such-program-at-all", r"C:\no such folder\x.exe"] {
+            let e = command(Path::new(missing), Priority::Normal).status();
+            let e = e.unwrap_err().kind();
+            assert_eq!(e, io::ErrorKind::NotFound, "{missing}");
+        }
+        // Stopped, its pipe ends at once.
+        let mut c = command(Path::new("ping"), Priority::Normal);
+        c.args(["-n", "60", "127.0.0.1"]).stdout(Stdio::piped());
+        let mut proc = Proc::spawn(c, &token).unwrap();
+        let mut pipe = proc.stdout.take().unwrap();
+        let since = Instant::now();
+        token.cancel();
+        pipe.read_to_end(&mut Vec::new()).unwrap();
+        assert!(!proc.wait().unwrap().success());
+        assert!(since.elapsed() < Duration::from_secs(10));
+        let late = Proc::spawn(cmd("exit"), &token).err().unwrap();
+        assert_eq!(late.kind(), io::ErrorKind::Interrupted);
+    }
+
     /// Set for [`closes_while_starting_programs`]: how long it lives, ms.
     #[cfg(windows)]
     const CLOSES_AFTER: &str = "FRAMECUT_TEST_CLOSES_AFTER";
@@ -740,23 +1137,29 @@ mod tests {
         };
         // Until the test has it in its job.
         let _ = io::stdin().read_line(&mut String::new());
+        let (started, first) = std::sync::mpsc::channel();
         for _ in 0..8 {
-            std::thread::spawn(|| {
+            let started = started.clone();
+            std::thread::spawn(move || {
                 loop {
                     let mut c = command(Path::new("cmd.exe"), Priority::Normal);
                     c.args(["/d", "/c", "exit"]);
                     if let Ok(mut p) = Proc::spawn(c, &CancelToken::new()) {
+                        let _ = started.send(());
                         let _ = p.wait();
                     }
                 }
             });
         }
+        // However busy the computer is, something has been started.
+        first.recv().unwrap();
         // Then `main` returns, as FrameCut's does when its window is closed.
         std::thread::sleep(Duration::from_millis(after));
     }
 
     /// Closed in the middle of starting ffmpeg, the program once left it
-    /// behind: made but not yet let run, it stayed so for good.
+    /// behind: made but not yet let run, it stayed so for good. Nothing waits
+    /// for those being started now, so nearly every round closes in one.
     #[cfg(windows)]
     #[test]
     fn nothing_is_left_of_a_program_that_closes() {
@@ -780,10 +1183,10 @@ mod tests {
                     "process::tests::closes_while_starting_programs",
                     "--nocapture",
                 ])
-                .env(CLOSES_AFTER, (40 + round * 3).to_string())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .env(CLOSES_AFTER, (round * 3).to_string())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
             // SAFETY: both handles are open.

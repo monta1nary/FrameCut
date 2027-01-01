@@ -145,6 +145,12 @@ pub struct Timeline {
     hovered_in: Option<u64>,
     /// The wheel's turns taken from egui ([`Self::take_wheel`]).
     wheel: Vec<egui::Event>,
+    /// The cut was brought into view: the view stays there until the playhead
+    /// plays into it or is moved ([`Self::follow_playing`]).
+    holds_cut: bool,
+    /// The button was held when the file opened, on something of the file
+    /// before: it takes nothing of this one until it is let go.
+    held_before: bool,
     pub drag: Drag,
     grab: Grab,
     /// The handles stand outside the frame, and how far out they are (0–1).
@@ -388,6 +394,8 @@ impl Timeline {
             smooth: false,
             hovered_in: None,
             wheel: Vec::new(),
+            holds_cut: false,
+            held_before: true,
             drag: Drag::None,
             grab: Grab::default(),
             handles_out: false,
@@ -419,8 +427,48 @@ impl Timeline {
         }
     }
 
-    /// Scrolls so that `t` is visible, used to follow playback.
+    /// Scrolls so that the cut, `was` before it changed, is visible, as far
+    /// zoomed in as it is. A cut longer than the view: its end that moved,
+    /// the cut beside it.
+    pub fn show_cut(&mut self, cut: (f64, f64), was: (f64, f64)) {
+        self.holds_cut = true;
+        let [start, span] = self.view.target();
+        let seen = |t: f64| t >= start - 1e-6 && t <= start + span + 1e-6;
+        let length = cut.1 - cut.0;
+        let (shown, to_start) = if length <= span {
+            (seen(cut.0) && seen(cut.1), cut.0 < start)
+        } else if cut.0 != was.0 {
+            (seen(cut.0), true)
+        } else {
+            (seen(cut.1), false)
+        };
+        if shown {
+            return;
+        }
+        let mut room = span * 0.05;
+        if length <= span {
+            room = room.min((span - length) / 2.0);
+        }
+        let to = if to_start {
+            cut.0 - room
+        } else {
+            cut.1 + room - span
+        };
+        self.head_for([to, span]);
+    }
+
+    /// [`Self::follow`] while playing: a cut just brought into view stays
+    /// there as long as the playhead is elsewhere.
+    pub fn follow_playing(&mut self, t: f64) {
+        let [start, span] = self.view.target();
+        if !self.holds_cut || (start..=start + span).contains(&t) {
+            self.follow(t);
+        }
+    }
+
+    /// Scrolls so that `t` is visible.
     pub fn follow(&mut self, t: f64) {
+        self.holds_cut = false;
         let [start, span] = self.view.target();
         if t < start || t > start + span {
             self.head_for([t - span * 0.05, span]);
@@ -587,8 +635,9 @@ impl Timeline {
                 let id = ui.scope_id().with("timeline-whole");
                 ui.interact(zone, id, Sense::click_and_drag())
             });
+        self.held_before &= down && !pressed;
         // A press (or a click quicker than a frame) picks what it moves.
-        if self.drag == Drag::None {
+        if self.drag == Drag::None && !self.held_before {
             // The left button only, as before.
             let grabbed = |r: &egui::Response| {
                 (r.is_pointer_button_down_on() && (pressed || down)) || r.clicked()
@@ -1775,5 +1824,45 @@ mod tests {
             Color32::WHITE,
         );
         assert_eq!(lone.indices.len(), 6, "a lone column still shows");
+    }
+
+    #[test]
+    fn a_cut_is_brought_into_view_at_the_same_zoom() {
+        let at = |view: [f64; 2], cut, was| {
+            let mut t = Timeline::new(100.0);
+            t.view.jump(view);
+            t.show_cut(cut, was);
+            t.views()[1]
+        };
+        let old = (0.0, 100.0);
+        // In view: it stays.
+        assert_eq!(at([10.0, 20.0], (12.0, 30.0), old), [10.0, 20.0]);
+        // Before the view and after it, with a little room.
+        assert_eq!(at([50.0, 20.0], (10.0, 20.0), old), [9.0, 20.0]);
+        assert_eq!(at([50.0, 20.0], (80.0, 90.0), old), [71.0, 20.0]);
+        // As long as the view: all of it.
+        assert_eq!(at([50.0, 20.0], (10.0, 30.0), old), [10.0, 20.0]);
+        // Longer: the end that moved, with the cut beside it.
+        assert_eq!(at([0.0, 20.0], (40.0, 90.0), (1.0, 90.0)), [39.0, 20.0]);
+        assert_eq!(at([0.0, 20.0], (5.0, 90.0), (5.0, 15.0)), [71.0, 20.0]);
+        assert_eq!(at([0.0, 20.0], (5.0, 90.0), (1.0, 90.0)), [0.0, 20.0]);
+    }
+
+    #[test]
+    fn playing_elsewhere_leaves_the_cut_in_view() {
+        let mut t = Timeline::new(100.0);
+        t.view.jump([50.0, 20.0]);
+        t.show_cut((10.0, 20.0), (0.0, 100.0));
+        let shown = t.views()[1];
+        t.follow_playing(60.0);
+        assert_eq!(t.views()[1], shown);
+        // The playhead came into it: followed again from there.
+        t.follow_playing(28.0);
+        t.follow_playing(29.5);
+        assert!(t.views()[1][0] > 28.0);
+        // Moved by hand or played anew: followed at once.
+        t.show_cut((10.0, 20.0), (0.0, 100.0));
+        t.follow(60.0);
+        assert!(t.views()[1][0] > 50.0);
     }
 }

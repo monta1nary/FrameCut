@@ -25,6 +25,9 @@ pub struct Screen {
     pub fills: Vec<(Rect, egui::Color32)>,
     /// The straight lines of the last frame that are seen whole.
     pub lines: Vec<([Pos2; 2], egui::Color32)>,
+    /// The drawn lines and shapes of the last frame, icons among them: what
+    /// each covers and its colour.
+    pub drawn: Vec<(Rect, egui::Color32)>,
     /// The circles of the last frame.
     pub circles: Vec<Circle>,
     /// The mouse cursor asked for by the last frame.
@@ -86,6 +89,7 @@ impl Screen {
             fills: Vec::new(),
             lines: Vec::new(),
             circles: Vec::new(),
+            drawn: Vec::new(),
             cursor: egui::CursorIcon::Default,
             texts: Vec::new(),
             next_frame: std::time::Duration::MAX,
@@ -101,6 +105,11 @@ impl Screen {
 
     /// [`Self::open_video`] of another length.
     pub fn open_video_of(&mut self, seconds: u32) {
+        self.open_video_at("no such folder/clip.mp4", seconds);
+    }
+
+    /// [`Self::open_video_of`] as the file `path`.
+    pub fn open_video_at(&mut self, path: &str, seconds: u32) {
         let json = r#"{"streams":[
             {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
              "avg_frame_rate":"60/1","r_frame_rate":"60/1","bit_rate":"8000000"},
@@ -109,7 +118,7 @@ impl Screen {
             "format":{"duration":"60","size":"60000000","bit_rate":"8000000"}}"#
             .replace("60\",\"size", &format!("{seconds}\",\"size"))
             .replace("60000000", &format!("{seconds}000000"));
-        let path = PathBuf::from("no such folder/clip.mp4");
+        let path = PathBuf::from(path);
         let info = framecut_core::probe::parse(json.as_bytes(), &path).unwrap();
         self.app.tools = Ok(FfTools {
             ffmpeg: "no-such-ffmpeg".into(),
@@ -215,6 +224,28 @@ impl Screen {
                     if points.iter().all(|p| s.clip_rect.contains(*p)) =>
                 {
                     Some((*points, stroke.color))
+                }
+                _ => None,
+            })
+            .collect();
+        self.drawn = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Path(p) => match p.stroke.color {
+                    _ if p.fill != egui::Color32::TRANSPARENT => {
+                        Some((p.visual_bounding_rect(), p.fill))
+                    }
+                    egui::epaint::ColorMode::Solid(c) => Some((p.visual_bounding_rect(), c)),
+                    _ => None,
+                },
+                egui::Shape::Circle(c) => {
+                    let color = if c.fill == egui::Color32::TRANSPARENT {
+                        c.stroke.color
+                    } else {
+                        c.fill
+                    };
+                    Some((c.visual_bounding_rect(), color))
                 }
                 _ => None,
             })
@@ -341,6 +372,17 @@ impl Screen {
             }
         }
         self.pass(vec![egui::Event::PointerGone]);
+    }
+
+    /// The icon at the left of `item`: where it is and its colour, the same
+    /// in all its lines.
+    pub fn icon_in(&self, item: Rect) -> (Rect, egui::Color32) {
+        let within = |r: &Rect| item.expand(0.5).contains_rect(*r) && r.left() < item.left() + 30.0;
+        let parts: Vec<_> = self.drawn.iter().filter(|(r, _)| within(r)).collect();
+        let first = parts.first().unwrap_or_else(|| panic!("no icon in {item}"));
+        assert!(parts.iter().all(|p| p.1 == first.1), "{parts:?}");
+        let all = parts.iter().fold(first.0, |a, p| a.union(p.0));
+        (all, first.1)
     }
 
     /// The texts and where they are; an empty one is nowhere.

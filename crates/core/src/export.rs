@@ -3,7 +3,6 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
@@ -13,7 +12,7 @@ use crate::decode;
 use crate::encoders::{self, Encoder, Tuning};
 use crate::frames;
 use crate::probe::{self, AudioStream, MediaInfo};
-use crate::process::{self, CancelToken, Priority, Proc};
+use crate::process::{self, CancelToken, Priority, Proc, Stdio};
 use crate::sizefit::{self, Plan, Refusal};
 use crate::tools::FfTools;
 

@@ -2797,10 +2797,12 @@ mod tests {
         }
     }
 
-    /// The window with an open file and what of the timeline is drawn.
+    /// The window with an open file and what of the timeline is drawn; the
+    /// accent is there alone, so that it is found by its colour.
     fn timeline_screen(smooth: bool, animations: bool) -> Screen {
         let config = Config {
             smooth_timeline: smooth,
+            accent_timeline_only: true,
             mode: ExportMode::Precise,
             ..Config::default()
         };
@@ -2890,8 +2892,8 @@ mod tests {
         assert_eq!(sticks(&s).len(), 2);
     }
 
-    /// Another accent: nothing of the timeline or the panels stays in the
-    /// old one, and what is on it is read.
+    /// Another accent, kept on the timeline: nothing of it stays in the old
+    /// one, nothing beside it is in either.
     #[test]
     fn the_accent_is_everywhere_the_chosen_one() {
         let blue = theme::rgb(theme::ACCENTS[13].1);
@@ -2922,6 +2924,112 @@ mod tests {
         assert_eq!(count(&s, theme::hover(blue)).0, 1, "the one dragged");
         assert_eq!(count(&s, theme::ACC_DEFAULT), (0, 0));
         s.leave(true);
+    }
+
+    /// The editor in another accent: as it is at first, the timeline has it
+    /// alone. Let out, the export button, Play, the chosen cells, what is
+    /// ticked and the sliders have it and nothing else beside the timeline;
+    /// kept there again, they are white with the next frame.
+    #[test]
+    fn the_main_controls_follow_the_accent() {
+        let blue = theme::rgb(theme::ACCENTS[13].1);
+        let mut s = Screen::new(vec2(1600.0, 900.0), with_panels());
+        s.app.config.accent = theme::ACCENTS[13].1;
+        s.app.config.loop_playback = true;
+        s.open_video();
+        s.draw();
+        let play = s.one(egui::Role::Button, t("widget.play")).rect;
+        let export = s.one(egui::Role::Button, t("export.button")).rect;
+        let body = |s: &Screen, r: Rect| {
+            let same = |b: &Rect| (b.min - r.min).length() < 1.0 && (b.max - r.max).length() < 1.0;
+            let found = s.fills.iter().find(|(b, _)| same(b));
+            found.expect("a body").1
+        };
+        let circle = |s: &Screen, r: Rect| {
+            let at = |c: &&uitest::Circle| (c.0 - r.center()).length() < 1.0 && c.1 > 15.0;
+            s.circles.iter().find(at).expect("Play").2
+        };
+        let plates = |s: &Screen, color: Color32| {
+            let tabs = s.tabs();
+            let on = |r: &Rect| tabs.iter().any(|(_, t)| t.expand(1.0).contains_rect(*r));
+            let plates = s.fills.iter().filter(|(r, c)| *c == color && on(r));
+            plates.count()
+        };
+        let knobs = |s: &Screen, color: Color32| {
+            s.circles
+                .iter()
+                .filter(|c| c.1 == 6.0 && c.2 == color)
+                .count()
+        };
+        let white = (theme::TEXT, theme::TEXT);
+        assert_eq!((body(&s, export), circle(&s, play)), white);
+        assert_eq!((plates(&s, blue), knobs(&s, blue)), (0, 0));
+        s.app.config.accent_timeline_only = false;
+        s.pass(Vec::new());
+        assert_eq!((body(&s, export), circle(&s, play)), (blue, blue));
+        let (chosen, sliders) = (plates(&s, blue), knobs(&s, blue));
+        assert!(chosen >= 2, "the format and the mode: {chosen}");
+        assert!(sliders >= 2, "the speed and the sounds: {sliders}");
+        // Nowhere else: each blue thing is one of the main controls, or on
+        // the timeline, over which nothing of them is.
+        let (frame, _) = {
+            let of = |(_, l, _): &&(Rect, egui::Stroke, Rect)| l.color == blue && l.width == 2.0;
+            let &(frame, _, shown) = s.outlines.iter().find(of).expect("the cut");
+            (frame, shown)
+        };
+        let main: Vec<Rect> = s
+            .places()
+            .into_iter()
+            .filter(|(name, _)| {
+                ["CheckBox", "RadioButton", "Slider"]
+                    .iter()
+                    .any(|role| name.starts_with(role))
+            })
+            .map(|(_, r)| r)
+            .chain(s.tabs().into_iter().map(|(_, r)| r))
+            .chain([play, export])
+            .collect();
+        // The bar of the size under the export button's panel, 6 high.
+        let bar = |r: Rect| r.height() == 6.0 && r.left() > export.left() - 1.0;
+        let known = |r: Rect| {
+            bar(r)
+                || main.iter().any(|m| m.expand(1.5).contains_rect(r))
+                || (r.top() > frame.top() - 60.0 && frame.expand(20.0).x_range().contains(r.left()))
+        };
+        for (r, c) in &s.fills {
+            assert!(*c != blue || known(*r), "{r}");
+        }
+        for (at, _, fill, line, _) in &s.circles {
+            let it = *fill == blue || line.color == blue;
+            assert!(
+                !it || known(Rect::from_center_size(*at, vec2(1.0, 1.0))),
+                "{at}"
+            );
+        }
+        // Under the mouse, lighter.
+        s.point(export.center(), false);
+        assert_eq!(body(&s, export), theme::Main::of(blue).hover);
+        s.point(play.center(), false);
+        assert_eq!(circle(&s, play), theme::Main::of(blue).hover);
+        s.leave(false);
+        // Kept on the timeline: white at once, the timeline as it was.
+        s.app.config.accent_timeline_only = true;
+        s.pass(Vec::new());
+        assert_eq!(
+            (body(&s, export), circle(&s, play)),
+            (theme::TEXT, theme::TEXT)
+        );
+        assert_eq!((plates(&s, blue), knobs(&s, blue)), (0, 0));
+        assert_eq!(plates(&s, theme::CONTROL), chosen);
+        assert_eq!(knobs(&s, theme::TEXT), sliders);
+        assert!(
+            s.outlines
+                .iter()
+                .any(|(r, l, _)| *r == frame && l.color == blue)
+        );
+        let toggle = s.one(egui::Role::CheckBox, t("action.loop")).rect;
+        let lit = s.circles.iter().filter(|c| toggle.contains(c.0));
+        assert!(lit.clone().count() > 0 && lit.clone().all(|c| c.2 == blue));
     }
 
     #[test]

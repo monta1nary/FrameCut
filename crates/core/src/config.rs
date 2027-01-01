@@ -324,6 +324,9 @@ pub struct Config {
     /// The accent colour as it was chosen; older settings have the default.
     #[serde(deserialize_with = "accent_or_default")]
     pub accent: Rgb,
+    /// The accent is on the timeline alone, the main buttons and the other
+    /// main controls are white. On by default, also in older settings.
+    pub accent_timeline_only: bool,
     /// Keyboard shortcuts.
     pub keybinds: Keybinds,
     /// Files opened lately, the newest first; older settings have none.
@@ -962,6 +965,7 @@ impl Default for Config {
             animations: true,
             smooth_timeline: false,
             accent: DEFAULT_ACCENT,
+            accent_timeline_only: true,
             keybinds: Keybinds::default(),
             recent: Vec::new(),
             language: None,
@@ -1507,6 +1511,14 @@ mod tests {
             "kept when turned on"
         );
         assert_eq!(old.accent, DEFAULT_ACCENT, "no accent in older files");
+        // 0.6.8 knew the accent, but not that it can stay on the timeline.
+        let old_blue: Config = toml::from_str("accent = \"#5a95ee\"\n").unwrap();
+        for c in [&old, &old_blue, &Config::default()] {
+            assert!(c.accent_timeline_only, "on by default");
+        }
+        let off: Config = toml::from_str("accent_timeline_only = false\n").unwrap();
+        let back: Config = toml::from_str(&toml::to_string_pretty(&off).unwrap()).unwrap();
+        assert!(!off.accent_timeline_only && back == off, "kept when off");
         assert!(!old.trash_source_after_export, "off by default");
         assert!(!old.trash_source_after_remux, "off by default");
         assert!(old.trash_confirm, "asks by default");

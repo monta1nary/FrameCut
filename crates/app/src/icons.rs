@@ -47,6 +47,8 @@ pub enum Icon {
     Panels,
     /// A rounded triangle outline with an exclamation mark.
     Warning,
+    /// A screen on its stand: the computer's folders and drives.
+    Computer,
     /// A video: a rounded frame with a small play triangle, the placeholder
     /// of a thumbnail.
     Film,
@@ -66,6 +68,24 @@ pub enum Icon {
     Keyframes,
     /// A loudspeaker with a cross: playback is silent.
     Muted,
+    /// Two sheets, one over the other: copy.
+    Copy,
+    /// Two arrows, one each way: into another format.
+    Convert,
+    /// A folder with its tab.
+    Folder,
+    /// A pencil: another name.
+    Pencil,
+    /// A bin with its lid.
+    Bin,
+    /// An arrow up out of a tray: the export.
+    Export,
+    /// A small play triangle in a circle: the playback.
+    Playback,
+    /// A keyboard: the hotkeys.
+    Keyboard,
+    /// A circle with its right half filled: the looks.
+    Looks,
 }
 
 // --- The transport: Play, Pause and the frame steps share one grid, in
@@ -315,6 +335,12 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Colo
                 color,
             );
         }
+        Icon::Computer => {
+            let screen = Rect::from_center_size(at(0.0, -1.6), vec2(14.0, 9.8) * s);
+            rounded_outline(painter, screen, 2.0 * s, line, color);
+            round_line(painter, &[at(0.0, 3.3), at(0.0, 5.9)], line, color);
+            round_line(painter, &[at(-3.2, 5.9), at(3.2, 5.9)], line, color);
+        }
         Icon::Panels => {
             let frame = Rect::from_center_size(center, vec2(13.0, 11.0) * s);
             rounded_outline(painter, frame, 2.5 * s, line, color);
@@ -361,6 +387,87 @@ pub fn paint(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Colo
                 line,
                 color,
             );
+        }
+        Icon::Copy => {
+            let front = Rect::from_min_max(at(-2.3, -3.2), at(6.4, 6.8));
+            rounded_outline(painter, front, 2.0 * s, line, color);
+            // Of the sheet behind, what the front one leaves to be seen.
+            let behind = [at(2.2, -5.95), at(-5.55, -5.95), at(-5.55, 2.4)];
+            round_line(painter, &bent(&behind, 1.5 * s), line, color);
+        }
+        Icon::Convert => {
+            for dir in [1.0, -1.0] {
+                let at = |x: f32, y: f32| at(x * dir, y * dir);
+                round_line(painter, &[at(-6.0, -3.3), at(6.0, -3.3)], line, color);
+                let head = [at(3.4, -5.9), at(6.0, -3.3), at(3.4, -0.7)];
+                round_line(painter, &head, line, color);
+            }
+        }
+        Icon::Folder => {
+            let corners = [
+                at(-6.3, -5.2),
+                at(-1.8, -5.2),
+                at(0.2, -3.2),
+                at(6.3, -3.2),
+                at(6.3, 5.2),
+                at(-6.3, 5.2),
+            ];
+            painter.add(Shape::closed_line(
+                rounded_points(&corners, 1.2 * s),
+                Stroke::new(line, color),
+            ));
+        }
+        Icon::Pencil => {
+            let corners = [
+                at(-6.0, 6.0),
+                at(-5.0, 2.2),
+                at(3.4, -6.2),
+                at(6.2, -3.4),
+                at(-2.2, 5.0),
+            ];
+            painter.add(Shape::closed_line(
+                rounded_points(&corners, 0.9 * s),
+                Stroke::new(line, color),
+            ));
+            round_line(painter, &[at(1.0, -3.8), at(3.8, -1.0)], line, color);
+        }
+        Icon::Bin => {
+            round_line(painter, &[at(-6.0, -4.0), at(6.0, -4.0)], line, color);
+            let handle = [at(-2.2, -4.0), at(-2.2, -6.2), at(2.2, -6.2), at(2.2, -4.0)];
+            round_line(painter, &bent(&handle, 1.0 * s), line, color);
+            let body = [at(-4.5, -4.0), at(-3.9, 6.2), at(3.9, 6.2), at(4.5, -4.0)];
+            round_line(painter, &bent(&body, 1.5 * s), line, color);
+            round_line(painter, &[at(0.0, -1.0), at(0.0, 3.2)], line, color);
+        }
+        Icon::Export => {
+            round_line(painter, &[at(0.0, 2.2), at(0.0, -6.2)], line, color);
+            let head = [at(-3.2, -3.0), at(0.0, -6.2), at(3.2, -3.0)];
+            round_line(painter, &head, line, color);
+            let tray = [at(-6.0, 2.4), at(-6.0, 6.0), at(6.0, 6.0), at(6.0, 2.4)];
+            round_line(painter, &bent(&tray, 1.5 * s), line, color);
+        }
+        Icon::Playback => {
+            painter.circle_stroke(center, 6.0 * s, Stroke::new(line, color));
+            let triangle = [at(-1.6, -2.7), at(2.8, 0.0), at(-1.6, 2.7)];
+            rounded_polygon(painter, &triangle, 0.8 * s, color);
+        }
+        Icon::Keyboard => {
+            let frame = Rect::from_center_size(center, vec2(14.0, 11.0) * s);
+            rounded_outline(painter, frame, 2.5 * s, line, color);
+            for x in [-3.3, 0.0, 3.3] {
+                painter.circle_filled(at(x, -1.5), line * 0.55, color);
+            }
+            round_line(painter, &[at(-2.3, 1.9), at(2.3, 1.9)], line, color);
+        }
+        Icon::Looks => {
+            painter.circle_stroke(center, 6.0 * s, Stroke::new(line, color));
+            let half = (0..=16)
+                .map(|k| {
+                    let (sin, cos) = (k as f32 / 16.0 * std::f32::consts::PI).sin_cos();
+                    at(6.0 * sin, -6.0 * cos)
+                })
+                .collect();
+            painter.add(Shape::convex_polygon(half, color, Stroke::NONE));
         }
         Icon::Loop | Icon::Keyframes => {
             let s = size / TOGGLE_SIZE;
@@ -468,6 +575,26 @@ pub fn round_line(painter: &Painter, points: &[Pos2], width: f32, color: Color32
             painter.circle_filled(p, width / 2.0, color);
         }
     }
+}
+
+/// An open line through `points` whose bends start `radius` before each
+/// corner and end as far after it.
+fn bent(points: &[Pos2], radius: f32) -> Vec<Pos2> {
+    const STEPS: usize = 6;
+    let mut line = Vec::new();
+    for (k, &corner) in points.iter().enumerate() {
+        if k == 0 || k + 1 == points.len() {
+            line.push(corner);
+            continue;
+        }
+        let from = corner + (points[k - 1] - corner).normalized() * radius;
+        let to = corner + (points[k + 1] - corner).normalized() * radius;
+        for n in 0..=STEPS {
+            let t = n as f32 / STEPS as f32;
+            line.push(from.lerp(corner, t).lerp(corner.lerp(to, t), t));
+        }
+    }
+    line
 }
 
 /// A filled convex polygon whose corners are arcs of `radius`.
@@ -679,6 +806,50 @@ mod tests {
         // Smaller Play buttons scale the icons with them.
         let half = covers(&transport_shapes(Icon::Play, c, 0.5, 1.0)[0]);
         assert!((half.height() - PLAY_H / 2.0).abs() < 0.01);
+    }
+
+    /// The icons of the menus and of the settings' sections: each fills most
+    /// of its 16 points, in the middle, and nothing of it is outside, so they
+    /// look alike beside their texts.
+    #[test]
+    fn the_icons_beside_texts_are_of_one_size() {
+        for icon in [
+            Icon::Film,
+            Icon::Copy,
+            Icon::Convert,
+            Icon::Folder,
+            Icon::Pencil,
+            Icon::Bin,
+            Icon::Gear,
+            Icon::Export,
+            Icon::Playback,
+            Icon::Keyboard,
+            Icon::Looks,
+            Icon::Info,
+        ] {
+            let ctx = eframe::egui::Context::default();
+            let c = pos2(50.0, 50.0);
+            let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+                paint(ui.painter(), icon, c, SIZE, Color32::WHITE);
+            });
+            out.textures_delta.clear();
+            let covered = (out.shapes.iter())
+                .map(|s| s.shape.visual_bounding_rect())
+                .filter(|r| r.is_positive())
+                .reduce(Rect::union)
+                .unwrap();
+            let field = Rect::from_center_size(c, Vec2::splat(SIZE));
+            assert!(
+                field.expand(0.1).contains_rect(covered),
+                "{icon:?} {covered:?}"
+            );
+            assert!(covered.width() >= 12.5, "{icon:?} {covered:?}");
+            assert!(covered.height() >= 10.5, "{icon:?} {covered:?}");
+            assert!(
+                (covered.center() - c).length() < 0.6,
+                "{icon:?} {covered:?}"
+            );
+        }
     }
 
     #[test]

@@ -172,7 +172,7 @@ fn ffmpeg_count() -> Option<usize> {
     }
     let mut command = process::command(Path::new("tasklist"), Priority::Normal);
     command.args(["/FI", "IMAGENAME eq ffmpeg.exe", "/FO", "CSV", "/NH"]);
-    let out = command.output().ok()?;
+    let out = process::run(command, &framecut_core::CancelToken::new()).ok()?;
     Some(
         String::from_utf8_lossy(&out.stdout)
             .matches("ffmpeg.exe")

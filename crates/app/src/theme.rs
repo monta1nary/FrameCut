@@ -12,6 +12,8 @@ use eframe::egui::{
 };
 use framecut_core::config::{DEFAULT_ACCENT, Rgb};
 
+use crate::anim::mix;
+
 // --- Colors. The greys are one ramp of tokens, darkest first; every other
 // grey of the program is one of them under the name of what it is for.
 
@@ -72,8 +74,8 @@ pub const ROW_SEL: Color32 = SELECTED;
 
 /// The accent when none was chosen; [`acc`] is the one in use.
 pub const ACC_DEFAULT: Color32 = rgb(DEFAULT_ACCENT);
-/// Text and marks on the accent: every accent is light enough for them
-/// ([`readable`]).
+/// Text and marks on the accent, and on the white that stands for it
+/// ([`Main`]): every accent is light enough for them ([`readable`]).
 pub const ON_ACC: Color32 = BG;
 /// Something to look at: a file that will be replaced, a value that cannot be
 /// taken, a warning. A status, so it does not follow the accent.
@@ -86,10 +88,10 @@ pub const WAVE_MIC: Color32 = Color32::from_rgb(0x8f, 0x8f, 0x8f);
 /// Thin marks on a track where its sound reaches full scale (it will clip).
 pub const CLIP: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
 
-/// The main action's button: the text colour, white under the mouse.
+/// The main action's button without the accent ([`Main::WHITE`]): the text
+/// colour, white under the mouse.
 pub const PRIMARY: Color32 = TEXT;
 pub const PRIMARY_HOVER: Color32 = Color32::WHITE;
-pub const PRIMARY_TEXT: Color32 = BG;
 
 // Black and white over pictures and tracks.
 /// Outside the selection on the tracks: black at 0.58.
@@ -113,7 +115,7 @@ pub const LIFT: Color32 = Color32::from_black_alpha(46);
 pub const OUTLINE: Color32 = EDGE;
 /// Filled controls: the chosen segment, a pressed button.
 pub const CONTROL: Color32 = SELECTED;
-/// Filled part of sliders.
+/// Filled part of sliders without the accent.
 pub const FILL: Color32 = MUTED;
 /// Fragments that are not the selected one.
 pub const FRAGMENT: Color32 = EDGE;
@@ -178,10 +180,11 @@ pub fn hover(c: Color32) -> Color32 {
     Color32::from_rgb(lift(c.r()), lift(c.g()), lift(c.b()))
 }
 
-// --- The accent: the frame of the cut, its handles outside, its part of the
-// strip over the ruler, the plate with its length, the number of the selected
-// fragment, the icons of «Цикл» and «Ключевые кадры» when on. Chosen in the settings; kept in egui's memory, so a change is seen
-// with the next frame.
+// --- The accent. [`acc`]: the frame of the cut, its handles outside, its part
+// of the strip over the ruler, the plate with its length, the number of the
+// selected fragment, the icons of «Цикл» and «Ключевые кадры» when on.
+// [`main`]: the main controls, which a setting leaves white. Chosen in the
+// settings; kept in egui's memory, so a change is seen with the next frame.
 
 pub const fn rgb(c: Rgb) -> Color32 {
     let [r, g, b] = c.0;
@@ -220,25 +223,109 @@ pub const ACCENTS: [(&str, Rgb); 24] = [
 /// [`ON_ACC`] is read on the accent.
 pub const ACC_CONTRAST: f32 = 4.5;
 
-fn acc_id() -> egui::Id {
-    egui::Id::unique("accent")
+/// The colours of the main controls: the main buttons, Play, the chosen cell
+/// of a switch, what is switched on or ticked, sliders and progress bars.
+/// Text and marks on them are in [`ON_ACC`], unless said otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Main {
+    /// Buttons, switches, ticked boxes, the done part of a bar, the knob of
+    /// a slider.
+    pub fill: Color32,
+    /// The same under the mouse.
+    pub hover: Color32,
+    /// Play while it is pressed.
+    pub pressed: Color32,
+    /// The filled part of a slider.
+    pub slider: Color32,
+    /// The chosen cell of a switch, its edge, its label and the small
+    /// caption under that.
+    pub cell: Color32,
+    pub cell_edge: Color32,
+    pub cell_text: Color32,
+    pub cell_caption: Color32,
 }
 
-/// Set at the start of each frame: the accent as chosen, made lighter when
-/// it is too dark.
-pub fn set_accent(ctx: &egui::Context, chosen: Rgb) {
-    let kept = ctx.data(|d| d.get_temp::<(Rgb, Color32)>(acc_id()));
-    if kept.is_none_or(|(of, _)| of != chosen) {
-        let shown = readable(rgb(chosen));
-        ctx.data_mut(|d| d.insert_temp(acc_id(), (chosen, shown)));
+impl Main {
+    /// Without the accent, which is on the timeline alone then.
+    pub const WHITE: Main = Main {
+        fill: PRIMARY,
+        hover: PRIMARY_HOVER,
+        pressed: FILL,
+        slider: FILL,
+        cell: CONTROL,
+        cell_edge: EDGE_HOVER,
+        cell_text: TEXT,
+        cell_caption: MUTED,
+    };
+
+    /// In `accent`, which is a [`readable`] one: lighter under the mouse,
+    /// pressed as much darker as [`ON_ACC`] is still read on it.
+    pub fn of(accent: Color32) -> Main {
+        let darker = (0..=25).rev().map(|k| mix(accent, BG, k as f32 / 100.0));
+        let read = |c: &Color32| contrast(ON_ACC, *c) >= ACC_CONTRAST;
+        Main {
+            fill: accent,
+            hover: mix(accent, Color32::WHITE, 0.2),
+            pressed: darker.clone().find(read).unwrap_or(accent),
+            slider: accent,
+            cell: accent,
+            cell_edge: accent,
+            cell_text: ON_ACC,
+            cell_caption: ON_ACC,
+        }
+    }
+
+    /// Whether it is the accent, not the white.
+    pub fn accented(&self) -> bool {
+        *self != Main::WHITE
     }
 }
 
-/// The one accent: the cut's edges, the selected fragment, and «Цикл» and
-/// «Ключевые кадры» when on; nothing else.
+/// What was chosen, and the colours made of it.
+#[derive(Clone, Copy)]
+struct Accent {
+    chosen: (Rgb, bool),
+    shown: Color32,
+    main: Main,
+}
+
+impl Accent {
+    fn of(chosen: Rgb, timeline_only: bool) -> Self {
+        let shown = readable(rgb(chosen));
+        Self {
+            chosen: (chosen, timeline_only),
+            shown,
+            main: if timeline_only {
+                Main::WHITE
+            } else {
+                Main::of(shown)
+            },
+        }
+    }
+
+    fn kept(ctx: &egui::Context) -> Option<Self> {
+        ctx.data(|d| d.get_temp(egui::Id::unique("accent")))
+    }
+}
+
+/// Set at the start of each frame: the accent as chosen, made lighter when
+/// it is too dark, and whether it is on the timeline alone.
+pub fn set_accent(ctx: &egui::Context, chosen: Rgb, timeline_only: bool) {
+    if Accent::kept(ctx).is_none_or(|a| a.chosen != (chosen, timeline_only)) {
+        let accent = Accent::of(chosen, timeline_only);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("accent"), accent));
+    }
+}
+
+/// The accent itself: the cut's edges, the selected fragment, and «Цикл» and
+/// «Ключевые кадры» when on, whatever the setting says.
 pub fn acc(ctx: &egui::Context) -> Color32 {
-    ctx.data(|d| d.get_temp::<(Rgb, Color32)>(acc_id()))
-        .map_or(ACC_DEFAULT, |(_, shown)| shown)
+    Accent::kept(ctx).map_or(ACC_DEFAULT, |a| a.shown)
+}
+
+/// The colours of the main controls.
+pub fn main(ctx: &egui::Context) -> Main {
+    Accent::kept(ctx).map_or(Main::WHITE, |a| a.main)
 }
 
 /// `c`, or when it is too dark to be seen on the window, the nearest lighter
@@ -811,7 +898,7 @@ mod tests {
             DESC,
             TEXT_SOFT,
             ROW_SEL,
-            PRIMARY_TEXT,
+            ON_ACC,
             FILL,
         ] {
             assert!(ramp.contains(&role), "{role:?} is off the ramp");
@@ -1020,6 +1107,15 @@ mod tests {
             assert!(contrast(shown, BG) >= ACC_CONTRAST, "{c:?} {shown:?}");
             assert!(contrast(ON_ACC, shown) >= ACC_CONTRAST, "{c:?} {shown:?}");
             assert!(contrast(ON_ACC, hover(shown)) >= ACC_CONTRAST);
+            // The main controls too, also on their way between two states.
+            let m = Main::of(shown);
+            assert!(m.accented());
+            for on in [m.fill, m.hover, m.pressed, m.slider, m.cell] {
+                assert!(contrast(ON_ACC, on) >= ACC_CONTRAST, "{c:?} {m:?}");
+            }
+            let half = mix(m.fill, m.hover, 0.5);
+            assert!(contrast(ON_ACC, half) >= ACC_CONTRAST, "{c:?}");
+            assert!(contrast(m.pressed, BG) <= contrast(m.fill, BG));
             if contrast(c, BG) >= ACC_CONTRAST {
                 assert_eq!(shown, c);
             }
@@ -1031,9 +1127,19 @@ mod tests {
         assert!(gray.r() == gray.g() && gray.g() == gray.b());
         // The statuses do not follow it.
         let ctx = egui::Context::default();
-        assert_eq!(acc(&ctx), ACC_DEFAULT);
-        set_accent(&ctx, Rgb([0x5a, 0x95, 0xee]));
-        assert_eq!(acc(&ctx), Color32::from_rgb(0x5a, 0x95, 0xee));
+        assert_eq!((acc(&ctx), main(&ctx)), (ACC_DEFAULT, Main::WHITE));
+        set_accent(&ctx, Rgb([0x5a, 0x95, 0xee]), false);
+        let blue = Color32::from_rgb(0x5a, 0x95, 0xee);
+        assert_eq!((acc(&ctx), main(&ctx)), (blue, Main::of(blue)));
+        // Kept on the timeline: there as before, the main controls white.
+        set_accent(&ctx, Rgb([0x5a, 0x95, 0xee]), true);
+        assert_eq!((acc(&ctx), main(&ctx)), (blue, Main::WHITE));
+        set_accent(&ctx, Rgb([0x5a, 0x95, 0xee]), false);
+        assert_eq!(main(&ctx), Main::of(blue));
+        // Every one offered, the white one too, is an accent of its own.
+        for (name, c) in ACCENTS {
+            assert!(Main::of(rgb(c)).accented(), "{name}");
+        }
         assert_eq!(WARN, Color32::from_rgb(0xe9, 0xb4, 0x4c));
         assert_eq!(OK, Color32::from_rgb(0x62, 0xc2, 0x7d));
         assert_eq!(CLIP, Color32::from_rgb(0xe5, 0x48, 0x4d));

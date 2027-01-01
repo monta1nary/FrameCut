@@ -5,12 +5,11 @@
 //! and the whole file in the background.
 
 use std::io::{BufRead, BufReader};
-use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 
 use crate::probe::MediaInfo;
-use crate::process::{self, CancelToken, Priority, Proc};
+use crate::process::{self, CancelToken, Priority, Proc, Stdio};
 use crate::sizes;
 use crate::tools::FfTools;
 

@@ -1,6 +1,7 @@
 //! The open file: its tracks, the cut, the playhead and the pictures shown, and
 //! what is kept of it when another one is opened.
 
+use super::history::{Cut, History};
 use super::*;
 
 /// A new preview size is taken once the panel stays that size this long.
@@ -16,6 +17,8 @@ pub(super) struct Doc {
     pub(super) tracks: Vec<TrackSetting>,
     pub(super) cursor: f64,
     pub(super) sel: (f64, f64),
+    /// The changes of the cut, to undo them.
+    pub(super) history: History,
     pub(super) timeline: Timeline,
     /// Show this time instead of the cursor (a handle was moved).
     pub(super) override_time: Option<f64>,
@@ -54,33 +57,45 @@ pub(super) struct Kept {
     pub(super) cursor: f64,
     pub(super) sel: (f64, f64),
     pub(super) tracks: Vec<TrackSetting>,
+    pub(super) history: History,
 }
 
 impl Kept {
     /// What `doc` has chosen.
     pub(super) fn of(doc: &Doc) -> Self {
+        // Left in the middle of a drag: that is a step too.
+        let mut history = doc.history.clone();
+        history.note(doc.sel);
         Kept {
             cursor: doc.cursor,
             sel: doc.sel,
             tracks: doc.tracks.clone(),
+            history,
         }
     }
 
     /// Put back in a file `duration` long with `tracks` audio tracks: the cut
-    /// and the playhead within it, the tracks when they are still as many.
+    /// and the playhead within it, the tracks when they are still as many,
+    /// the changes of the cut when each of them still fits.
     /// `None` when it no longer fits (the file was changed meanwhile).
     pub(super) fn fitted(&self, duration: f64, tracks: usize) -> Option<Kept> {
-        let (a, b) = self.sel;
-        if !(0.0..=duration + 1e-6).contains(&a) || b > duration + 1e-6 || b <= a {
+        let fits = |(a, b): Cut| a >= 0.0 && b <= duration + 1e-6 && b > a;
+        if !fits(self.sel) {
             return None;
         }
+        let sel = (self.sel.0, self.sel.1.min(duration));
         Some(Kept {
             cursor: self.cursor.clamp(0.0, duration),
-            sel: (a, b.min(duration)),
+            sel,
             tracks: if self.tracks.len() == tracks {
                 self.tracks.clone()
             } else {
                 vec![TrackSetting::default(); tracks]
+            },
+            history: if self.history.all(fits) {
+                self.history.clone()
+            } else {
+                History::new(sel)
             },
         })
     }

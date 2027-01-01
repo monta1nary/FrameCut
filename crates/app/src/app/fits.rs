@@ -660,3 +660,290 @@ fn what_has_the_keyboard_is_seen() {
         walk(&mut s, Some(view), section.id());
     }
 }
+
+/// The names in the row of folders over the file list, left to right, with
+/// what is seen of them.
+fn path_row(s: &Screen) -> Vec<(String, Rect, Rect)> {
+    let title = text(s, t("browser.title"));
+    let search = s.texts.iter().find(|x| x.0 == t("browser.search"));
+    let search = search.expect("the search").1;
+    let panel = s.app.browser_rect.unwrap();
+    let inside = |r: &Rect| {
+        r.top() > title.bottom() && r.bottom() < search.top() && panel.contains(r.center())
+    };
+    let mut row: Vec<_> = (s.texts.iter())
+        .filter(|(_, r, _)| inside(r))
+        .cloned()
+        .collect();
+    row.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+    row
+}
+
+fn names(s: &Screen) -> Vec<String> {
+    path_row(s).into_iter().map(|x| x.0).collect()
+}
+
+/// In the narrowest files panel the row of folders is one line within the
+/// panel: the drive and the current folder always, nothing over another.
+#[test]
+fn the_path_fits_the_narrowest_panel() {
+    let share = r"\\storage-server\recordings of the year";
+    let long = "An export folder whose name is much longer than the panel";
+    everywhere(|scale, about| {
+        let mut s = screen(true, scale);
+        s.app.config.panel_left_w = 0.0;
+        s.app.sizes = PanelSizes::of(&s.app.config);
+        s.resize(window(both_panels(scale), 1000.0, scale));
+        for (path, first, last) in [
+            (r"E:\".to_string(), "E:", "E:"),
+            (r"E:\Videos".into(), "E:", "Videos"),
+            (r"E:\Videos\nvidia\export".into(), "E:", "export"),
+            (
+                r"E:\Videos\nvidia\Valorant\2026\clips".into(),
+                "E:",
+                "clips",
+            ),
+            (format!(r"E:\Videos\{long}"), "E:", long),
+            (format!(r"E:\{long}\clips"), "E:", "clips"),
+            (share.into(), share, share),
+            (format!(r"{share}\2026\clips"), share, "clips"),
+            (format!(r"{share}\{long}"), share, long),
+        ] {
+            let about = format!("{about} {path}");
+            s.app.browser.go(Some(path.clone().into()));
+            s.draw();
+            let panel = s.app.browser_rect.unwrap();
+            let row = path_row(&s);
+            let same = |shown: &str, name: &str| match shown.strip_suffix('…') {
+                Some(start) => name.starts_with(start) && start.chars().count() >= 3,
+                None => shown == name,
+            };
+            assert!(same(&row[0].0, first), "{about}: {row:?}");
+            assert!(same(&row[row.len() - 1].0, last), "{about}: {row:?}");
+            for name in &row {
+                assert!(whole(name), "{about}: {name:?}");
+                assert!(
+                    name.1.right() <= panel.right() - theme::PAD_SIDE + 0.5,
+                    "{about}: {name:?}"
+                );
+                // One line: only the letters are of other heights.
+                let off = name.1.center().y - row[0].1.center().y;
+                assert!(off.abs() < 4.0, "{about}: {row:?}");
+            }
+            for two in row.windows(2) {
+                let gap = two[1].1.left() - two[0].1.right();
+                assert!(gap >= 10.0, "{about}: {two:?}");
+            }
+            // Folders in between are whole and the last ones of the path.
+            let parts: Vec<String> = framecut_core::browse::crumbs(path.as_ref())
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            if row.len() > 1 {
+                let shown: Vec<_> = row[1..row.len() - 1].iter().map(|x| &x.0).collect();
+                let end = parts.len() - 1;
+                let real: Vec<_> = parts[end - shown.len()..end].iter().collect();
+                assert_eq!(shown, real, "{about}");
+            }
+            // The icon is in line with the title and the search.
+            let icon = s.one(Role::Button, t("browser.places")).rect;
+            near(icon.left() + 4.0, panel.left() + theme::PAD_SIDE, &about);
+        }
+    });
+}
+
+#[test]
+fn a_wider_panel_shows_more_of_the_path() {
+    let mut s = screen(true, 100);
+    let path = r"E:\Videos\nvidia\Valorant\2026\clips";
+    s.app.browser.go(Some(path.into()));
+    let mut before = 0;
+    for width in [0.0, 300.0, 400.0] {
+        s.app.config.panel_left_w = width;
+        s.app.sizes = PanelSizes::of(&s.app.config);
+        s.draw();
+        let now = names(&s).len();
+        assert!(now >= before, "{width}: {:?}", names(&s));
+        before = now;
+    }
+    assert_eq!(
+        names(&s),
+        ["E:", "Videos", "nvidia", "Valorant", "2026", "clips"]
+    );
+    // The current folder in TEXT, the others muted, with the mouse lighter.
+    let links = |name: &str| s.one(Role::Link, name).rect;
+    let (folder, current) = (links("nvidia"), links("clips"));
+    let lit = |s: &Screen, r: Rect| {
+        let same = |f: &Rect| (f.center() - r.center()).length() < 1.0;
+        (s.fills.iter()).any(|(f, c)| same(f) && *c == theme::HOVER)
+    };
+    assert!(!lit(&s, folder) && !lit(&s, current));
+    s.point(folder.center(), false);
+    s.draw();
+    assert!(lit(&s, folder) && !lit(&s, current));
+    assert_eq!(s.cursor, egui::CursorIcon::PointingHand);
+}
+
+#[test]
+fn a_folder_of_the_path_opens_with_a_click_or_enter() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = dir.path().join("матчи").join("финал");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(dir.path().join("матчи").join("клип.mp4"), "x").unwrap();
+    let mut s = screen(true, 100);
+    s.app.config.panel_left_w = 480.0;
+    s.app.sizes = PanelSizes::of(&s.app.config);
+    s.app.browser.go(Some(deep.clone()));
+    s.draw();
+    let up = s.one(Role::Link, "матчи").rect.center();
+    s.click(up);
+    assert_eq!(s.app.browser.dir(), deep.parent());
+    read(&mut s);
+    assert!(s.texts.iter().any(|x| x.0 == "клип.mp4"));
+    // The drive, by the keyboard (Tab alone would hide the panels first).
+    s.app.config.keybinds.set(Action::TogglePanels, None);
+    let root = framecut_core::browse::crumbs(&deep).remove(0);
+    let at = s.one(Role::Link, &root.name).rect;
+    for _ in 0..90 {
+        if s.tab()
+            .is_some_and(|r| (r.center() - at.center()).length() < 1.0)
+        {
+            break;
+        }
+    }
+    s.key(egui::Key::Enter);
+    assert_eq!(s.app.browser.dir(), Some(root.path.as_path()));
+    s.draw();
+    assert_eq!(names(&s), [root.name]);
+}
+
+/// Until the folder's list is there.
+fn read(s: &mut Screen) {
+    for _ in 0..1000 {
+        s.pass(Vec::new());
+        if !s.app.browser.loading() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    s.draw();
+}
+
+#[test]
+fn the_computer_has_its_menu() {
+    everywhere(|scale, about| {
+        let export = tempfile::tempdir().unwrap();
+        let mut s = screen(true, scale);
+        s.app.config.export_dirs[0].path = export.path().into();
+        s.app.browser.go(Some(r"E:\no such folder".into()));
+        s.draw();
+        let computer = s.one(Role::Button, t("browser.places")).rect.center();
+        s.click(computer);
+        // The drives are read in the background.
+        for _ in 0..1000 {
+            if !s.app.browser.drives().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            s.pass(Vec::new());
+        }
+        s.draw();
+        let mut items = vec![t("browser.videos").to_string(), t("browser.cuts").into()];
+        for drive in s.app.browser.drives() {
+            items.push(drive.display().to_string().trim_end_matches('\\').into());
+        }
+        assert!(items.len() > 2, "{about}");
+        let all = s.buttons();
+        let at = |name: &String| {
+            let mut found = all.iter().filter(|b| b.0 == *name);
+            found.next().unwrap_or_else(|| panic!("{about}: {name}")).1
+        };
+        let rects: Vec<Rect> = items.iter().map(at).collect();
+        for two in rects.windows(2) {
+            assert!(two[1].top() >= two[0].bottom() - 0.5, "{about}: {two:?}");
+        }
+        // The line between the folders and the drives.
+        assert!(rects[2].top() - rects[1].bottom() > rects[1].top() - rects[0].bottom());
+        s.click(rects[1].center());
+        assert_eq!(s.app.browser.dir(), Some(export.path()), "{about}");
+        assert!(!egui::Popup::is_any_open(&s.context()), "{about}");
+        s.click(computer);
+        s.draw();
+        s.click(rects[2].center());
+        let drive = s.app.browser.drives()[0].clone();
+        assert_eq!(s.app.browser.dir(), Some(drive.as_path()), "{about}");
+    });
+}
+
+/// A folder out of reach says why, whole in the narrowest panel, and not
+/// that there are no videos in it.
+#[test]
+fn a_folder_out_of_reach_says_so_in_the_list() {
+    everywhere(|scale, about| {
+        let gone = tempfile::tempdir().unwrap().path().join("gone");
+        let mut s = screen(true, scale);
+        s.app.config.panel_left_w = 0.0;
+        s.app.sizes = PanelSizes::of(&s.app.config);
+        s.app.browser.go(Some(gone));
+        s.draw();
+        read(&mut s);
+        let said = text(&s, t("browser.missing"));
+        assert!(said.height() > 20.0, "{about}: wrapped");
+        let panel = s.app.browser_rect.unwrap();
+        assert!(said.right() <= panel.right() - theme::PAD_SIDE + 1.0);
+        assert!(!s.texts.iter().any(|x| x.0 == t("browser.no_videos")));
+        assert_eq!(names(&s).last().unwrap(), "gone", "{about}");
+    });
+}
+
+/// The side list of the settings: an icon before every name, muted, in the
+/// text's colour when chosen or under the mouse; the names whole and in line.
+#[test]
+fn the_sections_have_icons_in_line() {
+    everywhere(|scale, about| {
+        let mut s = screen(false, scale);
+        s.draw();
+        let least = s.app.minimums().full;
+        s.app.settings_open = true;
+        for size in [least, window(1920.0, 1080.0, scale)] {
+            s.resize(size);
+            for chosen in Section::ALL {
+                s.app.config.settings_section = chosen.id().into();
+                s.leave(false);
+                s.draw();
+                let tabs = s.tabs();
+                let item = |s: &Screen, section: Section| {
+                    let about = format!("{about} {chosen:?}: {section:?}");
+                    let name = section.title();
+                    let found = tabs.iter().find(|x| x.0 == name);
+                    let rect = found.expect(&about).1;
+                    let name = (s.texts.iter())
+                        .find(|x| x.0 == name && rect.contains(x.1.center()))
+                        .expect(&about);
+                    assert!(whole(name), "{about}");
+                    assert!(name.1.right() <= rect.right() - 8.0, "{about}");
+                    let (icon, color) = s.icon_in(rect);
+                    near(icon.center().x, rect.left() + theme::PAD_CARD + 8.0, &about);
+                    near(icon.center().y, rect.center().y, &about);
+                    assert!(icon.right() + 8.0 <= name.1.left(), "{about}");
+                    (rect, name.1.left(), color)
+                };
+                let first = item(&s, Section::General).1;
+                for section in Section::ALL {
+                    let (rect, left, color) = item(&s, section);
+                    // Letters start a little apart from their place.
+                    assert!((left - first).abs() < 2.0, "{about} {section:?}");
+                    let want = if section == chosen {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    };
+                    assert_eq!(color, want, "{about} {chosen:?}: {section:?}");
+                    s.point(rect.center(), false);
+                    assert_eq!(item(&s, section).2, theme::TEXT, "{about} {section:?}");
+                    s.leave(false);
+                }
+            }
+        }
+    });
+}

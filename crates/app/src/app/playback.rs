@@ -321,7 +321,7 @@ impl App {
         doc.cursor = (doc.cursor - back).max(0.0);
         doc.override_time = None;
         doc.media.need_index(doc.cursor - 10.0, doc.cursor + 1.0);
-        doc.timeline.follow(doc.cursor);
+        doc.timeline.follow_playing(doc.cursor);
         if doc.cursor <= 0.0 {
             self.stop_shuttle();
         } else {
@@ -505,6 +505,44 @@ impl App {
         doc.override_time = None;
     }
 
+    /// The cut as it is now goes into its file's history: another one than
+    /// before is a step. One being dragged is taken once it is let go.
+    pub(super) fn note_cut(&mut self) {
+        if let Some(doc) = &mut self.doc
+            && !doc.timeline.drag.moves_cut()
+        {
+            doc.history.note(doc.sel);
+        }
+    }
+
+    /// Whether the cut's changes can be undone now: nothing is being dragged
+    /// and nothing is open over the window.
+    pub(super) fn can_undo(&self, ctx: &egui::Context) -> bool {
+        let dragging = ctx.input(|i| i.pointer.any_down())
+            || self
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.timeline.drag != timeline::Drag::None);
+        !dragging && !self.settings_open && !self.wants_card() && !egui::Popup::is_any_open(ctx)
+    }
+
+    /// Ctrl+Z: the cut as it was before its last change, in view on the
+    /// timeline; `back`: the change undone comes back. The playhead stays.
+    pub(super) fn undo_cut(&mut self, back: bool) {
+        self.note_cut();
+        let Some(doc) = &mut self.doc else { return };
+        let cut = if back {
+            doc.history.redo()
+        } else {
+            doc.history.undo()
+        };
+        let Some(cut) = cut else { return };
+        let was = std::mem::replace(&mut doc.sel, cut);
+        // The preview showed the end moved last: back to the playhead.
+        doc.override_time = None;
+        doc.timeline.show_cut(cut, was);
+    }
+
     /// Keeps the still preview showing the right frame.
     pub(super) fn update_still(&mut self, ctx: &egui::Context) {
         let Some(doc) = &mut self.doc else { return };
@@ -666,7 +704,7 @@ impl App {
             };
         }
         doc.cursor = tick.position;
-        doc.timeline.follow(doc.cursor);
+        doc.timeline.follow_playing(doc.cursor);
         if let Some(picture) = tick.picture {
             doc.show_picture(ctx, &picture);
             doc.media.first_frame_shown();

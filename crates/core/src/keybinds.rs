@@ -42,11 +42,17 @@ pub enum Action {
     PrevFile,
     /// Ctrl+→: the video after this one.
     NextFile,
+    /// Ctrl+Z: the cut as it was before its last change.
+    Undo,
+    /// Ctrl+Y: what was undone comes back.
+    Redo,
+    /// Ctrl+Shift+Z: the same by the other usual keys.
+    RedoOther,
 }
 
 impl Action {
     /// In the order of the settings list.
-    pub const ALL: [Action; 24] = [
+    pub const ALL: [Action; 27] = [
         Action::PlayPause,
         Action::PlayForward,
         Action::Pause,
@@ -57,6 +63,9 @@ impl Action {
         Action::JumpForward,
         Action::SetStart,
         Action::SetEnd,
+        Action::Undo,
+        Action::Redo,
+        Action::RedoOther,
         Action::GoToStart,
         Action::GoToEnd,
         Action::Loop,
@@ -100,6 +109,9 @@ impl Action {
             Action::FileInfo => "file_info",
             Action::PrevFile => "prev_file",
             Action::NextFile => "next_file",
+            Action::Undo => "undo",
+            Action::Redo => "redo",
+            Action::RedoOther => "redo_other",
         }
     }
 
@@ -139,16 +151,25 @@ impl Action {
             Action::FileInfo => "action.file_info",
             Action::PrevFile => "action.prev_file",
             Action::NextFile => "action.next_file",
+            Action::Undo => "action.undo",
+            Action::Redo => "action.redo",
+            Action::RedoOther => "action.redo_other",
         }
     }
 
-    /// Holding the key repeats the action (frame steps and jumps); a toggle
-    /// fires once per press.
+    /// Holding the key repeats the action (frame steps, jumps, undo); a
+    /// toggle fires once per press.
     pub fn repeats(self) -> bool {
         matches!(
             self,
             Action::PrevFrame | Action::NextFrame | Action::JumpBack | Action::JumpForward
-        )
+        ) || self.is_undo()
+    }
+
+    /// Undo and redo of the cut. Only their exact keys count: Ctrl+Shift+Z
+    /// cleared or given to nothing must not undo like Ctrl+Z.
+    pub fn is_undo(self) -> bool {
+        matches!(self, Action::Undo | Action::Redo | Action::RedoOther)
     }
 
     /// The shortcut the program has out of the box. The first nine and Export,
@@ -180,6 +201,9 @@ impl Action {
             Action::FileInfo => ("I", true, false),
             Action::PrevFile => ("Left", true, false),
             Action::NextFile => ("Right", true, false),
+            Action::Undo => ("Z", true, false),
+            Action::Redo => ("Y", true, false),
+            Action::RedoOther => ("Z", true, true),
         };
         Some(KeyBind {
             key: key.into(),
@@ -406,7 +430,8 @@ impl Keybinds {
 
     /// The action a key press means: the exact shortcut first, else one that
     /// asks for neither Shift nor Alt when those are held (as the program
-    /// always did: Shift+I set the start like I). Only among `allowed`.
+    /// always did: Shift+I set the start like I), except undo and redo.
+    /// Only among `allowed`.
     pub fn find(&self, pressed: &KeyBind, allowed: impl Fn(Action) -> bool) -> Option<Action> {
         let exact = Action::ALL
             .into_iter()
@@ -414,6 +439,7 @@ impl Keybinds {
         exact.or_else(|| {
             Action::ALL.into_iter().find(|&a| {
                 allowed(a)
+                    && !a.is_undo()
                     && self.get(a).is_some_and(|b| {
                         b.key == pressed.key
                             && b.ctrl == pressed.ctrl
@@ -677,6 +703,29 @@ mod tests {
         let new: File = toml::from_str("[keybinds]\nloop = \"L\"\nplay_forward = \"\"\n").unwrap();
         assert_eq!(new.keybinds.get(Action::Loop), Some(&bind("L")));
         assert_eq!(new.keybinds.get(Action::PlayForward), None);
+    }
+
+    #[test]
+    fn undo_and_redo_have_keys_nobody_had() {
+        let b = Keybinds::default();
+        assert_eq!(b.get(Action::Undo), Some(&bind("Ctrl+Z")));
+        assert_eq!(b.get(Action::Redo), Some(&bind("Ctrl+Y")));
+        assert_eq!(b.get(Action::RedoOther), Some(&bind("Ctrl+Shift+Z")));
+        // Cleared, Ctrl+Shift+Z does not undo in its place.
+        let mut cleared = b.clone();
+        cleared.set(Action::RedoOther, None);
+        assert_eq!(cleared.find(&bind("Ctrl+Shift+Z"), |_| true), None);
+        // A file from before them: their keys, except one given to another.
+        #[derive(Deserialize)]
+        struct File {
+            keybinds: Keybinds,
+        }
+        let old: File = toml::from_str("[keybinds]\nexport = \"Ctrl+E\"\n").unwrap();
+        assert_eq!(old.keybinds, b);
+        let mine: File = toml::from_str("[keybinds]\nexport = \"Ctrl+Z\"\n").unwrap();
+        assert_eq!(mine.keybinds.get(Action::Export), Some(&bind("Ctrl+Z")));
+        assert_eq!(mine.keybinds.get(Action::Undo), None);
+        assert_eq!(mine.keybinds.get(Action::Redo), Some(&bind("Ctrl+Y")));
     }
 
     #[test]

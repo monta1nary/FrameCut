@@ -59,7 +59,10 @@ impl App {
         }
         let binds = &self.config.keybinds;
         let for_tabs = |a: Action| tabs && binds.get(a).is_some_and(keys::is_plain_arrow);
-        let presses = keys::take(ctx, binds, |a| self.action_allowed(a) && !for_tabs(a));
+        let can_undo = self.can_undo(ctx);
+        let presses = keys::take(ctx, binds, |a| {
+            self.action_allowed(a) && !for_tabs(a) && (can_undo || !a.is_undo())
+        });
         for press in presses {
             if press.with_pause {
                 // K held with L or J: one frame on or back, repeating while held.
@@ -72,6 +75,8 @@ impl App {
             } else {
                 self.run_action(ctx, press.action);
             }
+            // Each press is a step of its own, also two in one frame.
+            self.note_cut();
         }
     }
 
@@ -92,6 +97,8 @@ impl App {
             Action::JumpForward => self.seek(cursor + self.config.jump_seconds),
             Action::SetStart => self.set_in(),
             Action::SetEnd => self.set_out(),
+            Action::Undo => self.undo_cut(false),
+            Action::Redo | Action::RedoOther => self.undo_cut(true),
             Action::GoToStart => self.seek(sel.0),
             Action::GoToEnd => self.seek(sel.1),
             Action::Loop => self.config.loop_playback = !self.config.loop_playback,

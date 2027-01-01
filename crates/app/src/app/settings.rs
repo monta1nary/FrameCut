@@ -164,6 +164,18 @@ impl Section {
             .unwrap_or(Section::General)
     }
 
+    /// Beside its name in the side list.
+    fn icon(self) -> Icon {
+        match self {
+            Section::General => Icon::Gear,
+            Section::Export => Icon::Export,
+            Section::Playback => Icon::Playback,
+            Section::Keys => Icon::Keyboard,
+            Section::Appearance => Icon::Looks,
+            Section::About => Icon::Info,
+        }
+    }
+
     pub fn title(self) -> &'static str {
         t(match self {
             Section::General => "settings.section.general",
@@ -1017,6 +1029,13 @@ pub(super) fn rows() -> Vec<Row> {
             SWATCH_BUTTON.x,
             None,
         ),
+        toggle(
+            Appearance,
+            "set.accent_timeline_only",
+            "set.accent_timeline_only_desc",
+            |c| c.accent_timeline_only,
+            |c, v| c.accent_timeline_only = v,
+        ),
         // About.
         custom(
             About,
@@ -1296,6 +1315,7 @@ impl App {
             let mut slot = col.new_child(UiBuilder::new().max_rect(item));
             let r = widgets::nav_item(
                 &mut slot,
+                section.icon(),
                 section.title(),
                 !searching && section == current,
                 inner.width(),
@@ -2946,6 +2966,62 @@ mod tests {
         assert_eq!(theme::acc(&s.context()), theme::ACC_DEFAULT);
     }
 
+    /// «Акцент только на таймлайне»: under the colour and «Свой цвет», on at
+    /// first. Only turned off it lets the accent on the main controls, with
+    /// the next frame; «Сбросить» turns it on again.
+    #[test]
+    fn the_accent_stays_on_the_timeline_until_it_is_let_out() {
+        let mut s = appearance(vec2(1280.0, 1400.0));
+        let name = t("set.accent_timeline_only");
+        let order: Vec<_> = rows().iter().map(|r| r.name).collect();
+        let at = |name| order.iter().position(|n| *n == name).unwrap();
+        assert_eq!(at("set.accent_timeline_only"), at("set.accent_custom") + 1);
+        assert_eq!(at("set.accent_custom"), at("set.accent") + 1);
+        s.scroll_down(pos2(700.0, 700.0));
+        let switch = s.one(egui::Role::CheckBox, name).rect;
+        let button = s.one(egui::Role::Button, t("set.accent_pick")).rect;
+        assert!(switch.top() > button.bottom());
+        assert!(s.app.config.accent_timeline_only);
+        // Another switch that is on, on the same page.
+        let other = s.one(egui::Role::CheckBox, t("set.smooth_timeline"));
+        s.app.config.smooth_timeline = true;
+        s.draw();
+        let track = |s: &super::uitest::Screen| {
+            let same = |r: &Rect| (r.center() - other.rect.center()).length() < 1.0;
+            let mut found = s.fills.iter().filter(|(r, _)| same(r));
+            found.next().expect("its track").1
+        };
+        assert_eq!(track(&s), theme::PRIMARY);
+        // Another colour changes nothing but the timeline.
+        let blue = theme::ACCENTS[13].1;
+        s.app.config.accent = blue;
+        s.pass(Vec::new());
+        assert_eq!(track(&s), theme::PRIMARY);
+        assert_eq!(theme::acc(&s.context()), theme::rgb(blue));
+        s.press(switch.center());
+        assert!(!s.app.config.accent_timeline_only);
+        s.pass(Vec::new());
+        assert_eq!(track(&s), theme::rgb(blue), "with the next frame");
+        s.app.config.accent = theme::ACCENTS[18].1;
+        s.pass(Vec::new());
+        assert_eq!(track(&s), theme::rgb(theme::ACCENTS[18].1));
+        s.click(switch.center());
+        assert!(s.app.config.accent_timeline_only);
+        assert_eq!(track(&s), theme::PRIMARY);
+        // «Сбросить» is there only while it is off.
+        let reset = |s: &super::uitest::Screen| {
+            let level = |r: &uitest::Shown| (r.rect.center().y - switch.center().y).abs() < 4.0;
+            let all = s.all(egui::Role::Link, t("common.reset"));
+            all.into_iter().find(level)
+        };
+        assert!(reset(&s).is_none());
+        s.click(switch.center());
+        let link = reset(&s).expect("turned off").rect;
+        s.click(link.center());
+        assert!(s.app.config.accent_timeline_only);
+        assert_eq!(track(&s), theme::PRIMARY);
+    }
+
     #[test]
     fn the_swatches_go_on_in_another_line() {
         assert_eq!(swatches_per_line(444.0), 12);
@@ -3113,6 +3189,7 @@ mod tests {
             wave_mode: WaveMode::Normal,
             smooth_timeline: true,
             accent: framecut_core::config::Rgb([0, 0, 0x80]),
+            accent_timeline_only: false,
             encoder: framecut_core::config::EncoderChoice::Nvidia,
             gpu_quality: framecut_core::config::GpuQuality::Better,
             hw_fallback: false,
@@ -3169,10 +3246,12 @@ mod tests {
             settings_section: "keys".into(),
             frame_step: 10,
             animations: false,
+            accent_timeline_only: false,
             ..Config::default()
         };
         config.keybinds.set(Action::Export, None);
         reset_all(&mut config);
+        assert!(config.accent_timeline_only, "on again");
         assert_eq!(config.language, Some(Lang::En));
         assert_eq!(config.export_dirs, vec![dir]);
         assert_eq!(config.mode, ExportMode::Precise);
@@ -3229,12 +3308,16 @@ mod tests {
             assert!(found("ctrl+e").contains(&Action::Export.title_key()));
             assert_eq!(found("цвет акц"), ["set.accent"]);
             assert!(found("свой цвет").contains(&"set.accent_custom"));
+            assert_eq!(found("только на тайм"), ["set.accent_timeline_only"]);
+            assert!(found("акцент").contains(&"set.accent_timeline_only"));
+            assert!(found("ползунки").contains(&"set.accent_timeline_only"));
             assert!(found("zzzz").is_empty());
             assert_eq!(found("  ").len(), rows().len());
         });
         i18n::scoped(Lang::En, || {
             assert!(found("animation").contains(&"set.animations"));
             assert!(found("accent").contains(&"set.accent"));
+            assert_eq!(found("timeline only"), ["set.accent_timeline_only"]);
             assert!(!found("анимац").contains(&"set.animations"));
         });
     }

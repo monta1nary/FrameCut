@@ -230,7 +230,7 @@ question, unblock the zip before unpacking (file properties → "Unblock", or
 administrator rights are needed. Check the file against `checksums.txt`:
 
 ```powershell
-Get-FileHash .\FrameCut-0.6.8.zip -Algorithm SHA256
+Get-FileHash .\FrameCut-0.7.0.zip -Algorithm SHA256
 ```
 
 ### Installing with a script (for development)
@@ -301,6 +301,10 @@ The taskbar button shows the progress of the whole list.
    "Open…". The panel lists folders first, then videos, newest first, each with
    a thumbnail, length, size and age; it follows the folder by itself, so new
    recordings and cuts appear without a restart. Tab hides the side panels.
+   Over the list is the folder's path: click a drive or a folder in it to open
+   it. When it is too long, the drive, the current folder and as many folders
+   before it as fit are shown; hover for the full path. The computer icon opens
+   a menu: Videos, Cuts (the export folder) and the drives.
 2. Click the timeline to place the playhead, drag to scrub.
 3. The ends of the frame are the start and the end: drag them, or press I and O
    at the playhead.
@@ -634,6 +638,13 @@ A mono track (usually the microphone) goes to both channels at full volume.
   the videos of the same folder by name, as Explorer sorts them, or by date
   (Settings → Playback → "File switching order"). Each file's selection,
   playhead and tracks are kept until the program closes.
+- **Undo and redo** (Ctrl+Z; Ctrl+Y or Ctrl+Shift+Z) of the selection: its ends
+  set by keys or dragged, the whole of it dragged (a drag is one step), its
+  start moved to a keyframe by "Fast". The last 200 steps of each file are kept
+  until the program closes. The timeline scrolls to the selection if it is out
+  of view. The playhead, the zoom, the tracks, the settings and work with files
+  are not undone. In a text field the keys undo the text; while something is
+  dragged or a window, a question or a menu is open they do nothing.
 - The paused picture is decoded at the size it is shown (up to 3840) and drawn
   pixel for pixel, scaled with Lanczos; held on the timeline for 200 ms it
   becomes the exact frame.
@@ -651,9 +662,13 @@ Settings → Appearance → "Accent color": 24 colors, or any other with "Custom
 color" (a square of shades, a bar of hues, or a code such as `#e9b44c`). It
 colors the frame of the selection, its handles outside, its part of the strip
 over the ruler, the plate with its length, the number of the fragment, and the
-"Loop" and "Keyframes" icons when they are on, at once. A color too dark to be
-seen on the window is shown lighter, in the same hue; the settings file
-(`accent` in `config.toml`) keeps the one that was chosen. Warnings, "fits" and
+"Loop" and "Keyframes" icons when they are on, at once. Turn off "Accent on the
+timeline only" under the colors (`accent_timeline_only`, on by default) to have
+it also on the export button and the main button of each window, Play, the
+chosen cell of a switch, what is switched on or ticked, the sliders and the
+progress bars, which are white otherwise. A color too dark to be seen on the
+window is shown lighter, in the same hue; the settings file (`accent` in
+`config.toml`) keeps the one that was chosen. Warnings, "fits" and
 the marks of clipping keep their own colors.
 
 ### Settings window
@@ -692,6 +707,8 @@ Defaults:
 | Shift+← / Shift+→ | Jump back / forward (5 s, can be changed) |
 | Ctrl+← / Ctrl+→ | Previous / next file in the folder |
 | I / O | Selection start / end at the playhead |
+| Ctrl+Z | Undo the last change of the selection |
+| Ctrl+Y or Ctrl+Shift+Z | Redo it |
 | Home / End | To the selection start / end |
 | Shift+L | Loop |
 | Ctrl+E | Export |
@@ -804,8 +821,8 @@ this workflow may write (`contents: write`), with the token GitHub gives the
 run; no secrets are stored. To release:
 
 ```powershell
-git tag -a v0.6.8 -F notes.txt --cleanup=verbatim
-git push origin v0.6.8
+git tag -a v0.7.0 -F notes.txt --cleanup=verbatim
+git push origin v0.7.0
 ```
 
 `scripts\make-test-videos.ps1` makes a similar set of files in `testdata\`

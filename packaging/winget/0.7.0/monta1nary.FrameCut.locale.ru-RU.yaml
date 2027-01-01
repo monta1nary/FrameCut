@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.12.0.schema.json
+
+PackageIdentifier: monta1nary.FrameCut
+PackageVersion: 0.7.0
+PackageLocale: ru-RU
+ShortDescription: Небольшая программа, чтобы вырезать куски из видео.
+Description: |-
+  Откройте видео, отметьте нужный кусок и сохраните его. Быстрая нарезка копирует видео без перекодирования, точная режет ровно по кадру, а «Под размер» сама подбирает качество под нужный размер файла. Сохраняет MP4, WebM и GIF. Это не видеоредактор.
+  FFmpeg 6.0 (GPL v3) уже внутри и запускается отдельной программой.
+ManifestType: locale
+ManifestVersion: 1.12.0
